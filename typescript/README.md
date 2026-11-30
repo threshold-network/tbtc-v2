@@ -113,10 +113,12 @@ if (!feasibility.go) {
 
 // 2. Initiate the reserved deposit with the intended amount in satoshis.
 //    The receipt refund locktime is chosen inside the on-chain window
-//    with a default 30-day reveal slack, so the depositor has days of
-//    margin between address generation and reveal. The amount selects a
-//    Live wallet with room for it (preferring the active wallet when it
-//    is eligible) and gates the receipt on every admission rule; pass
+//    with a default 30-day reveal slack, shortened to the room the term
+//    leaves when that is smaller. The slack is never under one day (the
+//    call throws instead), so the depositor has at least a day of margin
+//    between address generation and reveal. The amount selects a Live
+//    wallet with room for it (preferring the active wallet when it is
+//    eligible) and gates the receipt on every admission rule; pass
 //    { walletPublicKeyHash } to validate an explicitly chosen wallet
 //    against the same rules instead.
 const { deposit, receipt, walletPublicKeyHash } =
