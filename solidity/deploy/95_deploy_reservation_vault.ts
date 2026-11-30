@@ -39,7 +39,7 @@ func.tags = ["ReservationVault"]
 // has a Bridge -- the Sepolia drill runs `--tags ReservationVault`, and the
 // mainnet ceremony needs this script's record -- 06 then aborts with
 // "Bridge was already deployed", after hardhat-deploy has re-deployed every
-// script whose recorded deployment transaction no longer matches the build
+// contract whose recorded deployment transaction no longer matches the build
 // and rewritten those records.
 //
 // A full deployment still runs this script after the records it reads: the
