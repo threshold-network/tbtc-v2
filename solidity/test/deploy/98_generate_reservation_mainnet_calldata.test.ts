@@ -1377,9 +1377,10 @@ describe("Deploy Script 98: Reservation Mainnet Calldata Generation", () => {
     })
 
     it("should reject a term the chain accepts but the SDK cannot serve when the live reveal-ahead period is 150 days", async () => {
-      // term 12,900,000s >= on-chain min feasible term 12,884,400s, but
-      // < SDK min term 12,963,600s (= 12,960,000 + 86,400 + 3,600 - 86,400)
-      process.env.RESERVATION_TERM_SECONDS = "12900000"
+      // term 12,963,599s >= on-chain min feasible term 12,884,400s, but one
+      // second below the SDK min term 12,963,600s
+      // (= 12,960,000 + 86,400 + 3,600 - 86,400)
+      process.env.RESERVATION_TERM_SECONDS = "12963599"
       const { mockHre } = createMockHre({
         depositRevealAheadPeriod: 12_960_000,
       })

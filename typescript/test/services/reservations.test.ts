@@ -856,6 +856,18 @@ describe("ReservationsService", () => {
           expect(locktime).to.be.within(before + farEnd, after + farEnd)
         })
 
+        it("should use an explicitly given reveal slack as is", async () => {
+          await expect(
+            service.initiateReservedDeposit(
+              TESTNET_RECOVERY_ADDRESS,
+              BigNumber.from(500000),
+              { revealSlackSeconds: RESERVATION_REVEAL_SLACK_SECONDS }
+            )
+          ).to.be.rejectedWith(
+            "No refund locktime satisfies the reservation window"
+          )
+        })
+
         it("should refuse a term below reveal-ahead plus one hour", async () => {
           mockReservations.parameters.termSeconds =
             MAINNET_LIKE.revealAheadPeriodSeconds + 3599
