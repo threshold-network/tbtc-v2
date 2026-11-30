@@ -35,4 +35,8 @@ const func: DeployFunction = async function deployTbtcVault(
 export default func
 
 func.tags = ["TBTCVault"]
-func.dependencies = ["Bank", "TBTC", "Bridge"]
+// The `Bridge` record is read above, but the `Bridge` tag is deliberately not
+// a dependency: it would pull `06_deploy_bridge.ts` into every `TBTCVault`
+// tag run, and 06 aborts on a network that already has a Bridge. Path order
+// runs 06 before this script in a full deployment.
+func.dependencies = ["Bank", "TBTC"]
