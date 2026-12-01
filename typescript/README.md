@@ -52,12 +52,26 @@ The pause does not move the Bridge's reveal deadline. The Bridge rejects a
 reveal once the deposit's refund locktime is less than its
 `depositRevealAheadPeriod` away (see the Bridge contract's
 `depositParameters()`). SDK receipts set the refund locktime 270 days after
-they are created and the period is 150 days on mainnet, so a mainnet receipt
-must be revealed within 120 days of its creation. After that deadline the
-deposit can no longer be minted, and its BTC can only be refunded once the
-refund locktime has passed. Track the deadline of every funded receipt you
-keep: if it comes before the pause ends, the deposit can be minted only by a
-reveal made outside the SDK before the deadline.
+they are created. Under the current mainnet settings, where the period is 150
+days, a mainnet receipt must be revealed within 120 days of its creation.
+After that deadline the deposit can no longer be minted, and its BTC can only
+be refunded once the refund locktime has passed. The Bridge reads the period
+when it processes the reveal, not when the deposit is funded, so a governance
+change after funding moves the deadline: an increase brings it forward. While
+you hold a receipt, recalculate its deadline as its decoded refund locktime
+minus the live `depositRevealAheadPeriod` returned by `depositParameters()`.
+The receipt's `refundLocktime` is a 4-byte little-endian Unix timestamp, which
+`BitcoinLocktimeUtils.locktimeToNumber` decodes from its hex string. Track the
+deadline of every funded receipt you keep: if it comes before the pause ends,
+the deposit can be minted only by a reveal made outside the SDK before the
+deadline.
+
+A successful destination-chain (L2) `initializeDeposit` transaction only emits
+an event for the relayer and does not reveal the deposit by itself. The Bridge
+reveal happens when the relayer's L1 transaction lands, so a delayed relayer
+can still miss the deadline. Confirm that the L1 Bridge emitted
+`DepositRevealed` for the deposit's funding outpoint (funding transaction hash
+and output index) in a block whose timestamp is at or before the deadline.
 
 This change requires a new SDK release and adoption by consumers. It cannot
 stop older installed versions or direct contract calls. The `3.1.0-beta.0`
