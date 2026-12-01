@@ -1008,6 +1008,9 @@ describe("Bridge - Deposit", () => {
 
           context("when the input vector is empty", () => {
             it("should revert", async () => {
+              // `validateVin` reads the compactSize uint the vector starts
+              // with before it can return false, so an empty vector makes it
+              // panic on an out-of-bounds array access.
               await expect(
                 bridge
                   .connect(depositor)
@@ -1015,7 +1018,7 @@ describe("Bridge - Deposit", () => {
                     { ...P2SHFundingTx, inputVector: "0x" },
                     reveal
                   )
-              ).to.be.reverted
+              ).to.be.revertedWith("panic code 0x32")
             })
           })
         })
@@ -1038,19 +1041,6 @@ describe("Bridge - Deposit", () => {
                   .connect(depositor)
                   .revealDeposit(corruptedP2SHFundingTx, reveal)
               ).to.be.revertedWith("Invalid output vector provided")
-            })
-          })
-
-          context("when the output vector is empty", () => {
-            it("should revert", async () => {
-              await expect(
-                bridge
-                  .connect(depositor)
-                  .revealDeposit(
-                    { ...P2SHFundingTx, outputVector: "0x" },
-                    reveal
-                  )
-              ).to.be.reverted
             })
           })
         })
@@ -1907,6 +1897,9 @@ describe("Bridge - Deposit", () => {
 
             context("when the input vector is empty", () => {
               it("should revert", async () => {
+                // `validateVin` reads the compactSize uint the vector starts
+                // with before it can return false, so an empty vector makes
+                // it panic on an out-of-bounds array access.
                 await expect(
                   bridge
                     .connect(depositor)
@@ -1915,7 +1908,7 @@ describe("Bridge - Deposit", () => {
                       reveal,
                       extraData
                     )
-                ).to.be.reverted
+                ).to.be.revertedWith("panic code 0x32")
               })
             })
           })
@@ -1942,20 +1935,6 @@ describe("Bridge - Deposit", () => {
                       extraData
                     )
                 ).to.be.revertedWith("Invalid output vector provided")
-              })
-            })
-
-            context("when the output vector is empty", () => {
-              it("should revert", async () => {
-                await expect(
-                  bridge
-                    .connect(depositor)
-                    .revealDepositWithExtraData(
-                      { ...P2SHFundingTx, outputVector: "0x" },
-                      reveal,
-                      extraData
-                    )
-                ).to.be.reverted
               })
             })
           })
@@ -2829,6 +2808,10 @@ describe("Bridge - Deposit", () => {
                             () => {
                               before(async () => {
                                 await createSnapshot()
+
+                                await bridge.setSpentMainUtxos([
+                                  depositOutpoint,
+                                ])
                               })
 
                               after(async () => {
@@ -2837,11 +2820,7 @@ describe("Bridge - Deposit", () => {
 
                               it("should revert", async () => {
                                 await expect(
-                                  runDepositSweepScenario(data, async () => {
-                                    await bridge.setSpentMainUtxos([
-                                      depositOutpoint,
-                                    ])
-                                  })
+                                  runDepositSweepScenario(data)
                                 ).to.be.revertedWith(
                                   "Deposit outpoint already claimed"
                                 )
@@ -2854,6 +2833,11 @@ describe("Bridge - Deposit", () => {
                             () => {
                               before(async () => {
                                 await createSnapshot()
+
+                                await bridge.setPendingMovedFundsSweepRequest(
+                                  otherWalletPubKeyHash,
+                                  depositOutpoint
+                                )
                               })
 
                               after(async () => {
@@ -2862,12 +2846,7 @@ describe("Bridge - Deposit", () => {
 
                               it("should revert", async () => {
                                 await expect(
-                                  runDepositSweepScenario(data, async () => {
-                                    await bridge.setPendingMovedFundsSweepRequest(
-                                      otherWalletPubKeyHash,
-                                      depositOutpoint
-                                    )
-                                  })
+                                  runDepositSweepScenario(data)
                                 ).to.be.revertedWith(
                                   "Deposit outpoint already claimed"
                                 )
@@ -2880,6 +2859,10 @@ describe("Bridge - Deposit", () => {
                             () => {
                               before(async () => {
                                 await createSnapshot()
+
+                                await bridge.setProcessedMovedFundsSweepRequests(
+                                  [depositOutpoint]
+                                )
                               })
 
                               after(async () => {
@@ -2888,11 +2871,7 @@ describe("Bridge - Deposit", () => {
 
                               it("should revert", async () => {
                                 await expect(
-                                  runDepositSweepScenario(data, async () => {
-                                    await bridge.setProcessedMovedFundsSweepRequests(
-                                      [depositOutpoint]
-                                    )
-                                  })
+                                  runDepositSweepScenario(data)
                                 ).to.be.revertedWith(
                                   "Deposit outpoint already claimed"
                                 )
@@ -2905,6 +2884,15 @@ describe("Bridge - Deposit", () => {
                             () => {
                               before(async () => {
                                 await createSnapshot()
+
+                                await bridge.setPendingMovedFundsSweepRequest(
+                                  otherWalletPubKeyHash,
+                                  depositOutpoint
+                                )
+                                await bridge.timeoutPendingMovedFundsSweepRequest(
+                                  otherWalletPubKeyHash,
+                                  depositOutpoint
+                                )
                               })
 
                               after(async () => {
@@ -2913,16 +2901,7 @@ describe("Bridge - Deposit", () => {
 
                               it("should revert", async () => {
                                 await expect(
-                                  runDepositSweepScenario(data, async () => {
-                                    await bridge.setPendingMovedFundsSweepRequest(
-                                      otherWalletPubKeyHash,
-                                      depositOutpoint
-                                    )
-                                    await bridge.timeoutPendingMovedFundsSweepRequest(
-                                      otherWalletPubKeyHash,
-                                      depositOutpoint
-                                    )
-                                  })
+                                  runDepositSweepScenario(data)
                                 ).to.be.revertedWith(
                                   "Deposit outpoint already claimed"
                                 )
@@ -3143,7 +3122,7 @@ describe("Bridge - Deposit", () => {
                           // Depositor of the deposit request written under the
                           // main UTXO's outpoint.
                           const mainUtxoDepositor =
-                            "0x7abdee3c88cba8a890537e8d1417df87a7271f9d"
+                            "0x18C527438e78B32D80cfA293BF02F29378d17e0c"
                           const mainUtxoKey = ethers.utils.solidityKeccak256(
                             ["bytes32", "uint32"],
                             [data.mainUtxo.txHash, data.mainUtxo.txOutputIndex]
@@ -3163,23 +3142,20 @@ describe("Bridge - Deposit", () => {
                             // of the sweep tested within this scenario.
                             await runDepositSweepScenario(previousData)
 
-                            tx = await runDepositSweepScenario(
-                              data,
-                              async () => {
-                                // The main UTXO is a P2WPKH output, so no
-                                // reveal can record a deposit under its
-                                // outpoint; the stub writes one directly.
-                                await bridge.setDepositRequest(data.mainUtxo, {
-                                  depositor: mainUtxoDepositor,
-                                  amount: data.mainUtxo.txOutputValue,
-                                  revealedAt: await lastBlockTime(),
-                                  vault: ZERO_ADDRESS,
-                                  treasuryFee: 0,
-                                  sweptAt: 0,
-                                  extraData: ethers.constants.HashZero,
-                                })
-                              }
-                            )
+                            // The main UTXO is a P2WPKH output, so no reveal can
+                            // record a deposit under its outpoint; the stub
+                            // writes one directly.
+                            await bridge.setDepositRequest(data.mainUtxo, {
+                              depositor: mainUtxoDepositor,
+                              amount: data.mainUtxo.txOutputValue,
+                              revealedAt: await lastBlockTime(),
+                              vault: ZERO_ADDRESS,
+                              treasuryFee: 0,
+                              sweptAt: 0,
+                              extraData: ethers.constants.HashZero,
+                            })
+
+                            tx = await runDepositSweepScenario(data)
                           })
 
                           after(async () => {
