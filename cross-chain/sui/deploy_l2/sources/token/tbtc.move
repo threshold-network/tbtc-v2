@@ -38,8 +38,11 @@ module l2_tbtc::TBTC {
         id: UID,
     }
 
-    /// A certificate proving an address is a minter
-    public struct MinterCap has key {
+    /// A certificate proving an address is a minter.
+    /// It keeps `store`: the gateway's `GatewayCapabilities` (a `key` struct)
+    /// holds one, and Sui rejects an upgrade that drops an ability from a
+    /// published struct. `mint` checks the registry instead.
+    public struct MinterCap has key, store {
         id: UID,
         minter: address,
     }
