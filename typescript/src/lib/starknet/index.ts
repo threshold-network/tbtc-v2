@@ -23,8 +23,9 @@ export * from "./abi"
  * Contract addresses for deployed tBTC contracts on StarkNet
  */
 const TBTC_CONTRACT_ADDRESSES: Record<string, string> = {
+  // StarkGate-bridged tBTC ("Starknet tBTC", 18 decimals).
   [Chains.StarkNet.Mainnet]:
-    "0x04a909347487d909a6629b56880e6e03ad3859e772048c4481f3fba88ea02c32", // TODO: verify against deployed StarkNet mainnet tBTC contract
+    "0x04daa17763b286d1e59b97c283c0b8c949994c361e426a28f743c67bdfe9a32f",
   [Chains.StarkNet.Sepolia]:
     "0x04e3bc49f130f9d0379082c24efd397a0eddfccdc6023a2f02a74d8527140276",
   // Test chain ID
