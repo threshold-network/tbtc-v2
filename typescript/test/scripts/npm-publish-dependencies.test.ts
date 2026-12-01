@@ -22,6 +22,12 @@ describe("SDK publish dependencies", () => {
   })
 
   it("publishes without resolving @keep-network/tbtc-v2 again", () => {
-    expect(publishWorkflow).to.not.include("@keep-network/tbtc-v2@")
+    // `yarn up` resolves the `latest` tag when no tag is given, so no command
+    // may name the package at all. Comments are free to mention it.
+    const commands = publishWorkflow
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n")
+    expect(commands).to.not.include("@keep-network/tbtc-v2")
   })
 })
