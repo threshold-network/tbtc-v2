@@ -1,6 +1,7 @@
 import { exercisePausedCrossChainImplementation } from "../utils/exercise-paused-cross-chain-implementation"
 import { expect } from "chai"
 import { BigNumber } from "ethers"
+import sinon from "sinon"
 import {
   testnetAddress,
   testnetPrivateKey,
@@ -1736,27 +1737,41 @@ describe("Deposits", () => {
                   expect(receipt.extraData).to.be.undefined
                 })
 
-                it("should set the refund locktime 270 days after creation", async () => {
-                  // The README's reveal deadline for paused cross-chain
-                  // receipts is derived from this duration.
-                  const refundLockDuration = 270 * 24 * 60 * 60
+                context("when the deposit is created at a known time", () => {
+                  const createdAt = 1700000000
+                  let clock: sinon.SinonFakeTimers
 
-                  const startedAt = Math.floor(Date.now() / 1000)
-                  const created = await depositService.initiateDeposit(
-                    "mjc2zGWypwpNyDi4ZxGbBNnUA84bfgiwYc"
-                  )
-                  const finishedAt = Math.floor(Date.now() / 1000)
+                  beforeEach(() => {
+                    // Fake only `Date` so promises and timers keep running.
+                    clock = sinon.useFakeTimers({
+                      now: createdAt * 1000,
+                      toFake: ["Date"],
+                    })
+                  })
 
-                  const refundLocktime = BigNumber.from(
-                    created
-                      .getReceipt()
-                      .refundLocktime.reverse()
-                      .toPrefixedString()
-                  ).toNumber()
-                  expect(refundLocktime).to.be.within(
-                    startedAt + refundLockDuration,
-                    finishedAt + refundLockDuration
-                  )
+                  afterEach(() => {
+                    clock.restore()
+                  })
+
+                  it("should set the refund locktime 270 days after creation", async () => {
+                    // The README's reveal deadline for paused cross-chain
+                    // receipts is derived from this duration.
+                    const refundLockDuration = 270 * 24 * 60 * 60
+
+                    const created = await depositService.initiateDeposit(
+                      "mjc2zGWypwpNyDi4ZxGbBNnUA84bfgiwYc"
+                    )
+
+                    const refundLocktime = BigNumber.from(
+                      created
+                        .getReceipt()
+                        .refundLocktime.reverse()
+                        .toPrefixedString()
+                    ).toNumber()
+                    expect(refundLocktime).to.be.equal(
+                      createdAt + refundLockDuration
+                    )
+                  })
                 })
               })
 
