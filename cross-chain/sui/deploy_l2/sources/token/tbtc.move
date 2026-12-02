@@ -150,9 +150,9 @@ module l2_tbtc::TBTC {
         vector::remove(&mut state.minters, index);
 
         // Note: This removes the minter from TokenState bookkeeping but does
-        // not destroy any previously issued MinterCap. Live minting still
-        // requires the TreasuryCap, and governance can stop gateway minting by
-        // pausing the gateway/token path.
+        // not destroy any previously issued MinterCap. `mint` asserts that the
+        // cap's minter is still registered, so a removed minter's cap can no
+        // longer mint; governance can also stop minting by pausing the token.
 
         event::emit(MinterRemoved { minter });
     }
