@@ -135,7 +135,10 @@ read-only.
    ```
 
    Expected: all 22 steps PASS, exit code 0. These are the fork's mainnet
-   values: mainnet's 150-day reveal-ahead period forces a 150-day term.
+   values: mainnet's 150-day reveal-ahead period forces a term of about 150
+   days. The 12960000s term is the 150-day figure the dry run used; the tBTC
+   SDK needs `depositRevealAheadPeriod + 3600` (12963600s), which script 98
+   enforces, so a mainnet term takes at least that.
 
    **Do not reuse them unchanged on Sepolia.** Every reservation needs:
    - every non-zero amount cap at or above the Bridge's
