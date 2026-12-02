@@ -75,7 +75,12 @@ reveal happens when the relayer's L1 transaction lands, so a delayed relayer
 can still miss the deadline. Confirm that the L1 Bridge emitted
 `DepositRevealed` for the deposit's funding outpoint (funding transaction hash
 and output index) and, while `depositRevealAheadPeriod` is positive, that the
-event's block has a timestamp at or before the deadline.
+event's block has a timestamp at or before the deadline. A raw
+`DepositRevealed` log carries `fundingTxHash` in Bitcoin's internal byte order:
+reverse all 32 bytes before comparing it with the txid that a Bitcoin wallet or
+explorer displays, or a successful reveal will look missing. The SDK's
+`tbtcContracts.bridge.getDepositRevealedEvents` already returns `fundingTxHash`
+in display order; `fundingOutputIndex` is the funding output's index either way.
 
 This change requires a new SDK release and adoption by consumers. It cannot
 stop older installed versions or direct contract calls. The `3.1.0-beta.0`
