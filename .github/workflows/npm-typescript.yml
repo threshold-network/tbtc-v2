@@ -42,19 +42,21 @@ jobs:
           corepack enable
           corepack prepare yarn@4.12.0 --activate
 
-      # We need this step because the `@keep-network/tbtc-v2` which we update in
-      # next step has an indirect dependency to `@summa-tx/relay-sol@2.0.2`
+      # We need this step because the `@keep-network/tbtc-v2` which this package
+      # depends on has an indirect dependency to `@summa-tx/relay-sol@2.0.2`
       # package, which downloads one of its sub-dependencies via unathenticated
       # `git://` protocol. That protocol is no longer supported. Thanks to this
       # step `https://` is used instead of `git://`.
       - name: Configure git to don't use unauthenticated protocol
         run: git config --global url."https://".insteadOf git://
 
-      - name: Resolve latest contracts
-        run: |
-          yarn up --exact \
-            '@keep-network/ecdsa@development' \
-            '@keep-network/tbtc-v2@development'
+      # `@keep-network/tbtc-v2` stays at the version pinned in package.json:
+      # the TypeChain inputs in `config.contracts` include
+      # `build/contracts/l2/...` artifacts that newer builds of the contracts
+      # no longer contain, so resolving its `development` tag here would
+      # break `yarn build`.
+      - name: Resolve latest ECDSA contracts
+        run: yarn up --exact '@keep-network/ecdsa@development'
 
       - name: Compile
         run: yarn build

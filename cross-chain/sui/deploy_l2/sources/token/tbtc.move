@@ -38,8 +38,12 @@ module l2_tbtc::TBTC {
         id: UID,
     }
 
-    /// A certificate proving an address is a minter
-    public struct MinterCap has key {
+    /// A certificate proving an address is a minter.
+    /// It has `store`: the gateway's `GatewayCapabilities` (a `key` struct,
+    /// whose fields need `store`) holds one, and Sui rejects an upgrade that
+    /// drops an ability from a published struct. As a cap can be transferred,
+    /// `mint` checks that its minter is still registered.
+    public struct MinterCap has key, store {
         id: UID,
         minter: address,
     }
@@ -146,9 +150,9 @@ module l2_tbtc::TBTC {
         vector::remove(&mut state.minters, index);
 
         // Note: This removes the minter from TokenState bookkeeping but does
-        // not destroy any previously issued MinterCap. Live minting still
-        // requires the TreasuryCap, and governance can stop gateway minting by
-        // pausing the gateway/token path.
+        // not destroy any previously issued MinterCap. `mint` asserts that the
+        // cap's minter is still registered, so a removed minter's cap can no
+        // longer mint; governance can also stop minting by pausing the token.
 
         event::emit(MinterRemoved { minter });
     }
