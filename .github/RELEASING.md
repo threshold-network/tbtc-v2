@@ -57,10 +57,11 @@ is pinned to a release whose extractor keeps every archive entry inside the
 download directory, so an extra or path-traversing entry stays where the checks
 below see it. Some earlier releases, v4.3.0 among them, bundle an extractor that
 can write outside that directory, for example over the npm configuration that
-holds the token. Before introducing the npm token, the publisher rejects missing
-or malformed artifact IDs/digests, additional files, symlinks, and a tarball
-whose SHA-256 differs from the preparation output. This explicit checksum check
-fails closed independently of the download action's own artifact digest check.
+setup-node writes for the token. Before introducing the npm token, the publisher
+rejects missing or malformed artifact IDs/digests, additional files, symlinks,
+and a tarball whose SHA-256 differs from the preparation output. This explicit
+checksum check fails closed independently of the download action's own artifact
+digest check.
 
 Before receiving the token, the publisher also reads package metadata with the
 `pacote` parser bundled with its pinned npm toolchain. It uses offline mode,
