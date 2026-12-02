@@ -13,7 +13,9 @@ import {
 import { Hex } from "../../src/lib/utils"
 import {
   ReservationsService,
+  RESERVATION_MIN_REVEAL_SLACK_SECONDS,
   RESERVATION_REVEAL_SLACK_SECONDS,
+  RESERVATION_UPPER_MARGIN_SECONDS,
 } from "../../src/services/reservations"
 import { EthereumAddress, BitcoinNetwork } from "../../src"
 import { MockBitcoinClient } from "../utils/mock-bitcoin-client"
@@ -467,6 +469,85 @@ describe("ReservationsService", () => {
         expect(result.refundLocktime).to.be.undefined
       })
     })
+
+    context(
+      "with the mainnet reveal-ahead period and a term shorter than reveal-ahead plus the default slack",
+      () => {
+        // A 152-day term leaves term + 24h - 1h - 150d = 255,600s of room
+        // above the reveal-ahead period, less than the 30-day default slack.
+        const TERM_152_DAYS = 13132800
+
+        beforeEach(() => {
+          mockReservations.registeredWallets = [makeWalletEvent(WALLET_A_PKH)]
+          mockReservations.setWalletState(WALLET_A_PKH, WalletState.Live)
+          mockReservations.depositParams.revealAheadPeriodSeconds =
+            MAINNET_LIKE.revealAheadPeriodSeconds
+          mockReservations.parameters.termSeconds = TERM_152_DAYS
+        })
+
+        it("should report go with the default slack", async () => {
+          const result = await service.checkReserveFeasibility({
+            amount: BigNumber.from(500000),
+          })
+
+          expect(result.go).to.be.true
+        })
+
+        it("should cut the default slack down to the far end of the window less the upper margin", async () => {
+          const now = Math.floor(Date.now() / 1000)
+          const result = await service.checkReserveFeasibility({
+            amount: BigNumber.from(500000),
+            now,
+          })
+
+          const locktime = BigNumber.from(
+            result.refundLocktime!.reverse().toPrefixedString()
+          ).toNumber()
+          expect(locktime).to.equal(
+            now + TERM_152_DAYS + 24 * 3600 - RESERVATION_UPPER_MARGIN_SECONDS
+          )
+        })
+
+        it("should use an explicitly given reveal slack as is", async () => {
+          const result = await service.checkReserveFeasibility({
+            amount: BigNumber.from(500000),
+            revealSlackSeconds: RESERVATION_REVEAL_SLACK_SECONDS,
+          })
+
+          expect(result.reasons).to.include("locktime-window-infeasible")
+        })
+
+        it("should keep exactly the minimum slack at a term of reveal-ahead plus one hour", async () => {
+          mockReservations.parameters.termSeconds =
+            MAINNET_LIKE.revealAheadPeriodSeconds + 3600
+          const now = Math.floor(Date.now() / 1000)
+          const result = await service.checkReserveFeasibility({
+            amount: BigNumber.from(500000),
+            now,
+          })
+
+          const locktime = BigNumber.from(
+            result.refundLocktime!.reverse().toPrefixedString()
+          ).toNumber()
+          expect(locktime).to.equal(
+            now +
+              MAINNET_LIKE.revealAheadPeriodSeconds +
+              RESERVATION_MIN_REVEAL_SLACK_SECONDS
+          )
+        })
+
+        it("should report locktime-slack-insufficient below a term of reveal-ahead plus one hour", async () => {
+          mockReservations.parameters.termSeconds =
+            MAINNET_LIKE.revealAheadPeriodSeconds + 3599
+
+          const result = await service.checkReserveFeasibility({
+            amount: BigNumber.from(500000),
+          })
+
+          expect(result.reasons).to.deep.equal(["locktime-slack-insufficient"])
+        })
+      }
+    )
   })
 
   describe("hand-off reserve gate", () => {
@@ -744,6 +825,62 @@ describe("ReservationsService", () => {
         ).to.be.rejectedWith("Reservations are currently disabled")
       })
     })
+
+    context(
+      "with the mainnet reveal-ahead period and a term shorter than reveal-ahead plus the default slack",
+      () => {
+        const TERM_152_DAYS = 13132800
+
+        beforeEach(() => {
+          mockBitcoinClient.network = BitcoinNetwork.Testnet
+          mockReservations.registeredWallets = [makeWalletEvent(WALLET_A_PKH)]
+          mockReservations.setWalletState(WALLET_A_PKH, WalletState.Live)
+          mockReservations.depositParams.revealAheadPeriodSeconds =
+            MAINNET_LIKE.revealAheadPeriodSeconds
+          mockReservations.parameters.termSeconds = TERM_152_DAYS
+        })
+
+        it("should generate a receipt with the default slack cut down to the window", async () => {
+          const before = Math.floor(Date.now() / 1000)
+          const result = await service.initiateReservedDeposit(
+            TESTNET_RECOVERY_ADDRESS,
+            BigNumber.from(500000)
+          )
+          const after = Math.floor(Date.now() / 1000)
+
+          const locktime = BigNumber.from(
+            result.receipt.refundLocktime.reverse().toPrefixedString()
+          ).toNumber()
+          const farEnd =
+            TERM_152_DAYS + 24 * 3600 - RESERVATION_UPPER_MARGIN_SECONDS
+          expect(locktime).to.be.within(before + farEnd, after + farEnd)
+        })
+
+        it("should use an explicitly given reveal slack as is", async () => {
+          await expect(
+            service.initiateReservedDeposit(
+              TESTNET_RECOVERY_ADDRESS,
+              BigNumber.from(500000),
+              { revealSlackSeconds: RESERVATION_REVEAL_SLACK_SECONDS }
+            )
+          ).to.be.rejectedWith(
+            "No refund locktime satisfies the reservation window"
+          )
+        })
+
+        it("should refuse a term below reveal-ahead plus one hour", async () => {
+          mockReservations.parameters.termSeconds =
+            MAINNET_LIKE.revealAheadPeriodSeconds + 3599
+
+          await expect(
+            service.initiateReservedDeposit(
+              TESTNET_RECOVERY_ADDRESS,
+              BigNumber.from(500000)
+            )
+          ).to.be.rejectedWith("Insufficient reveal slack")
+        })
+      }
+    )
 
     context("when a wallet can be resolved", () => {
       beforeEach(() => {

@@ -31,4 +31,18 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
 export default func
 
 func.tags = ["ReservationVault"]
-func.dependencies = ["Bank", "TBTCVault", "Bridge"]
+// No dependencies: this script reads the `Bank`, `TBTCVault` and `Bridge`
+// *records*, never the deploy scripts that write them. hardhat-deploy
+// resolves a script's `dependencies` before it consults `skip` (1.0.4,
+// `DeploymentsManager.executeDeployScripts`), so depending on those tags
+// re-runs 05, 07 and 06 whenever this tag runs. On a network that already
+// has a Bridge -- the Sepolia drill runs `--tags ReservationVault`, and the
+// mainnet ceremony needs this script's record -- 06 then aborts with
+// "Bridge was already deployed", after hardhat-deploy has re-deployed every
+// contract whose recorded deployment transaction no longer matches the build
+// and rewritten those records.
+//
+// A full deployment still runs this script after the records it reads: the
+// scripts run in path order (05, 06, 07 before 95). A local run that needs
+// those records built first passes the tags explicitly:
+// `--tags Bank,Bridge,TBTCVault,ReservationVault`.

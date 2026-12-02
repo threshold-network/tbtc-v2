@@ -30,7 +30,9 @@ import { EthereumAddress } from "../../lib/ethereum/address"
  * refund locktime of a reserved deposit. It matches the slack of the
  * ordinary SDK flow (a locktime far above the earliest admissible value)
  * so the depositor keeps days of margin between address generation and
- * reveal. Configurable per call.
+ * reveal. When the term leaves less room than this below the far end of
+ * the window, the default shrinks to that room; it is still held to
+ * {@link RESERVATION_MIN_REVEAL_SLACK_SECONDS}. Configurable per call.
  */
 export const RESERVATION_REVEAL_SLACK_SECONDS = 2592000
 
@@ -47,6 +49,23 @@ export const RESERVATION_UPPER_MARGIN_SECONDS = 3600
  * reveal can safely happen, so the check reports no-go.
  */
 export const RESERVATION_MIN_REVEAL_SLACK_SECONDS = 86400
+
+/**
+ * Reveal slack used when the caller gives none: the default slack, or the
+ * room left below the far end of the window when that is smaller. Without
+ * the cut, every term shorter than the reveal-ahead period plus the
+ * default slack would refuse a reserved deposit the window can hold.
+ * @param window The on-chain refund locktime window.
+ * @param upperMarginSeconds Margin kept below the far end of the window.
+ * @returns The slack in seconds, never negative.
+ */
+function defaultRevealSlack(
+  window: { lowerBound: number; upperBound: number },
+  upperMarginSeconds: number
+): number {
+  const room = window.upperBound - upperMarginSeconds - window.lowerBound
+  return Math.min(RESERVATION_REVEAL_SLACK_SECONDS, Math.max(room, 0))
+}
 
 /**
  * Go/no-go reasons for a reserved deposit.
@@ -96,7 +115,9 @@ export interface ReserveFeasibilityInput {
   now?: number
   /**
    * Slack in seconds added above the reveal-ahead period when choosing the
-   * refund locktime. Defaults to {@link RESERVATION_REVEAL_SLACK_SECONDS}.
+   * refund locktime. Defaults to {@link RESERVATION_REVEAL_SLACK_SECONDS},
+   * or to the room left in the window when that is smaller; a value given
+   * here is used as is.
    */
   revealSlackSeconds?: number
   /**
@@ -110,7 +131,9 @@ export interface InitiateReservedDepositOptions {
   walletPublicKeyHash?: Hex
   /**
    * Slack in seconds added above the reveal-ahead period when choosing the
-   * refund locktime. Defaults to {@link RESERVATION_REVEAL_SLACK_SECONDS}.
+   * refund locktime. Defaults to {@link RESERVATION_REVEAL_SLACK_SECONDS},
+   * or to the room left in the window when that is smaller; a value given
+   * here is used as is.
    */
   revealSlackSeconds?: number
   /**
@@ -206,10 +229,10 @@ export class ReservationsService {
     if (window === undefined) {
       reasons.push("locktime-window-infeasible")
     } else {
-      const revealSlack =
-        input.revealSlackSeconds ?? RESERVATION_REVEAL_SLACK_SECONDS
       const upperMargin =
         input.upperMarginSeconds ?? RESERVATION_UPPER_MARGIN_SECONDS
+      const revealSlack =
+        input.revealSlackSeconds ?? defaultRevealSlack(window, upperMargin)
       const earliest = window.lowerBound + revealSlack
       const latest = window.upperBound - upperMargin
 
@@ -405,10 +428,10 @@ export class ReservationsService {
       throw new Error("Reservations are currently disabled on this chain")
     }
 
-    const revealSlack =
-      options?.revealSlackSeconds ?? RESERVATION_REVEAL_SLACK_SECONDS
     const upperMargin =
       options?.upperMarginSeconds ?? RESERVATION_UPPER_MARGIN_SECONDS
+    const revealSlack =
+      options?.revealSlackSeconds ?? defaultRevealSlack(window, upperMargin)
     const earliest = window.lowerBound + revealSlack
     const latest = window.upperBound - upperMargin
 

@@ -267,6 +267,14 @@ minFeasibleTerm = lowest - 86400 + 3600
 
 where `depositRevealAheadPeriod` is read live from `Bridge.depositParameters()` and the constants are `REVEAL_DRIFT_SECONDS = 7200`, `DEPOSIT_REFUND_SAFETY_MARGIN = 86400`, `REVEAL_FEASIBILITY_MARGIN_SECONDS = 3600`. The chosen term must be at least `minFeasibleTerm`, otherwise the reveal window is empty or too thin and every reserved reveal reverts with `Refund locktime too far in the future for a reservation`. The formula is only meaningful while `depositRevealAheadPeriod > 0`; when it is zero the ahead-period check is disabled and the on-chain term bounds alone apply. A 90-day term is **not** a safe default — with a 150-day reveal-ahead period the minimum feasible term is 12,884,400s (149.125 days), so the term must be raised or `depositRevealAheadPeriod` lowered through `deploy/14_set_deposit_parameters.ts` governance.
 
+The tBTC SDK needs a slightly longer term than the chain. It keeps at least one day of reveal slack above the reveal-ahead period (`RESERVATION_MIN_REVEAL_SLACK_SECONDS`) and stays one hour below the `term + 24h` end of the window (`RESERVATION_UPPER_MARGIN_SECONDS`), so it can open a reserved deposit only when
+
+```
+sdkMinTerm = depositRevealAheadPeriod + 86400 + 3600 - 86400
+```
+
+that is `depositRevealAheadPeriod + 3600`: 12,963,600s (150.04 days) with a 150-day reveal-ahead period. Below it the SDK refuses every reserved deposit, so `deploy/98_generate_reservation_mainnet_calldata.ts` refuses such a term too. Between `sdkMinTerm` and `depositRevealAheadPeriod + 30 days - 23h` (15,469,200s with a 150-day period) the SDK shortens its default 30-day reveal slack to the room the window leaves, so a depositor gets less time between generating the deposit address and revealing it.
+
 The deposit-side bound is a live read, not a constant: `depositRevealAheadPeriod` can change between the begin and the finalize, so re-derive the feasible term against the value in force at finalize time.
 
 ### Stage 6 — Reserve-target decision (before activation)
@@ -743,7 +751,7 @@ The activation is not complete until the governance log contains, at minimum:
 - The five staged values (per-wallet cap, single-amount cap, `maxActiveReservations`, `maxThirdPartyReanchorHoldsPerWallet`, `handoffReserveWallets`) and the nine staged parameters, each with the environment-variable name it was generated from.
 - The Decision 1 arithmetic as evaluated: `reservationMaxTotalAmount` against `maxActiveReservations * reservationMaxSingleAmount`.
 - The `liveWalletsCount * maxReservationsPerWallet` slot-capacity check, with the block at which `liveWalletsCount` was read.
-- The chosen term, the `depositRevealAheadPeriod` in force at finalize time, and the derived `minFeasibleTerm`.
+- The chosen term, the `depositRevealAheadPeriod` in force at finalize time, and the derived `minFeasibleTerm` and `sdkMinTerm`.
 - The reserve target: the chosen value (or the explicit decision to accept zero), verified against `feeReserveTarget()` at a stated block.
 - The client activation block and the mined `setVaultStatus` block, proving the ordering gate was honoured.
 - The Threshold Council's written acknowledgement of the irreversibility of the vault choice, recorded before Stage 0 and naming the `RESERVATION_VAULT` address it covers, together with the client activation block the release owner recorded in that same entry.

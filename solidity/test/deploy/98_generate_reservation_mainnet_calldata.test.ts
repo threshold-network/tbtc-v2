@@ -267,11 +267,13 @@ describe("Deploy Script 98: Reservation Mainnet Calldata Generation", () => {
     const bridgeGovernanceOwner =
       overrides?.bridgeGovernanceOwner ?? KNOWN_COUNCIL_SAFE
     // Defaults keep VALID_ENV feasible: dust at the single-amount cap and a
-    // reveal-ahead period inside the 90-day term plus the 24h margin.
+    // reveal-ahead period one hour under the 90-day term, the longest that
+    // still leaves the tBTC SDK its one-day minimum reveal slack below the
+    // term plus the 24h margin less its 1h upper margin.
     const depositDustThreshold =
       overrides?.depositDustThreshold ?? BigInt(100000)
     const depositRevealAheadPeriod =
-      overrides?.depositRevealAheadPeriod ?? 7776000
+      overrides?.depositRevealAheadPeriod ?? 7776000 - 3600
     const bridgeGovernanceOnChain =
       overrides?.bridgeGovernanceOnChain ?? BRIDGE_GOVERNANCE_ADDRESS
     // The compiled artifact's own runtime: it carries every reservation
@@ -1095,13 +1097,23 @@ describe("Deploy Script 98: Reservation Mainnet Calldata Generation", () => {
       await expectRejection(func(mockHre), /depositRevealAheadPeriod/)
     })
 
-    it("should accept the longest reveal-ahead period whose reveal window is still positive", async () => {
+    it("should accept the longest reveal-ahead period the SDK can still serve", async () => {
+      // term 7,776,000s; reveal-ahead + 1d SDK slack + 1h SDK margin - 24h
+      // margin == term gives 7,776,000 - 3,600.
+      const { mockHre } = createMockHre({
+        depositRevealAheadPeriod: 7776000 - 3600,
+      })
+      await func(mockHre)
+    })
+
+    it("should reject a reveal-ahead period whose on-chain reveal window is positive but the SDK cannot serve", async () => {
       // term 7,776,000s; reveal-ahead + 2h drift - 24h margin + 1h feasibility
-      // margin == term gives 7,776,000 + 75,600.
+      // margin == term gives 7,776,000 + 75,600, the longest period the
+      // on-chain rules accept, which leaves the SDK no one-day slack.
       const { mockHre } = createMockHre({
         depositRevealAheadPeriod: 7776000 + 75600,
       })
-      await func(mockHre)
+      await expectRejection(func(mockHre), /tBTC SDK's minimum term/)
     })
 
     it("should throw when the dust threshold exceeds a non-zero amount cap", async () => {
@@ -1351,6 +1363,35 @@ describe("Deploy Script 98: Reservation Mainnet Calldata Generation", () => {
     it("should accept a 152-day term when the live reveal-ahead period is 150 days", async () => {
       // term 13,132,800s >= min feasible term 12,884,400s
       process.env.RESERVATION_TERM_SECONDS = "13132800"
+      const { mockHre } = createMockHre({
+        depositRevealAheadPeriod: 12_960_000,
+      })
+      const capture = captureConsoleLog()
+      let output: string
+      try {
+        await func(mockHre)
+      } finally {
+        output = capture.restore()
+      }
+      expect(output).to.include("Reserved-reveal window OK")
+    })
+
+    it("should reject a term the chain accepts but the SDK cannot serve when the live reveal-ahead period is 150 days", async () => {
+      // term 12,963,599s >= on-chain min feasible term 12,884,400s, but one
+      // second below the SDK min term 12,963,600s
+      // (= 12,960,000 + 86,400 + 3,600 - 86,400)
+      process.env.RESERVATION_TERM_SECONDS = "12963599"
+      const { mockHre } = createMockHre({
+        depositRevealAheadPeriod: 12_960_000,
+      })
+      await expectRejection(
+        func(mockHre),
+        /tBTC SDK's minimum term \(12963600s\)/
+      )
+    })
+
+    it("should accept the SDK's minimum term when the live reveal-ahead period is 150 days", async () => {
+      process.env.RESERVATION_TERM_SECONDS = "12963600"
       const { mockHre } = createMockHre({
         depositRevealAheadPeriod: 12_960_000,
       })

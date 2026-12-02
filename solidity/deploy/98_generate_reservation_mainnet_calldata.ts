@@ -52,6 +52,14 @@ const REVEAL_DRIFT_SECONDS = 7_200 // 2 hours
 // Margin subtracted from the reveal window so the guard only passes terms
 // with a strictly positive window.
 const REVEAL_FEASIBILITY_MARGIN_SECONDS = 3_600 // 1 hour
+// Mirrored from the tBTC SDK (typescript/src/services/reservations/
+// reservations-service.ts, RESERVATION_MIN_REVEAL_SLACK_SECONDS and
+// RESERVATION_UPPER_MARGIN_SECONDS). The SDK keeps at least this much slack
+// between the reveal-ahead period and the refund locktime it chooses, and
+// stays this far below the term + 24h end of the window, so it can open a
+// reserved deposit only when the term leaves room for both.
+const SDK_MIN_REVEAL_SLACK_SECONDS = 86_400 // 1 day
+const SDK_UPPER_MARGIN_SECONDS = 3_600 // 1 hour
 
 // Deploy-script guard, mirroring the on-chain bound. The Bridge now caps
 // `reservationDissolutionDelay` at
@@ -1358,6 +1366,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const depositParams = await read("Bridge", "depositParameters")
   const revealAheadPeriod = Number(depositParams.depositRevealAheadPeriod)
   let minFeasibleTerm = 0
+  let sdkMinTerm = 0
   if (revealAheadPeriod > 0) {
     const lowest = Math.max(
       revealAheadPeriod + REVEAL_DRIFT_SECONDS,
@@ -1379,12 +1388,37 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
           "governance."
       )
     }
+    // The chain accepts terms the SDK cannot serve: below this one the SDK
+    // refuses every reserved deposit, so integrators could open none.
+    sdkMinTerm =
+      revealAheadPeriod +
+      SDK_MIN_REVEAL_SLACK_SECONDS +
+      SDK_UPPER_MARGIN_SECONDS -
+      DEPOSIT_REFUND_SAFETY_MARGIN
+    if (RES_TERM_SECONDS < sdkMinTerm) {
+      throw new Error(
+        `RESERVATION_TERM_SECONDS (${RES_TERM_SECONDS}) is below the tBTC ` +
+          `SDK's minimum term (${sdkMinTerm}s) for the on-chain ` +
+          `depositRevealAheadPeriod (${revealAheadPeriod}s): the SDK keeps ` +
+          `at least ${SDK_MIN_REVEAL_SLACK_SECONDS}s of reveal slack above ` +
+          `the reveal-ahead period and stays ${SDK_UPPER_MARGIN_SECONDS}s ` +
+          `below term + ${DEPOSIT_REFUND_SAFETY_MARGIN}s, so it would refuse ` +
+          "every reserved deposit at this term. Raise " +
+          `RESERVATION_TERM_SECONDS to at least ${sdkMinTerm}s, or lower ` +
+          "depositRevealAheadPeriod via 14_set_deposit_parameters.ts " +
+          "governance."
+      )
+    }
   }
   console.log(
     `${
       `\nReserved-reveal window OK: term (${RES_TERM_SECONDS}s) vs ` +
       `depositRevealAheadPeriod (${revealAheadPeriod}s)`
-    }${revealAheadPeriod > 0 ? `, min feasible term ${minFeasibleTerm}s` : ""}`
+    }${
+      revealAheadPeriod > 0
+        ? `, min feasible term ${minFeasibleTerm}s, SDK min term ${sdkMinTerm}s`
+        : ""
+    }`
   )
 
   // The reveal-window guard above is stricter than the term check inside
