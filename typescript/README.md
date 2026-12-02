@@ -48,30 +48,34 @@ not send new BTC to previously generated cross-chain addresses. Keep
 funded-but-unrevealed receipts for later recovery; the SDK will not reveal
 them while this pause is active.
 
-The pause does not move the Bridge's reveal deadline. The Bridge rejects a
-reveal once the deposit's refund locktime is less than its
-`depositRevealAheadPeriod` away (see the Bridge contract's
-`depositParameters()`). SDK receipts set the refund locktime 270 days after
-they are created. Under the current mainnet settings, where the period is 150
-days, a mainnet receipt must be revealed within 120 days of its creation.
-After that deadline the deposit can no longer be minted, and its BTC can only
-be refunded once the refund locktime has passed. The Bridge reads the period
+The pause does not move the Bridge's reveal deadline. While the Bridge's
+`depositRevealAheadPeriod` (see the contract's `depositParameters()`) is
+positive, the Bridge rejects a reveal once the deposit's refund locktime is
+less than that period away; after that deadline the deposit can no longer be
+minted, and its BTC can only be refunded once the refund locktime has passed.
+SDK receipts set the refund locktime 270 days after they are created. Under
+the current mainnet settings, where the period is 150 days, a mainnet receipt
+must be revealed within 120 days of its creation. The Bridge reads the period
 when it processes the reveal, not when the deposit is funded, so a governance
 change after funding moves the deadline: an increase brings it forward. While
-you hold a receipt, recalculate its deadline as its decoded refund locktime
-minus the live `depositRevealAheadPeriod` returned by `depositParameters()`.
-The receipt's `refundLocktime` is a 4-byte little-endian Unix timestamp, which
-`BitcoinLocktimeUtils.locktimeToNumber` decodes from its hex string. Track the
-deadline of every funded receipt you keep: if it comes before the pause ends,
-the deposit can be minted only by a reveal made outside the SDK before the
-deadline.
+you hold a funded receipt and the live `depositRevealAheadPeriod` returned by
+`depositParameters()` is positive, recalculate its deadline as its decoded
+refund locktime minus that period and track it: if it comes before the pause
+ends, the deposit can be minted only by a reveal made outside the SDK at or
+before the deadline. The receipt's `refundLocktime` is a 4-byte little-endian
+Unix timestamp, which `BitcoinLocktimeUtils.locktimeToNumber` decodes from its
+hex string. When the period is zero, the Bridge enforces no reveal deadline: the
+deposit remains revealable after its refund locktime, while its BTC is also
+refundable, so a refund is not the only option left. A reveal and an unspent
+funding output are prerequisites for a sweep, not a guarantee of one.
 
 A successful destination-chain (L2) `initializeDeposit` transaction only emits
 an event for the relayer and does not reveal the deposit by itself. The Bridge
 reveal happens when the relayer's L1 transaction lands, so a delayed relayer
 can still miss the deadline. Confirm that the L1 Bridge emitted
 `DepositRevealed` for the deposit's funding outpoint (funding transaction hash
-and output index) in a block whose timestamp is at or before the deadline.
+and output index) and, while `depositRevealAheadPeriod` is positive, that the
+event's block has a timestamp at or before the deadline.
 
 This change requires a new SDK release and adoption by consumers. It cannot
 stop older installed versions or direct contract calls. The `3.1.0-beta.0`
