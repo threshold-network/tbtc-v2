@@ -107,6 +107,7 @@ export interface BitcoinDepositor {
    * @param vault Optional parameter denoting the vault the given deposit
    *        should be routed to
    * @returns Transaction hash of the reveal deposit transaction or full transaction receipt.
+   * @throws The built-in SDK adapters reject while cross-chain deposits are paused.
    */
   initializeDeposit(
     depositTx: BitcoinRawTxVectors,
@@ -136,6 +137,7 @@ export interface L2BitcoinRedeemer {
    * @param amount - The amount to be redeemed with the precision of the tBTC
    *        on-chain token contract.
    * @returns Transaction hash of the approve and call transaction.
+   * @throws The built-in SDK adapters reject while cross-chain redemptions are paused.
    */
   requestRedemption(
     amount: BigNumber,
@@ -185,6 +187,7 @@ export type L1BitcoinDepositor = BitcoinDepositor & {
    *        should be routed to
    * @returns Transaction hash of the reveal deposit transaction or a
    *         transaction result object for non-EVM chains.
+   * @throws The built-in SDK adapter rejects while cross-chain deposits are paused.
    */
   initializeDeposit(
     depositTx: BitcoinRawTxVectors,
@@ -215,6 +218,7 @@ export interface L1BitcoinRedeemer {
    *        tokens.
    * @param encodedVm - The encoded VM of the redemption.
    * @returns Transaction hash of the approve and call transaction.
+   * @throws The built-in SDK adapter rejects while cross-chain redemptions are paused.
    */
   requestRedemption(
     walletPublicKey: Hex,

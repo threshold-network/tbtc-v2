@@ -11,6 +11,7 @@ trustless tokenized Bitcoin to their users.
 
 **Table of contents:**
 
+- [Temporary cross-chain pause](#temporary-cross-chain-pause)
 - [Quickstart](#quickstart)
   - [Installation](#installation)
   - [Usage](#usage)
@@ -36,8 +37,10 @@ configuration or environment override.
 Stored receipts cannot reliably identify whether their depositor depends on a
 relayer. The SDK therefore also refuses new receipts, Bitcoin funding and mint
 reveals for any deposit carrying `extraData`, including custom proxies and
-receipts reconstructed without a proxy. This includes relayed L1 deposits and
-other metadata-bearing integrations while the pause is active.
+receipts reconstructed without a proxy. This includes relayed L1 deposits.
+For `AbstractBTCDepositor` integrations using `extraData`, the pause applies
+to SDK paths such as `initiateDepositWithProxy`, `DepositFunding` and
+`Deposit.initiateMinting`.
 
 Ordinary Ethereum deposits and Ethereum redemptions remain available. Custom
 proxies without `extraData` that do not use a built-in cross-chain adapter cannot
@@ -48,47 +51,53 @@ not send new BTC to previously generated cross-chain addresses. Keep
 funded-but-unrevealed receipts for later recovery; the SDK will not reveal
 them while this pause is active.
 
-The pause does not move the Bridge's reveal deadline. While the Bridge's
-`depositRevealAheadPeriod` (see the contract's `depositParameters()`) is
-positive, the Bridge rejects a reveal once the deposit's refund locktime is
-less than that period away; after that deadline the deposit can no longer be
-minted, and its BTC can only be refunded once the refund locktime has passed.
-SDK receipts set the refund locktime 270 days after they are created. Under
-the current mainnet settings, where the period is 150 days, a mainnet receipt
-must be revealed within 120 days of its creation. The Bridge reads the period
-when it processes the reveal, not when the deposit is funded, so a governance
-change after funding moves the deadline: an increase brings it forward. While
-you hold a funded receipt and the live `depositRevealAheadPeriod` returned by
-`depositParameters()` is positive, recalculate its deadline as its decoded
-refund locktime minus that period and track it: if it comes before the pause
-ends, the deposit can be minted only by a reveal made outside the SDK at or
-before the deadline. The receipt's `refundLocktime` is a 4-byte little-endian
-Unix timestamp, which `BitcoinLocktimeUtils.locktimeToNumber` decodes from its
-hex string. When the period is zero, the Bridge enforces no reveal deadline. A
-reveal and an unspent funding output are prerequisites for a sweep, not a
-guarantee of one. The tBTC wallets apply a rule of their own, separate from the
-Bridge's reveal check and independent of the period: starting 24 hours before a
-deposit's refund locktime, they do not accept a deposit sweep proposal that
-includes it. A reveal made after that point, including one the Bridge accepts
-after the refund locktime, does not reopen the standard sweep path, so the
-deposit will not be swept or minted. If the funding output is still unspent,
-recover the BTC with a refund transaction once the refund locktime has passed.
+The Bridge enforces its reveal deadline during the pause. Decode the receipt's
+4-byte little-endian refund locktime with
+`BitcoinLocktimeUtils.locktimeToNumber(receipt.refundLocktime.toString())`.
+Read `depositRevealAheadPeriod` from the Bridge's `depositParameters()`.
+For a positive period, the L1 reveal must land at or before the decoded
+locktime minus that period. SDK receipts set the locktime 270 days after
+creation, giving holders 120 days to reveal under the current 150-day mainnet
+period. Keep tracking the live period while the funding output is unspent and
+the receipt is unrevealed. The Bridge checks the period when the reveal executes.
+A governance increase can bring the deadline forward, and a decrease can reopen
+the window for a receipt that missed the previous deadline. A zero period
+disables the Bridge's reveal deadline. If the deadline falls during the pause,
+minting under those settings requires a timely reveal outside this SDK.
+
+A standard sweep requires an unspent funding output. When the wallet validates
+a sweep proposal, the reveal must be **more than 2 hours old** and the refund
+locktime must be **more than 24 hours away**. The reveal must therefore land
+**more than 26 hours before the locktime** for a standard sweep to be possible.
+Allow time for the wallet to propose the sweep. A later reveal can pass the
+Bridge's check even when the standard sweep window has closed.
+
+To refund an unspent output, wait until Bitcoin's median time past (the median
+timestamp of the last 11 blocks) exceeds the decoded refund locktime. This
+typically occurs about an hour after the wall clock reaches that timestamp.
+Broadcast the refund, check that it entered the mempool or a block, and track it
+until confirmed. The SDK can return a txid even if nodes rejected the broadcast.
 
 A successful destination-chain (L2) `initializeDeposit` transaction only emits
 an event for the relayer and does not reveal the deposit by itself. The Bridge
 reveal happens when the relayer's L1 transaction lands, so a delayed relayer
-can still miss the deadline. Confirm that the L1 Bridge emitted
-`DepositRevealed` for the deposit's funding outpoint (funding transaction hash
-and output index). The Bridge emits it only for a reveal that passed every check
-in force when it executed, including any reveal deadline, so the event alone
-confirms the reveal and a later change to the period does not undo it; checking
-the event against a deadline computed from the current period can make a
-successful reveal look late. A raw
-`DepositRevealed` log carries `fundingTxHash` in Bitcoin's internal byte order:
-reverse all 32 bytes before comparing it with the txid that a Bitcoin wallet or
-explorer displays, or a successful reveal will look missing. The SDK's
-`tbtcContracts.bridge.getDepositRevealedEvents` already returns `fundingTxHash`
-in display order; `fundingOutputIndex` is the funding output's index either way.
+can still miss the deadline. Monitor the L1 Bridge until a finalized block
+contains `DepositRevealed` for the deposit's funding outpoint (funding
+transaction hash and output index). A reorganization can remove an event seen
+at the chain tip. The finalized event confirms that the reveal passed the checks
+in force when it executed, even if governance later changes the period. A raw
+`DepositRevealed` log carries `fundingTxHash` in Bitcoin's internal byte order.
+Reverse all 32 bytes before comparing it with the txid displayed by a wallet or
+explorer.
+The SDK's `tbtcContracts.bridge.getDepositRevealedEvents` already returns
+`fundingTxHash` in display order. In both cases, also match `fundingOutputIndex`.
+
+If you submitted an L2 redemption before the pause, keep the original L2
+transaction hash and, if available, the signed Wormhole message (VAA). Check
+whether that request reached L1. If it is still pending, give your integrator
+or relayer the original transaction hash so they can trace it. The SDK pauses
+`relayRedemptionRequestToL1`. A later relay requires a VAA that the L1
+contracts can still verify.
 
 This change requires a new SDK release and adoption by consumers. It cannot
 stop older installed versions or direct contract calls. The `3.1.0-beta.0`

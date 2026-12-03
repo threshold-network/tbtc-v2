@@ -190,6 +190,11 @@ Target chain hash of the initiate minting transaction.
 
 **`Throws`**
 
+When the SDK pause is active and either the receipt carries
+        `extraData` or the proxy is a `CrossChainDepositor`.
+
+**`Throws`**
+
 Throws an error if there are no funding transactions while using
         the default funding detection mode.
 
@@ -206,7 +211,7 @@ Throws an error if the funding outpoint was already used to
 
 #### Defined in
 
-[services/deposits/deposit.ts:131](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L131)
+[services/deposits/deposit.ts:133](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L133)
 
 ___
 

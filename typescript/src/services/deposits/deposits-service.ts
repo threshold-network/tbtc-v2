@@ -88,6 +88,7 @@ export class DepositsService {
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
    *         - The default depositor is not set
+   *         - The SDK pause is active and `extraData` is supplied
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The optional extra data is set but is not 32-byte or equals
@@ -127,6 +128,8 @@ export class DepositsService {
    *                  deposit script. Cannot be equal to 32 zero bytes.
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
+   *         - The SDK pause is active and either `extraData` is supplied or
+   *           the proxy is a `CrossChainDepositor`
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The optional extra data is set but is not 32-byte or equals
@@ -176,6 +179,7 @@ export class DepositsService {
    * @param destinationChainName Name of the L2 chain the deposit is targeting.
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
+   *         - Cross-chain deposits are paused in the SDK
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The cross-chain contracts for the given L2 chain are not

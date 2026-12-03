@@ -120,6 +120,8 @@ export class Deposit {
    * @param fundingOutpoint Optional parameter. Can be used to point
    *        the funding transaction's outpoint manually.
    * @returns Target chain hash of the initiate minting transaction.
+   * @throws When the SDK pause is active and either the receipt carries
+   *         `extraData` or the proxy is a `CrossChainDepositor`.
    * @throws Throws an error if there are no funding transactions while using
    *         the default funding detection mode.
    * @throws Throws an error if the provided funding outpoint does not

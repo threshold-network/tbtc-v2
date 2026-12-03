@@ -96,12 +96,17 @@ UTXOs are selected for transaction funding based on their types. UTXOs
 
 **`Throws`**
 
+When the SDK pause is active and the receipt carries
+        `extraData`.
+
+**`Throws`**
+
 When the sum of the selected UTXOs is insufficient to cover
        the deposit amount and transaction fee.
 
 #### Defined in
 
-[services/deposits/funding.ts:63](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L63)
+[services/deposits/funding.ts:65](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L65)
 
 ___
 
@@ -146,12 +151,17 @@ UTXOs are selected for transaction funding based on their types. UTXOs
 
 **`Throws`**
 
+When the SDK pause is active and the receipt carries
+        `extraData`.
+
+**`Throws`**
+
 When the sum of the selected UTXOs is insufficient to cover
        the deposit amount and transaction fee.
 
 #### Defined in
 
-[services/deposits/funding.ts:186](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L186)
+[services/deposits/funding.ts:190](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L190)
 
 ___
 

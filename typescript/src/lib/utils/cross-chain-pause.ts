@@ -10,6 +10,7 @@
 export function assertCrossChainOperationsAllowed(): void {
   throw new Error(
     "Cross-chain deposits and redemptions are temporarily paused. " +
+      "The pause also covers L1 deposits with extraData. " +
       "Preserve existing receipts and monitor pending transactions."
   )
 }

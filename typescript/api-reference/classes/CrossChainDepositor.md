@@ -158,6 +158,10 @@ Reveals the given deposit depending on the reveal mode.
 
 `Promise`\<[`Hex`](Hex.md)\>
 
+**`Throws`**
+
+While cross-chain deposits are paused in the SDK.
+
 **`See`**
 
  - for reveal modes description.
@@ -169,4 +173,4 @@ Reveals the given deposit depending on the reveal mode.
 
 #### Defined in
 
-[services/deposits/cross-chain.ts:90](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/cross-chain.ts#L90)
+[services/deposits/cross-chain.ts:91](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/cross-chain.ts#L91)

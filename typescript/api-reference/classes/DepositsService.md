@@ -143,7 +143,7 @@ Handle to tBTC contracts.
 
 #### Defined in
 
-[services/deposits/deposits-service.ts:212](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L212)
+[services/deposits/deposits-service.ts:216](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L216)
 
 ___
 
@@ -178,6 +178,7 @@ Handle to the initiated deposit process.
 **`Throws`**
 
 Throws an error if one of the following occurs:
+        - Cross-chain deposits are paused in the SDK
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The cross-chain contracts for the given L2 chain are not
@@ -197,7 +198,7 @@ This is actually a call to initiateDepositWithProxy with a built-in
 
 #### Defined in
 
-[services/deposits/deposits-service.ts:190](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L190)
+[services/deposits/deposits-service.ts:194](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L194)
 
 ___
 
@@ -224,6 +225,7 @@ Handle to the initiated deposit process.
 
 Throws an error if one of the following occurs:
         - The default depositor is not set
+        - The SDK pause is active and `extraData` is supplied
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The optional extra data is set but is not 32-byte or equals
@@ -231,7 +233,7 @@ Throws an error if one of the following occurs:
 
 #### Defined in
 
-[services/deposits/deposits-service.ts:96](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L96)
+[services/deposits/deposits-service.ts:97](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L97)
 
 ___
 
@@ -266,6 +268,8 @@ DepositorProxy
 **`Throws`**
 
 Throws an error if one of the following occurs:
+        - The SDK pause is active and either `extraData` is supplied or
+          the proxy is a `CrossChainDepositor`
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The optional extra data is set but is not 32-byte or equals
@@ -273,7 +277,7 @@ Throws an error if one of the following occurs:
 
 #### Defined in
 
-[services/deposits/deposits-service.ts:135](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L135)
+[services/deposits/deposits-service.ts:138](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L138)
 
 ___
 
@@ -326,4 +330,4 @@ Typically, there is no need to use this method when DepositsService
 
 #### Defined in
 
-[services/deposits/deposits-service.ts:296](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L296)
+[services/deposits/deposits-service.ts:300](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L300)

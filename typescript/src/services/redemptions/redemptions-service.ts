@@ -198,6 +198,7 @@ export class RedemptionsService {
    * @returns Object containing:
    *          - Target chain hash of the request redemption transaction
    *            (for example, Ethereum transaction hash)
+   * @throws While cross-chain redemptions are paused in the SDK.
    */
   async requestCrossChainRedemption(
     bitcoinRedeemerAddress: string,
@@ -241,6 +242,7 @@ export class RedemptionsService {
    *        will be sent. Can be raw hex (with or without 0x prefix) representing
    *        the output script directly.
    * @returns Object containing the target chain transaction hash.
+   * @throws While cross-chain redemptions are paused in the SDK.
    * @throws Throws an error if cross-chain contracts are not initialized for
    *         the specified L2 chain.
    * @throws Throws an error if no wallet with sufficient funds can be found.

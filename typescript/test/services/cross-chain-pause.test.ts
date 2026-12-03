@@ -150,6 +150,24 @@ describe("temporary cross-chain pause", () => {
     expect(activeWallet.called).to.be.false
   })
 
+  it("rejects a built-in cross-chain proxy without extraData before creating a receipt", async () => {
+    const proxy = new CrossChainDepositor(crossChainContracts)
+    const identifier = sinon.spy(proxy, "getChainIdentifier")
+    const activeWallet = sinon.spy(
+      tbtcContracts.bridge,
+      "activeWalletPublicKey"
+    )
+    const service = new DepositsService(tbtcContracts, bitcoinClient)
+    const recoveryAddress =
+      depositRefundOfWitnessDepositAndWitnessRefunderAddress.refunderAddress
+
+    await expect(
+      service.initiateDepositWithProxy(recoveryAddress, proxy)
+    ).to.be.rejectedWith(paused)
+    expect(identifier.called).to.be.false
+    expect(activeWallet.called).to.be.false
+  })
+
   it("rejects new metadata-bearing receipts through either generic deposit API", async () => {
     const service = new DepositsService(tbtcContracts, bitcoinClient)
     service.setDefaultDepositor(receipt.depositor)
@@ -203,6 +221,31 @@ describe("temporary cross-chain pause", () => {
       if (proxy) expect(proxy.revealDepositLog).to.be.empty
     })
   }
+
+  it("rejects minting a restored metadata-free receipt with a built-in cross-chain proxy", async () => {
+    const proxy = new CrossChainDepositor(crossChainContracts)
+    const deposit = await Deposit.fromReceipt(
+      funded.data,
+      tbtcContracts,
+      bitcoinClient,
+      proxy
+    )
+    const fundingLookup = sinon.spy(
+      bitcoinClient,
+      "findAllUnspentTransactionOutputs"
+    )
+    const rawTransaction = sinon.spy(bitcoinClient, "getRawTransaction")
+    const reveal = sinon.spy(proxy, "revealDeposit")
+
+    expect(deposit.getReceipt().extraData).to.be.undefined
+    await expect(deposit.initiateMinting()).to.be.rejectedWith(paused)
+    await expect(deposit.initiateMinting(funded.utxo)).to.be.rejectedWith(
+      paused
+    )
+    expect(fundingLookup.called).to.be.false
+    expect(rawTransaction.called).to.be.false
+    expect(reveal.called).to.be.false
+  })
 
   it("blocks funding a saved cross-chain script before reading UTXOs, signing, or broadcasting", async () => {
     const funding = DepositFunding.fromScript(
