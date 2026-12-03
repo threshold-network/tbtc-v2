@@ -64,10 +64,15 @@ refund locktime minus that period and track it: if it comes before the pause
 ends, the deposit can be minted only by a reveal made outside the SDK at or
 before the deadline. The receipt's `refundLocktime` is a 4-byte little-endian
 Unix timestamp, which `BitcoinLocktimeUtils.locktimeToNumber` decodes from its
-hex string. When the period is zero, the Bridge enforces no reveal deadline: the
-deposit remains revealable after its refund locktime, while its BTC is also
-refundable, so a refund is not the only option left. A reveal and an unspent
-funding output are prerequisites for a sweep, not a guarantee of one.
+hex string. When the period is zero, the Bridge enforces no reveal deadline. A
+reveal and an unspent funding output are prerequisites for a sweep, not a
+guarantee of one. The tBTC wallets apply a rule of their own, separate from the
+Bridge's reveal check and independent of the period: starting 24 hours before a
+deposit's refund locktime, they do not accept a deposit sweep proposal that
+includes it. A reveal made after that point, including one the Bridge accepts
+after the refund locktime, does not reopen the standard sweep path, so the
+deposit will not be swept or minted. If the funding output is still unspent,
+recover the BTC with a refund transaction once the refund locktime has passed.
 
 A successful destination-chain (L2) `initializeDeposit` transaction only emits
 an event for the relayer and does not reveal the deposit by itself. The Bridge
