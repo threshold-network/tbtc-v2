@@ -1,3 +1,4 @@
+import { assertCrossChainOperationsAllowed } from "../../lib/utils/cross-chain-pause"
 import {
   ChainIdentifier,
   CrossChainInterfaces,
@@ -87,6 +88,7 @@ export class DepositsService {
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
    *         - The default depositor is not set
+   *         - The SDK pause is active and `extraData` is supplied
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The optional extra data is set but is not 32-byte or equals
@@ -126,6 +128,8 @@ export class DepositsService {
    *                  deposit script. Cannot be equal to 32 zero bytes.
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
+   *         - The SDK pause is active and either `extraData` is supplied or
+   *           the proxy is a `CrossChainDepositor`
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The optional extra data is set but is not 32-byte or equals
@@ -136,6 +140,13 @@ export class DepositsService {
     depositorProxy: DepositorProxy,
     extraData?: Hex
   ): Promise<Deposit> {
+    if (
+      extraData !== undefined ||
+      depositorProxy instanceof CrossChainDepositor
+    ) {
+      assertCrossChainOperationsAllowed()
+    }
+
     const receipt = await this.generateDepositReceipt(
       bitcoinRecoveryAddress,
       depositorProxy.getChainIdentifier(),
@@ -168,6 +179,7 @@ export class DepositsService {
    * @param destinationChainName Name of the L2 chain the deposit is targeting.
    * @returns Handle to the initiated deposit process.
    * @throws Throws an error if one of the following occurs:
+   *         - Cross-chain deposits are paused in the SDK
    *         - There are no active wallet in the Bridge contract
    *         - The Bitcoin recovery address is not a valid P2(W)PKH
    *         - The cross-chain contracts for the given L2 chain are not
@@ -183,6 +195,8 @@ export class DepositsService {
     bitcoinRecoveryAddress: string,
     destinationChainName: DestinationChainName
   ): Promise<Deposit> {
+    assertCrossChainOperationsAllowed()
+
     const crossChainContracts = this.#crossChainContracts(destinationChainName)
     if (!crossChainContracts) {
       throw new Error(
@@ -204,6 +218,12 @@ export class DepositsService {
     depositor: ChainIdentifier,
     extraData?: Hex
   ): Promise<DepositReceipt> {
+    // Metadata receipts do not identify whether their proxy depends on a
+    // relayer. Refuse them even when a custom proxy hides the cross-chain type.
+    if (extraData !== undefined) {
+      assertCrossChainOperationsAllowed()
+    }
+
     const blindingFactor = Hex.from(crypto.randomBytes(8))
 
     const walletPublicKey =
