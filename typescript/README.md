@@ -79,8 +79,11 @@ an event for the relayer and does not reveal the deposit by itself. The Bridge
 reveal happens when the relayer's L1 transaction lands, so a delayed relayer
 can still miss the deadline. Confirm that the L1 Bridge emitted
 `DepositRevealed` for the deposit's funding outpoint (funding transaction hash
-and output index) and, while `depositRevealAheadPeriod` is positive, that the
-event's block has a timestamp at or before the deadline. A raw
+and output index). The Bridge emits it only for a reveal that passed every check
+in force when it executed, including any reveal deadline, so the event alone
+confirms the reveal and a later change to the period does not undo it; checking
+the event against a deadline computed from the current period can make a
+successful reveal look late. A raw
 `DepositRevealed` log carries `fundingTxHash` in Bitcoin's internal byte order:
 reverse all 32 bytes before comparing it with the txid that a Bitcoin wallet or
 explorer displays, or a successful reveal will look missing. The SDK's
