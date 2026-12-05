@@ -35,6 +35,10 @@ const legacyDecodedDestinationChainDepositOwner = `0x0000${"00".repeat(
 const wrongChainLegacyDestinationChainDepositOwner = `0x0021${"00".repeat(
   10
 )}${"22".repeat(20)}`
+// Slot of `defaultSupportedChain` in the implementation deployed before the
+// fixed-destination upgrade. The destination chain reuses it, so an upgraded
+// proxy starts out with the old default chain as its destination.
+const LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT = 209
 
 const loadFixture = (vault: string) => ({
   fundingTx: {
@@ -215,11 +219,20 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("repairs the inherited destination and Bridge of an upgraded proxy", async () => {
     const [, relayer] = await ethers.getSigners()
-    // An upgraded proxy keeps the chain stored in the reused destination
-    // slot, and the Bridge set at its initialization may have no code.
+    // An upgraded proxy keeps the default chain the old implementation
+    // stored in the slot the destination reuses, and the Bridge set at its
+    // initialization may have no code. The old chain goes into that slot
+    // directly rather than through the fixed-destination initializer.
     const codelessBridge = ethers.Wallet.createRandom().address
     const upgraded = await deployDepositorProxy(
       codelessBridge,
+      WORMHOLE_CHAIN_DESTINATION
+    )
+    await setLegacyDefaultSupportedChain(
+      upgraded.address,
+      UPDATED_WORMHOLE_CHAIN_DESTINATION
+    )
+    expect(await upgraded.destinationChainId()).to.equal(
       UPDATED_WORMHOLE_CHAIN_DESTINATION
     )
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
@@ -1547,6 +1560,17 @@ async function calculateTbtcAmount(
     .sub(deposit.treasuryFee)
     .sub(depositTxMaxFee)
     .mul(TBTC_SATOSHI_MULTIPLIER)
+}
+
+async function setLegacyDefaultSupportedChain(
+  contractAddress: string,
+  chainId: number
+) {
+  await ethers.provider.send("hardhat_setStorageAt", [
+    contractAddress,
+    ethers.utils.hexValue(LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT),
+    ethers.utils.hexZeroPad(BigNumber.from(chainId).toHexString(), 32),
+  ])
 }
 
 async function clearDestinationChainIdSlot(

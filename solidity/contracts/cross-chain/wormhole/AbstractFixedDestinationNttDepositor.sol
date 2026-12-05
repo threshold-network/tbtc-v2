@@ -50,8 +50,12 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///      `upgrade`, not `upgradeAndCall`, because `onlyOwner` would see
     ///      the proxy admin as the caller; the owner then calls this before
     ///      any deposit is initialized. Like `setDestinationChainId`, it
-    ///      reverts once a deposit has been initialized. Shared by both
-    ///      children so the two copies cannot silently diverge.
+    ///      reverts once a deposit has been initialized after the upgrade.
+    ///      Deposits initialized before the upgrade do not set that lock,
+    ///      and each finalizes only if its packed chain ID matches the
+    ///      destination, so check that none is in flight before upgrading.
+    ///      Shared by both children so the two copies cannot silently
+    ///      diverge.
     function initializeV2DestinationChain(uint16 _destinationChainId)
         external
         onlyOwner
