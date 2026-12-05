@@ -19,6 +19,11 @@ abstract contract AbstractFixedDestinationNttDepositor is
     uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK =
         type(uint240).max;
 
+    /// @dev Wormhole chain IDs of the non-EVM destinations whose NTT spokes
+    ///      take any 32-byte recipient.
+    uint16 private constant SOLANA_WORMHOLE_CHAIN_ID = 1;
+    uint16 private constant SUI_WORMHOLE_CHAIN_ID = 21;
+
     /// @dev Transceiver instructions for a transfer that carries none: the
     ///      one-byte instruction count, zero. NttManager parses the
     ///      instructions before it quotes or transfers, and reverts with
@@ -125,11 +130,17 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///         `setDestinationChainId`.
     function _destinationChainLocked() internal view virtual returns (bool);
 
-    /// @notice Requires destination configuration before deposit initialization.
-    function _beforeDepositInitialized(
-        bytes32 // destinationChainDepositOwner
-    ) internal view override {
-        _destinationChain();
+    /// @notice Requires a configured destination and a recipient it can
+    ///         deliver to before deposit initialization.
+    function _beforeDepositInitialized(bytes32 destinationChainDepositOwner)
+        internal
+        view
+        override
+    {
+        _requireDeliverableRecipient(
+            _destinationChain(),
+            destinationChainDepositOwner
+        );
     }
 
     /// @notice Decodes legacy packed recipients for in-flight upgraded deposits.
@@ -149,11 +160,13 @@ abstract contract AbstractFixedDestinationNttDepositor is
             "Legacy destination chain mismatch"
         );
 
-        return
-            bytes32(
-                uint256(destinationChainDepositOwner) &
-                    LEGACY_DESTINATION_RECEIVER_MASK
-            );
+        bytes32 legacyRecipient = bytes32(
+            uint256(destinationChainDepositOwner) &
+                LEGACY_DESTINATION_RECEIVER_MASK
+        );
+        _requireDeliverableRecipient(legacyDestinationChain, legacyRecipient);
+
+        return legacyRecipient;
     }
 
     /// @notice Returns the configured destination chain and reverts if unset.
@@ -169,4 +182,30 @@ abstract contract AbstractFixedDestinationNttDepositor is
         view
         virtual
         returns (bool);
+
+    /// @notice Requires a recipient the destination's NTT spoke can deliver
+    ///         to.
+    /// @dev Every destination other than Solana and Sui is treated as an EVM
+    ///      chain. Its NttManager converts the recipient with
+    ///      `fromWormholeFormat`, which reverts on any nonzero byte in the
+    ///      high 12, so the transfer could never be redeemed and its tBTC
+    ///      would stay locked on L1. Rejected at deposit initialization, the
+    ///      Bitcoin deposit stays refundable instead. A new non-EVM
+    ///      destination must be added here before it is configured.
+    function _requireDeliverableRecipient(uint16 chainId, bytes32 recipient)
+        internal
+        pure
+    {
+        if (
+            chainId == SOLANA_WORMHOLE_CHAIN_ID ||
+            chainId == SUI_WORMHOLE_CHAIN_ID
+        ) {
+            return;
+        }
+
+        require(
+            uint256(recipient) >> 160 == 0,
+            "Recipient is not an EVM address"
+        );
+    }
 }

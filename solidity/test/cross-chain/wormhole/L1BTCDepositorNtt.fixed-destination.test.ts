@@ -14,12 +14,25 @@ const { createSnapshot, restoreSnapshot } = helpers.snapshot
 
 const WORMHOLE_CHAIN_DESTINATION = 32
 const UPDATED_WORMHOLE_CHAIN_DESTINATION = 40
+const SUI_WORMHOLE_CHAIN_ID = 21
 const TBTC_SATOSHI_MULTIPLIER = BigNumber.from(10).pow(10)
-const destinationChainDepositOwner =
-  "0xabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+// EVM destinations take a 20-byte address left-padded to 32 bytes.
+const destinationChainDepositOwner = ethers.utils.hexZeroPad(
+  "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
+  32
+)
 const chainLikePrefixedDestinationChainDepositOwner = `0x0020${"11".repeat(30)}`
-const legacyDecodedDestinationChainDepositOwner = `0x0000${"11".repeat(30)}`
-const wrongChainLegacyDestinationChainDepositOwner = `0x0021${"22".repeat(30)}`
+// Packed `[2-byte chain id][30-byte recipient]` extra data of deposits
+// initialized before the fixed-destination upgrade.
+const legacyPackedDestinationChainDepositOwner = `0x0020${"00".repeat(
+  10
+)}${"11".repeat(20)}`
+const legacyDecodedDestinationChainDepositOwner = `0x0000${"00".repeat(
+  10
+)}${"11".repeat(20)}`
+const wrongChainLegacyDestinationChainDepositOwner = `0x0021${"00".repeat(
+  10
+)}${"22".repeat(20)}`
 
 const loadFixture = (vault: string) => ({
   fundingTx: {
@@ -268,7 +281,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     ).to.be.revertedWith("Destination chain not configured")
   })
 
-  it("passes the full 32-byte deposit owner to NTT without masking", async () => {
+  it("passes the EVM deposit owner to NTT unchanged", async () => {
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
     await l1BtcDepositorNtt.initializeDeposit(
@@ -316,7 +329,21 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     )
   })
 
-  it("passes the full 32-byte deposit owner with a chain-like prefix", async () => {
+  it("rejects a deposit owner an EVM destination cannot receive", async () => {
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+
+    await expect(
+      l1BtcDepositorNtt.initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        chainLikePrefixedDestinationChainDepositOwner
+      )
+    ).to.be.revertedWith("Recipient is not an EVM address")
+  })
+
+  it("passes a full 32-byte deposit owner to a non-EVM destination without masking", async () => {
+    await nttManager.setSupportedChain(SUI_WORMHOLE_CHAIN_ID, true)
+    await l1BtcDepositorNtt.setDestinationChainId(SUI_WORMHOLE_CHAIN_ID)
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
     await l1BtcDepositorNtt.initializeDeposit(
@@ -346,7 +373,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       .to.emit(nttManager, "MockTransferExecuted")
       .withArgs(
         1,
-        WORMHOLE_CHAIN_DESTINATION,
+        SUI_WORMHOLE_CHAIN_ID,
         chainLikePrefixedDestinationChainDepositOwner,
         tbtcAmount,
         quote
@@ -360,14 +387,10 @@ describe("L1BTCDepositorNtt fixed destination", () => {
   it("decodes unmarked legacy packed recipients during upgrade finalization", async () => {
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
-    await l1BtcDepositorNtt.initializeDeposit(
+    await l1BtcDepositorNttHarness.initializeLegacyDepositForTest(
       fixture.fundingTx,
       fixture.reveal,
-      chainLikePrefixedDestinationChainDepositOwner
-    )
-    await l1BtcDepositorNttHarness.setFixedDestinationDepositForTest(
-      fixture.expectedDepositKey,
-      false
+      legacyPackedDestinationChainDepositOwner
     )
     await bridge.sweepDeposit(fixture.expectedDepositKey)
 
@@ -400,14 +423,10 @@ describe("L1BTCDepositorNtt fixed destination", () => {
   it("rejects unmarked legacy packed recipients for a different chain", async () => {
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
-    await l1BtcDepositorNtt.initializeDeposit(
+    await l1BtcDepositorNttHarness.initializeLegacyDepositForTest(
       fixture.fundingTx,
       fixture.reveal,
       wrongChainLegacyDestinationChainDepositOwner
-    )
-    await l1BtcDepositorNttHarness.setFixedDestinationDepositForTest(
-      fixture.expectedDepositKey,
-      false
     )
     await bridge.sweepDeposit(fixture.expectedDepositKey)
 
@@ -423,6 +442,30 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         value: quote,
       })
     ).to.be.revertedWith("Legacy destination chain mismatch")
+  })
+
+  it("rejects unmarked legacy recipients an EVM destination cannot receive", async () => {
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+
+    await l1BtcDepositorNttHarness.initializeLegacyDepositForTest(
+      fixture.fundingTx,
+      fixture.reveal,
+      chainLikePrefixedDestinationChainDepositOwner
+    )
+    await bridge.sweepDeposit(fixture.expectedDepositKey)
+
+    const tbtcAmount = await calculateTbtcAmount(
+      bridge,
+      fixture.expectedDepositKey
+    )
+    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+
+    const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
+    await expect(
+      l1BtcDepositorNtt.finalizeDeposit(fixture.expectedDepositKey, {
+        value: quote,
+      })
+    ).to.be.revertedWith("Recipient is not an EVM address")
   })
 
   it("reverts when payment exceeds the quoted NTT cost", async () => {
