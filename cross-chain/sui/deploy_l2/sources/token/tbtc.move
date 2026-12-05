@@ -39,7 +39,10 @@ module l2_tbtc::TBTC {
     }
 
     /// A certificate proving an address is a minter
-    public struct MinterCap has key {
+    /// Keeps `store`: the published package declares it, an upgrade cannot
+    /// change a struct's abilities, and `GatewayCapabilities` holds it as a
+    /// field. `mint` accepts it only while its minter stays registered.
+    public struct MinterCap has key, store {
         id: UID,
         minter: address,
     }
