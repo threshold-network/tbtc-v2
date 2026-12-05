@@ -79,21 +79,6 @@ interface INttManagerWithExecutor {
         ExecutorArgs memory executorArgs,
         FeeArgs memory feeArgs
     ) external payable returns (uint64 msgId);
-
-    /// @notice Quote the total cost for a transfer including executor wrapper costs
-    /// @param nttManager Address of the underlying NTT Manager contract
-    /// @param recipientChain Wormhole chain ID of the destination
-    /// @param encodedInstructions Additional instructions for the transfer (transceiver instructions)
-    /// @param executorArgs Parameters for the Wormhole Executor service
-    /// @param feeArgs Fee configuration for the executor
-    /// @return totalCost Total cost in wei for the transfer
-    function quoteDeliveryPrice(
-        address nttManager,
-        uint16 recipientChain,
-        bytes memory encodedInstructions,
-        ExecutorArgs memory executorArgs,
-        FeeArgs memory feeArgs
-    ) external view returns (uint256 totalCost);
 }
 
 /// @title L1BTCDepositorNttWithExecutor
@@ -538,14 +523,14 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         feeArgs.payee = defaultPlatformFeeRecipient;
 
         uint16 chainId = _destinationChain();
-        uint256 requiredPayment = nttManagerWithExecutor.quoteDeliveryPrice(
-            underlyingNttManager,
-            chainId,
-            "",
-            executorArgs,
-            feeArgs
-        );
-        require(requiredPayment >= executorArgs.value, "Quote below executor declared value");
+        // NttManagerWithExecutor has no quote function. It forwards
+        // `msg.value - executorArgs.value` to the underlying NttManager's
+        // transfer, which reverts below its delivery quote, pays
+        // `executorArgs.value` to the Executor and refunds any excess to
+        // `executorArgs.refundAddress`. Its platform fee is taken in tBTC.
+        (, uint256 nttDeliveryPrice) = INttManager(underlyingNttManager)
+            .quoteDeliveryPrice(chainId, EMPTY_TRANSCEIVER_INSTRUCTIONS);
+        uint256 requiredPayment = nttDeliveryPrice + executorArgs.value;
         // Refresh existing active parameters or generate a new nonce.
         if (userNonceCounter[msg.sender] > 0) {
             bytes32 latestNonce = _generateNonce(msg.sender, userNonceCounter[msg.sender] - 1);
@@ -859,15 +844,15 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         );
         _validateSignedQuoteFormat(executorArgs.signedQuote);
 
-        uint16 chainId = _destinationChain();
-
         // CRITICAL: Validate payment amount against the cached quote.
         require(
             msg.value == requiredCost,
             "Payment for Wormhole NTT has incorrect value"
         );
+        // Once checked equal to the current destination, the cached chain
+        // stands in for it below; one more local would not fit the stack.
         require(
-            chainId == cachedDestinationChain,
+            _destinationChain() == cachedDestinationChain,
             "Executor parameters bound to a different destination chain"
         );
         require(
@@ -895,10 +880,10 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         uint64 sequence = nttManagerWithExecutor.transfer{value: requiredCost}( // slither-disable-line reentrancy-vulnerabilities-3
             underlyingNttManager,
             amount,
-            chainId,
+            cachedDestinationChain,
             destinationChainDepositOwner,
             refundAddress,
-            "", // Empty transceiver instructions for basic transfer
+            EMPTY_TRANSCEIVER_INSTRUCTIONS,
             executorArgs,
             feeArgs
         );
@@ -907,7 +892,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             msg.sender,
             nonce,
             amount,
-            chainId,
+            cachedDestinationChain,
             destinationChainDepositOwner,
             sequence,
             msg.value

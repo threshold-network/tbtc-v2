@@ -27,6 +27,10 @@ contract MockNttManager {
         uint256 value
     );
 
+    /// @notice Raised by NttManager when transceiver instructions do not
+    ///         parse, e.g. empty bytes without the instruction count.
+    error LengthMismatch(uint256 encodedLength, uint256 expectedLength);
+
     constructor() {
         // Set up supported chains for testing
         supportedChains[2] = true; // Ethereum
@@ -45,8 +49,9 @@ contract MockNttManager {
     /// @notice Mock implementation of quoteDeliveryPrice matching INttManager interface
     function quoteDeliveryPrice(
         uint16 recipientChain,
-        bytes memory /* transceiverInstructions */
+        bytes memory transceiverInstructions
     ) external view returns (uint256[] memory priceQuotes, uint256 totalPrice) {
+        _parseTransceiverInstructions(transceiverInstructions);
         require(supportedChains[recipientChain], "Chain not supported");
 
         // Create array with single quote (simulating single transceiver)
@@ -62,6 +67,7 @@ contract MockNttManager {
     }
 
     /// @notice Mock implementation of the simple NTT transfer overload
+    /// @dev NttManager sends this overload with an empty instruction list.
     function transfer(
         uint256 amount,
         uint16 recipientChain,
@@ -73,7 +79,7 @@ contract MockNttManager {
             recipient,
             bytes32(0),
             false,
-            ""
+            new bytes(1)
         );
     }
 
@@ -86,6 +92,7 @@ contract MockNttManager {
         bool shouldQueue,
         bytes memory encodedInstructions
     ) external payable returns (uint64 msgId) {
+        _parseTransceiverInstructions(encodedInstructions);
         msgId = _recordTransfer(
             amount,
             recipientChain,
@@ -104,6 +111,15 @@ contract MockNttManager {
     /// @notice Set chain-specific price (for testing)
     function setChainSpecificPrice(uint16 chainId, uint256 price) external {
         chainSpecificPrices[chainId] = price;
+    }
+
+    /// @dev Mirrors the first check of NttManager's instruction parser:
+    ///      the encoding starts with a one-byte instruction count, so empty
+    ///      bytes revert with `LengthMismatch(0, 1)`.
+    function _parseTransceiverInstructions(bytes memory encoded) internal pure {
+        if (encoded.length == 0) {
+            revert LengthMismatch(0, 1);
+        }
     }
 
     function _recordTransfer(

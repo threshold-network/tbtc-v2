@@ -118,7 +118,8 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     expect(await l1BtcDepositorNtt.nttManager()).to.equal(nttManager.address)
   })
 
-  it("quotes the configured destination chain", async () => {
+  it("quotes the configured destination chain with encoded instructions", async () => {
+    // The mock, like the deployed NttManager, rejects empty instructions.
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     const expectedQuote = (await nttManager.MOCK_DELIVERY_PRICE()).add(
       await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)

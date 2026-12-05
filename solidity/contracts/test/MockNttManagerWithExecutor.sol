@@ -19,19 +19,25 @@ struct FeeArgs {
     address payee;
 }
 
+interface IMockNttManagerQuote {
+    function quoteDeliveryPrice(
+        uint16 recipientChain,
+        bytes memory transceiverInstructions
+    ) external view returns (uint256[] memory priceQuotes, uint256 totalPrice);
+}
+
 /// @notice Mock NTT Manager With Executor for testing
-/// @dev Simulates the behavior of INttManagerWithExecutor for unit tests
+/// @dev Simulates the behavior of INttManagerWithExecutor for unit tests.
+///      Like the deployed shim it has no quote function: the underlying
+///      NttManager's delivery quote is paid out of
+///      `msg.value - executorArgs.value`, and any excess is refunded to
+///      `executorArgs.refundAddress`.
 contract MockNttManagerWithExecutor {
     using SafeERC20 for IERC20;
 
-    uint256 public constant MOCK_DELIVERY_PRICE = 10000000000000000; // 0.01 ETH
-    uint256 public constant MOCK_WRAPPER_SURCHARGE = 1000000000000000; // 0.001 ETH
     uint64 public nextMsgId = 1;
 
     mapping(uint16 => bool) public supportedChains;
-
-    // For triggering stage-time floor validation
-    bool public undervalueQuote;
 
     mapping(bytes => bool) public validSignedQuotes;
 
@@ -55,6 +61,13 @@ contract MockNttManagerWithExecutor {
     event MockExecutorRequested(
         uint16 indexed chain,
         bytes32 indexed targetAddress
+    );
+
+    /// @notice Raised by NttManager when the value it receives is below its
+    ///         delivery quote.
+    error DeliveryPaymentTooLow(
+        uint256 requiredPayment,
+        uint256 providedPayment
     );
 
     constructor() {
@@ -84,6 +97,13 @@ contract MockNttManagerWithExecutor {
         );
         require(executorArgs.signedQuote.length > 0, "Empty signed quote");
 
+        (, uint256 deliveryPrice) = IMockNttManagerQuote(nttManager)
+            .quoteDeliveryPrice(recipientChain, encodedInstructions);
+        uint256 nttPayment = msg.value - executorArgs.value;
+        if (nttPayment < deliveryPrice) {
+            revert DeliveryPaymentTooLow(deliveryPrice, nttPayment);
+        }
+
         msgId = nextMsgId++;
         lastNttManager = nttManager;
         lastAmount = amount;
@@ -108,7 +128,7 @@ contract MockNttManagerWithExecutor {
         emit MockExecutorRequested(recipientChain, recipientAddress);
 
         // Mock refund logic
-        uint256 refundAmount = msg.value - executorArgs.value;
+        uint256 refundAmount = nttPayment - deliveryPrice;
         if (refundAmount > 0) {
             // solhint-disable-next-line avoid-low-level-calls
             (bool success, ) = payable(executorArgs.refundAddress).call{
@@ -116,39 +136,6 @@ contract MockNttManagerWithExecutor {
             }("");
             require(success, "Refund failed");
         }
-    }
-
-    /// @notice Mock implementation of quoteDeliveryPrice matching real implementation
-    function quoteDeliveryPrice(
-        address, /* nttManager */
-        uint16 recipientChain,
-        bytes memory, /* encodedInstructions */
-        ExecutorArgs calldata executorArgs,
-        FeeArgs calldata /* feeArgs */
-    ) external view returns (uint256 totalCost) {
-        if (undervalueQuote) {
-            return MOCK_DELIVERY_PRICE - 1; // Underpriced
-        }
-        require(supportedChains[recipientChain], "Chain not supported");
-        require(executorArgs.signedQuote.length > 0, "Empty signed quote");
-
-        // Base cost for executor service
-        uint256 baseCost = MOCK_DELIVERY_PRICE + MOCK_WRAPPER_SURCHARGE;
-
-        // Add chain-specific costs
-        if (recipientChain == 32 || recipientChain == 40) {
-            // Sample destination chains
-            baseCost += 2000000000000000; // +0.002 ETH
-        }
-
-        // Add executor value
-        totalCost = baseCost + executorArgs.value;
-
-        return totalCost;
-    }
-
-    function setUndervalueQuote(bool _undervalue) external {
-        undervalueQuote = _undervalue;
     }
 
     /// @notice Add support for a chain (for testing)

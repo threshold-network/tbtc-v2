@@ -6,7 +6,8 @@ import {L1BTCDepositorNttWithExecutor, ExecutorArgs, FeeArgs} from "../cross-cha
 /// @title Malicious Reentrant Refund Receiver
 /// @notice Attacker contract used to verify that the ETH refund
 ///         `L1BTCDepositorNttWithExecutor.finalizeDeposit` triggers (via the
-///         underlying NttManagerWithExecutor's unused-executor-value refund)
+///         NttManagerWithExecutor's refund of payment above the NTT delivery
+///         price)
 ///         cannot be used to re-enter `finalizeDeposit` and bypass the
 ///         checks-effects-interactions ordering (deposit-state flip and
 ///         staged-parameter deletion both happen before the external call
@@ -51,7 +52,7 @@ contract MaliciousReentrantRefundReceiver {
 
     /// @notice Stages executor parameters with this contract as both the
     ///         staging caller and the executor refund address, so the mock
-    ///         executor manager's unused-value refund lands here.
+    ///         executor manager's excess-payment refund lands here.
     function stageExecutorParameters(
         uint256 value,
         bytes calldata signedQuote,

@@ -129,7 +129,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     )
   })
 
-  it("quotes the configured destination chain", async () => {
+  it("quotes the NTT delivery price plus the executor value", async () => {
+    // The shim has no quote function: it pays the underlying NttManager's
+    // delivery price and the executor value out of the attached ETH.
     const [, relayer] = await ethers.getSigners()
     const executorArgs = buildExecutorArgs(
       BigNumber.from(70000),
@@ -142,9 +144,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       .setExecutorParameters(executorArgs, feeArgs)
 
     const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
-    const expectedQuote = (await nttManagerWithExecutor.MOCK_DELIVERY_PRICE())
-      .add(await nttManagerWithExecutor.MOCK_WRAPPER_SURCHARGE())
-      .add(BigNumber.from("2000000000000000"))
+    const expectedQuote = (await underlyingNttManager.MOCK_DELIVERY_PRICE())
+      .add(
+        await underlyingNttManager.chainSpecificPrices(
+          WORMHOLE_CHAIN_DESTINATION
+        )
+      )
       .add(executorArgs.value)
 
     expect(quote).to.equal(expectedQuote)
@@ -201,9 +206,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       .setExecutorParameters(executorArgs, feeArgs)
 
     const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
-    const expectedQuote = (await nttManagerWithExecutor.MOCK_DELIVERY_PRICE())
-      .add(await nttManagerWithExecutor.MOCK_WRAPPER_SURCHARGE())
-      .add(BigNumber.from("2000000000000000"))
+    const expectedQuote = (await underlyingNttManager.MOCK_DELIVERY_PRICE())
+      .add(
+        await underlyingNttManager.chainSpecificPrices(
+          UPDATED_WORMHOLE_CHAIN_DESTINATION
+        )
+      )
       .add(executorArgs.value)
     expect(quote).to.equal(expectedQuote)
 
@@ -268,7 +276,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     expect(await depositor.defaultPlatformFeeDbps()).to.equal(platformFeeDbps)
   })
 
-  it("passes the full 32-byte deposit owner to NTT with executor", async () => {
+  it("passes the full 32-byte deposit owner and encoded instructions to NTT with executor", async () => {
     const [, relayer] = await ethers.getSigners()
     const executorValue = BigNumber.from(70000)
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
@@ -315,6 +323,10 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     )
     expect(await nttManagerWithExecutor.lastRecipientAddress()).to.equal(
       destinationChainDepositOwner
+    )
+    // An empty list is encoded as its one-byte count, zero.
+    expect(await nttManagerWithExecutor.lastEncodedInstructions()).to.equal(
+      "0x00"
     )
   })
 
@@ -913,22 +925,21 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       ).to.be.revertedWith("Fee must equal the default platform fee")
     })
 
-    it("reverts if insufficient payment", async () => {
+    it("reverts if the underlying NttManager cannot quote the destination", async () => {
       const [, user] = await ethers.getSigners()
-      // The mock's quote normally includes executorArgs.value additively, so
-      // it can never under-quote a claimed value. Force an undervalued quote
-      // (pinned below MOCK_DELIVERY_PRICE regardless of the claimed value) to
-      // exercise the requiredPayment >= executorArgs.value check.
-      await nttManagerWithExecutor.setUndervalueQuote(true)
+      await underlyingNttManager.setSupportedChain(
+        WORMHOLE_CHAIN_DESTINATION,
+        false
+      )
       const executorArgs = buildExecutorArgs(
-        ethers.utils.parseEther("1"),
+        BigNumber.from(70000),
         user.address
       )
       const feeArgs = buildFeeArgs()
 
       await expect(
         depositor.connect(user).setExecutorParameters(executorArgs, feeArgs)
-      ).to.be.revertedWith("Quote below executor declared value")
+      ).to.be.revertedWith("Chain not supported")
     })
   })
 
@@ -1129,11 +1140,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   })
 
   describe("Deposit Finalization & Checks-Effects-Interactions Security", () => {
-    // Reentrancy attack surface: the mock executor manager refunds unused
-    // executor value via a raw ETH transfer mid-`finalizeDeposit`. These
-    // tests confirm that refund cannot be used to re-enter `finalizeDeposit`
-    // and either double-finalize the same deposit or replay staged executor
-    // parameters against a second one.
+    // Reentrancy attack surface: the mock executor manager refunds payment
+    // above the NTT delivery price via a raw ETH transfer mid-
+    // `finalizeDeposit`. These tests confirm that refund cannot be used to
+    // re-enter `finalizeDeposit` and either double-finalize the same deposit
+    // or replay staged executor parameters against a second one.
     const decodeRevertReason = (data: string): string => {
       if (!data || data.length < 138) return ""
       const reasonData = `0x${data.slice(10)}`
@@ -1168,14 +1179,19 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       return maliciousReceiver
     }
 
-    const quoteRequiredPayment = async (refundAddress: string) =>
-      nttManagerWithExecutor.quoteDeliveryPrice(
-        underlyingNttManager.address,
-        WORMHOLE_CHAIN_DESTINATION,
-        "0x",
-        { value: executorValue, refundAddress, signedQuote, instructions },
-        { dbps: 0, payee: ethers.constants.AddressZero }
-      )
+    const quoteRequiredPayment = async () => {
+      const [, nttDeliveryPrice] =
+        await underlyingNttManager.quoteDeliveryPrice(
+          WORMHOLE_CHAIN_DESTINATION,
+          "0x00"
+        )
+      return nttDeliveryPrice.add(executorValue)
+    }
+
+    // A delivery price drop after staging leaves an excess that the shim
+    // refunds to the staging caller.
+    const lowerNttDeliveryPrice = () =>
+      underlyingNttManager.setChainSpecificPrice(WORMHOLE_CHAIN_DESTINATION, 0)
 
     const initializeAndFundDeposit = async (
       fundingOutputIndex: number,
@@ -1205,10 +1221,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         signedQuote,
         instructions
       )
-      const requiredPayment = await quoteRequiredPayment(
-        maliciousReceiver.address
-      )
+      const requiredPayment = await quoteRequiredPayment()
       await initializeAndFundDeposit(1, depositKey)
+      await lowerNttDeliveryPrice()
 
       // Configure the malicious receiver to re-enter finalizeDeposit on the
       // same depositKey during the refund it receives mid-finalization.
@@ -1237,11 +1252,10 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         signedQuote,
         instructions
       )
-      const requiredPayment = await quoteRequiredPayment(
-        maliciousReceiver.address
-      )
+      const requiredPayment = await quoteRequiredPayment()
       await initializeAndFundDeposit(1, depositKey1)
       await initializeAndFundDeposit(2, depositKey2)
+      await lowerNttDeliveryPrice()
 
       // Configure the malicious receiver to attempt finalizing depositKey2
       // during depositKey1's refund, replaying the same staged parameters.
@@ -1271,10 +1285,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         signedQuote,
         instructions
       )
-      const requiredPayment = await quoteRequiredPayment(
-        maliciousReceiver.address
-      )
+      const requiredPayment = await quoteRequiredPayment()
       await initializeAndFundDeposit(1, depositKey)
+      await lowerNttDeliveryPrice()
 
       // bubbleUp = true: the reentrant attempt's failure is re-thrown from
       // `receive`, so the mock manager's refund call fails.

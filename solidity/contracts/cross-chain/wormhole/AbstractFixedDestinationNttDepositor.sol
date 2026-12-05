@@ -13,6 +13,12 @@ abstract contract AbstractFixedDestinationNttDepositor is
     uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK =
         type(uint240).max;
 
+    /// @dev Transceiver instructions for a transfer that carries none: the
+    ///      one-byte instruction count, zero. NttManager parses the
+    ///      instructions before it quotes or transfers, and reverts with
+    ///      `LengthMismatch(0, 1)` on empty bytes.
+    bytes internal constant EMPTY_TRANSCEIVER_INSTRUCTIONS = hex"00";
+
     /// @notice Emitted when the fixed NTT destination chain is migrated.
     event DestinationChainUpdated(
         uint16 indexed oldDestinationChain,
