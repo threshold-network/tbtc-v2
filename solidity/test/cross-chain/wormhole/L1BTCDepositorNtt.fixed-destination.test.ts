@@ -494,6 +494,58 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       })
     ).to.be.revertedWith("Payment for Wormhole NTT has incorrect value")
   })
+
+  describe("mock NttManager transceiver instructions", () => {
+    // The deployed NttManager reads a one-byte instruction count before it
+    // quotes or transfers; the depositor tests rely on the mock doing so.
+    const transferWithInstructions = (encodedInstructions: string) =>
+      nttManager["transfer(uint256,uint16,bytes32,bytes32,bool,bytes)"](
+        1,
+        WORMHOLE_CHAIN_DESTINATION,
+        destinationChainDepositOwner,
+        destinationChainDepositOwner,
+        false,
+        encodedInstructions
+      )
+
+    it("rejects empty instructions when quoting", async () => {
+      const revert = await nttManager
+        .quoteDeliveryPrice(WORMHOLE_CHAIN_DESTINATION, "0x")
+        .catch((error) => error)
+
+      // ethers decodes a reverted call against the ABI instead of keeping
+      // Hardhat's message, so compare the raw revert data.
+      expect(revert.data).to.equal(
+        nttManager.interface.encodeErrorResult("LengthMismatch", [0, 1])
+      )
+    })
+
+    it("quotes a zero instruction count", async () => {
+      const [, totalPrice] = await nttManager.quoteDeliveryPrice(
+        WORMHOLE_CHAIN_DESTINATION,
+        "0x00"
+      )
+
+      expect(totalPrice).to.equal(
+        (await nttManager.MOCK_DELIVERY_PRICE()).add(
+          await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)
+        )
+      )
+    })
+
+    it("rejects empty instructions when transferring", async () => {
+      await expect(transferWithInstructions("0x")).to.be.revertedWith(
+        "LengthMismatch(0, 1)"
+      )
+    })
+
+    it("transfers with a zero instruction count", async () => {
+      await transferWithInstructions("0x00")
+
+      expect(await nttManager.lastEncodedInstructions()).to.equal("0x00")
+    })
+  })
+
   describe("retrieveTokens", () => {
     it("allows owner to retrieve tokens", async () => {
       const [owner, , recipient] = await ethers.getSigners()

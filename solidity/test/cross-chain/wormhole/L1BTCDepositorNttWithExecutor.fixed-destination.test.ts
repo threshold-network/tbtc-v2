@@ -629,6 +629,61 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     ).to.be.revertedWith("Payment for Wormhole NTT has incorrect value")
   })
 
+  it("reverts when the NTT delivery price rose after staging", async () => {
+    const [, relayer] = await ethers.getSigners()
+    const executorValue = BigNumber.from(70000)
+    const executorArgs = buildExecutorArgs(executorValue, relayer.address)
+    const feeArgs = buildFeeArgs()
+
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor
+      .connect(relayer)
+      .initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        destinationChainDepositOwner
+      )
+    await bridge.sweepDeposit(fixture.expectedDepositKey)
+
+    const tbtcAmount = await calculateTbtcAmount(
+      bridge,
+      fixture.expectedDepositKey
+    )
+    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await depositor
+      .connect(relayer)
+      .setExecutorParameters(executorArgs, feeArgs)
+    const stagedPayment = await depositor
+      .connect(relayer)
+      .quoteFinalizeDeposit()
+
+    // The staged payment still passes the depositor's exact-value check, but
+    // the NttManager requires its current quote from the part the shim
+    // forwards.
+    await underlyingNttManager.setChainSpecificPrice(
+      WORMHOLE_CHAIN_DESTINATION,
+      (
+        await underlyingNttManager.chainSpecificPrices(
+          WORMHOLE_CHAIN_DESTINATION
+        )
+      ).add(1)
+    )
+    const [, currentNttDeliveryPrice] =
+      await underlyingNttManager.quoteDeliveryPrice(
+        WORMHOLE_CHAIN_DESTINATION,
+        "0x00"
+      )
+    const forwardedNttPayment = stagedPayment.sub(executorValue)
+
+    await expect(
+      depositor
+        .connect(relayer)
+        .finalizeDeposit(fixture.expectedDepositKey, { value: stagedPayment })
+    ).to.be.revertedWith(
+      `DeliveryPaymentTooLow(${currentNttDeliveryPrice}, ${forwardedNttPayment})`
+    )
+  })
+
   it("forces platform fee payments to the configured platform recipient", async () => {
     const [, relayer, platformFeeRecipient] = await ethers.getSigners()
     const executorValue = BigNumber.from(70000)
@@ -1324,14 +1379,17 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       return maliciousReceiver
     }
 
-    const quoteRequiredPayment = async () => {
+    const quoteNttDeliveryPrice = async () => {
       const [, nttDeliveryPrice] =
         await underlyingNttManager.quoteDeliveryPrice(
           WORMHOLE_CHAIN_DESTINATION,
           "0x00"
         )
-      return nttDeliveryPrice.add(executorValue)
+      return nttDeliveryPrice
     }
+
+    const quoteRequiredPayment = async () =>
+      (await quoteNttDeliveryPrice()).add(executorValue)
 
     // A delivery price drop after staging leaves an excess that the shim
     // refunds to the staging caller.
@@ -1366,9 +1424,16 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         signedQuote,
         instructions
       )
+      const stagedNttDeliveryPrice = await quoteNttDeliveryPrice()
       const requiredPayment = await quoteRequiredPayment()
       await initializeAndFundDeposit(1, depositKey)
       await lowerNttDeliveryPrice()
+      const priceDrop = stagedNttDeliveryPrice.sub(
+        await quoteNttDeliveryPrice()
+      )
+      const balanceBefore = await ethers.provider.getBalance(
+        maliciousReceiver.address
+      )
 
       // Configure the malicious receiver to re-enter finalizeDeposit on the
       // same depositKey during the refund it receives mid-finalization.
@@ -1385,6 +1450,10 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         await maliciousReceiver.lastRevertData()
       )
       expect(revertReason).to.equal("Wrong deposit state")
+      // The shim charges the current NTT quote and refunds only the rest.
+      expect(
+        await ethers.provider.getBalance(maliciousReceiver.address)
+      ).to.equal(balanceBefore.add(priceDrop))
     })
 
     it("should prevent reentrancy parameter reuse during ETH refund step on second deposit", async () => {
