@@ -56,6 +56,10 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   let depositor: L1BTCDepositorNttWithExecutor
   let depositorHarness: TestL1BTCDepositorNttWithExecutor
   let fixture: ReturnType<typeof loadFixture>
+  let deployDepositorProxy: (
+    bridgeAddress: string,
+    destinationChain: number
+  ) => Promise<L1BTCDepositorNttWithExecutor>
 
   before(async () => {
     const TestERC20 = await ethers.getContractFactory("TestERC20")
@@ -72,6 +76,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     tbtcVault = (await MockTBTCVault.deploy()) as MockTBTCVault
     await tbtcVault.setTbtcToken(tbtcToken.address)
     await tbtcVault.setOptimisticMintingFeeDivisor(0)
+    await tbtcVault.setBridge(bridge.address)
 
     const MockNttManager = await ethers.getContractFactory("MockNttManager")
     underlyingNttManager = (await MockNttManager.deploy()) as MockNttManager
@@ -90,22 +95,32 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     const implementation = await TestL1BTCDepositorNttWithExecutor.deploy()
 
     const ProxyFactory = await ethers.getContractFactory("ERC1967Proxy")
-    const initData = implementation.interface.encodeFunctionData("initialize", [
-      bridge.address,
-      tbtcVault.address,
-      nttManagerWithExecutor.address,
-      underlyingNttManager.address,
-      WORMHOLE_CHAIN_DESTINATION,
-    ])
-    const proxy = await ProxyFactory.deploy(implementation.address, initData)
     const L1BTCDepositorNttWithExecutor = await ethers.getContractFactory(
       "L1BTCDepositorNttWithExecutor"
     )
-    depositor = L1BTCDepositorNttWithExecutor.attach(
-      proxy.address
-    ) as L1BTCDepositorNttWithExecutor
+    deployDepositorProxy = async (bridgeAddress, destinationChain) => {
+      const initData = implementation.interface.encodeFunctionData(
+        "initialize",
+        [
+          bridgeAddress,
+          tbtcVault.address,
+          nttManagerWithExecutor.address,
+          underlyingNttManager.address,
+          destinationChain,
+        ]
+      )
+      const proxy = await ProxyFactory.deploy(implementation.address, initData)
+      return L1BTCDepositorNttWithExecutor.attach(
+        proxy.address
+      ) as L1BTCDepositorNttWithExecutor
+    }
+
+    depositor = await deployDepositorProxy(
+      bridge.address,
+      WORMHOLE_CHAIN_DESTINATION
+    )
     depositorHarness = TestL1BTCDepositorNttWithExecutor.attach(
-      proxy.address
+      depositor.address
     ) as TestL1BTCDepositorNttWithExecutor
   })
 
@@ -155,7 +170,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     expect(quote).to.equal(expectedQuote)
   })
 
-  it("does not retarget an initialized fixed destination chain", async () => {
+  it("restricts the V2 migration to the owner", async () => {
     const [, nonOwner] = await ethers.getSigners()
 
     await expect(
@@ -163,14 +178,85 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         .connect(nonOwner)
         .initializeV2DestinationChain(UPDATED_WORMHOLE_CHAIN_DESTINATION)
     ).to.be.revertedWith("Ownable: caller is not the owner")
+  })
+
+  it("does not retarget the destination chain once a deposit is initialized", async () => {
+    const [, relayer] = await ethers.getSigners()
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor
+      .connect(relayer)
+      .initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        destinationChainDepositOwner
+      )
 
     await expect(
       depositor.initializeV2DestinationChain(UPDATED_WORMHOLE_CHAIN_DESTINATION)
-    ).to.be.revertedWith("Destination chain already configured")
+    ).to.be.revertedWith("Deposits already initialized")
 
     expect(await depositor.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
     )
+  })
+
+  it("repairs the inherited destination and Bridge of an upgraded proxy", async () => {
+    const [, relayer] = await ethers.getSigners()
+    // An upgraded proxy keeps the chain stored in the reused destination
+    // slot, and the Bridge set at its initialization may have no code.
+    const codelessBridge = ethers.Wallet.createRandom().address
+    const upgraded = await deployDepositorProxy(
+      codelessBridge,
+      UPDATED_WORMHOLE_CHAIN_DESTINATION
+    )
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+
+    await expect(
+      upgraded
+        .connect(relayer)
+        .initializeDeposit(
+          fixture.fundingTx,
+          fixture.reveal,
+          destinationChainDepositOwner
+        )
+    ).to.be.reverted
+
+    const migration = upgraded.initializeV2DestinationChain(
+      WORMHOLE_CHAIN_DESTINATION
+    )
+    await expect(migration)
+      .to.emit(upgraded, "DestinationChainUpdated")
+      .withArgs(UPDATED_WORMHOLE_CHAIN_DESTINATION, WORMHOLE_CHAIN_DESTINATION)
+    await expect(migration)
+      .to.emit(upgraded, "BridgeUpdated")
+      .withArgs(codelessBridge, bridge.address)
+
+    expect(await upgraded.destinationChainId()).to.equal(
+      WORMHOLE_CHAIN_DESTINATION
+    )
+    expect(await upgraded.bridge()).to.equal(bridge.address)
+
+    await upgraded
+      .connect(relayer)
+      .initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        destinationChainDepositOwner
+      )
+    expect(await upgraded.fixedDestinationDeposits(fixture.expectedDepositKey))
+      .to.be.true
+
+    await expect(
+      upgraded.initializeV2DestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Initializable: contract is already initialized")
+  })
+
+  it("rejects the V2 migration when the vault reports no Bridge", async () => {
+    await tbtcVault.setBridge(ethers.constants.AddressZero)
+
+    await expect(
+      depositor.initializeV2DestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Vault Bridge not set")
   })
 
   it("backfills an unset fixed destination chain once during upgrade", async () => {

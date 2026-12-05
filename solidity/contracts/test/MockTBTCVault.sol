@@ -13,6 +13,7 @@ contract MockTBTCVault is ITBTCVault {
 
     address public override tbtcToken;
     uint32 public override optimisticMintingFeeDivisor = 1000; // 0.1% fee
+    address public bridge;
     mapping(uint256 => DepositInfo) private deposits;
 
     uint256 public totalUnminted;
@@ -25,6 +26,10 @@ contract MockTBTCVault is ITBTCVault {
 
     function setTbtcToken(address _tbtcToken) external {
         tbtcToken = _tbtcToken;
+    }
+
+    function setBridge(address _bridge) external {
+        bridge = _bridge;
     }
 
     function setOptimisticMintingFeeDivisor(uint32 _divisor) external {
