@@ -14,6 +14,7 @@ const { createSnapshot, restoreSnapshot } = helpers.snapshot
 
 const WORMHOLE_CHAIN_DESTINATION = 32
 const UPDATED_WORMHOLE_CHAIN_DESTINATION = 40
+const SOLANA_WORMHOLE_CHAIN_ID = 1
 const SUI_WORMHOLE_CHAIN_ID = 21
 const TBTC_SATOSHI_MULTIPLIER = BigNumber.from(10).pow(10)
 // EVM destinations take a 20-byte address left-padded to 32 bytes.
@@ -22,6 +23,11 @@ const destinationChainDepositOwner = ethers.utils.hexZeroPad(
   32
 )
 const chainLikePrefixedDestinationChainDepositOwner = `0x0020${"11".repeat(30)}`
+// A 20-byte address with bit 160 set, the lowest bit an EVM NttManager's
+// `fromWormholeFormat` rejects.
+const bit160DestinationChainDepositOwner = `0x${"00".repeat(11)}01${"ab".repeat(
+  20
+)}`
 // Packed `[2-byte chain id][30-byte recipient]` extra data of deposits
 // initialized before the fixed-destination upgrade.
 const legacyPackedDestinationChainDepositOwner = `0x0020${"00".repeat(
@@ -352,6 +358,35 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         chainLikePrefixedDestinationChainDepositOwner
       )
     ).to.be.revertedWith("Recipient is not an EVM address")
+  })
+
+  it("rejects a deposit owner with bit 160 set", async () => {
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+
+    await expect(
+      l1BtcDepositorNtt.initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        bit160DestinationChainDepositOwner
+      )
+    ).to.be.revertedWith("Recipient is not an EVM address")
+  })
+
+  it("accepts a full 32-byte deposit owner for a Solana destination", async () => {
+    await l1BtcDepositorNtt.setDestinationChainId(SOLANA_WORMHOLE_CHAIN_ID)
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+
+    await l1BtcDepositorNtt.initializeDeposit(
+      fixture.fundingTx,
+      fixture.reveal,
+      chainLikePrefixedDestinationChainDepositOwner
+    )
+
+    expect(
+      await l1BtcDepositorNtt.fixedDestinationDeposits(
+        fixture.expectedDepositKey
+      )
+    ).to.equal(true)
   })
 
   it("passes a full 32-byte deposit owner to a non-EVM destination without masking", async () => {
