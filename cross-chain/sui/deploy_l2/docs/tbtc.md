@@ -136,7 +136,7 @@ The contract is initialized with:
 - `ctx: &mut TxContext`: Transaction context
 
 **Behavior:**
-- Verifies the caller is an authorized minter registered in `TokenState`
+- Verifies the minter address recorded in `minter_cap`, not the caller, is registered in `TokenState`
 - Ensures the contract is not paused
 - Mints tokens to the specified recipient
 - Emits a `TokensMinted` event
