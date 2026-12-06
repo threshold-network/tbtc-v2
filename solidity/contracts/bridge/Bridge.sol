@@ -2332,6 +2332,18 @@ contract Bridge is
         return self.reservations[reservationKey];
     }
 
+    /// @notice Number of reservation anchors currently custodied by the
+    ///         given wallet, checked against `maxReservationsPerWallet`
+    ///         whenever an anchor or re-anchor lands on the wallet.
+    /// @param walletPubKeyHash 20-byte public key hash of the wallet.
+    function walletReservationsCount(bytes20 walletPubKeyHash)
+        external
+        view
+        returns (uint32)
+    {
+        return self.walletReservationsCount[walletPubKeyHash];
+    }
+
     /// @notice Returns the current values of Bridge reservation parameters.
     function reservationParameters()
         external

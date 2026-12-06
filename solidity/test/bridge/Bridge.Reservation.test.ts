@@ -2004,6 +2004,26 @@ describe("Bridge - Reservation", () => {
     let depositKey: { fundingTxHash: string; fundingOutputIndex: number }
     let depositExtraInfo: any
 
+    // Rewires the reservation parameters, overriding the given caps.
+    async function rewireReservationCaps(caps: {
+      maxTotal?: BigNumber
+      perWallet?: number
+    }) {
+      await bridge
+        .connect(bridgeGovernanceSigner)
+        .updateReservationParameters(
+          reservationVault.address,
+          RESERVATION_MIN_AMOUNT,
+          RESERVATION_TX_MAX_FEE,
+          RESERVATION_DISSOLUTION_TX_MAX_FEE,
+          RESERVATION_TERM,
+          RESERVATION_GRACE,
+          caps.maxTotal ?? RESERVATION_MAX_TOTAL,
+          caps.perWallet ?? MAX_RESERVATIONS_PER_WALLET,
+          MAX_CUMULATIVE_REANCHOR_FEE
+        )
+    }
+
     before(async () => {
       await createSnapshot()
       await wireReservations()
@@ -2118,6 +2138,91 @@ describe("Bridge - Reservation", () => {
           depositExtraInfo
         )
       ).to.be.revertedWith("Proposed transaction fee is too high")
+    })
+
+    context("when the anchor meets a reservation cap", () => {
+      const anchorTxFee = 1500
+      // The deposit revealed above holds 3,000,000 sat.
+      const anchorAmount = BigNumber.from(3000000).sub(anchorTxFee)
+
+      beforeEach(async () => {
+        await createSnapshot()
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      it("rejects an anchor over the total reserved amount cap", async () => {
+        const { reservationTotalAmount } = await bridge.reservationParameters()
+        await rewireReservationCaps({
+          maxTotal: reservationTotalAmount.add(anchorAmount).sub(1),
+        })
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Total reserved amount cap exceeded")
+      })
+
+      it("accepts an anchor reaching the total reserved amount cap exactly", async () => {
+        const { reservationTotalAmount } = await bridge.reservationParameters()
+        await rewireReservationCaps({
+          maxTotal: reservationTotalAmount.add(anchorAmount),
+        })
+
+        expect(
+          await validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.true
+      })
+
+      it("rejects an anchor on a wallet at its reservations cap", async () => {
+        await bridge.setReservation(
+          13579,
+          await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Wallet reservations cap exceeded")
+      })
+
+      it("accepts an anchor taking a wallet's last reservation slot", async () => {
+        await bridge.setReservation(
+          13579,
+          await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet:
+            (await bridge.walletReservationsCount(walletPubKeyHash)) + 1,
+        })
+
+        expect(
+          await validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.true
+      })
     })
 
     it("validates reserved redemption, re-anchor and dissolution proposals", async () => {

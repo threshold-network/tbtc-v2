@@ -965,6 +965,8 @@ contract WalletProposalValidator {
     ///      - The proposed fee must be positive, within the reservation
     ///        transaction max fee, and must leave an anchor amount above
     ///        the reservation minimum,
+    ///      - The anchor amount must fit under the total reserved amount
+    ///        cap, and the wallet must be below its reservations cap,
     ///      - The deposit extra info must be valid and preserve the refund
     ///        safety margin,
     ///      - The deposit must be controlled by the proposal wallet.
@@ -979,9 +981,9 @@ contract WalletProposalValidator {
             ,
             ,
             ,
-            ,
-            ,
-            ,
+            uint64 reservationMaxTotalAmount,
+            uint64 reservationTotalAmount,
+            uint32 maxReservationsPerWallet,
 
         ) = bridge.reservationParameters();
 
@@ -1041,6 +1043,23 @@ contract WalletProposalValidator {
             depositRequest.amount >=
                 reservationMinAmount + proposal.anchorTxFee,
             "Anchor amount below the reservation minimum"
+        );
+
+        // The Bridge checks both caps again when the acceptance proof
+        // registers the reservation. An anchor refused there stays signed
+        // and confirmed on Bitcoin without ever being credited: the deposit
+        // can then be neither refunded nor swept.
+        require(
+            uint256(reservationTotalAmount) +
+                depositRequest.amount -
+                proposal.anchorTxFee <=
+                reservationMaxTotalAmount,
+            "Total reserved amount cap exceeded"
+        );
+        require(
+            bridge.walletReservationsCount(proposal.walletPubKeyHash) <
+                maxReservationsPerWallet,
+            "Wallet reservations cap exceeded"
         );
 
         validateDepositExtraInfo(
