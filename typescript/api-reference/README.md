@@ -1475,25 +1475,30 @@ ___
 
 ### isValidNttRecipient
 
-▸ **isValidNttRecipient**(`recipient`): `boolean`
+▸ **isValidNttRecipient**(`recipient`, `destinationChainId`): `boolean`
 
-Validates whether an NTT recipient can be normalized to bytes32.
+Checks whether an NTT recipient's encoding suits a destination chain.
+
+Like `normalizeNttRecipient`, it accepts a zero recipient, which the L1 NTT
+depositor rejects on every destination.
 
 #### Parameters
 
 | Name | Type | Description |
 | :------ | :------ | :------ |
 | `recipient` | `string` \| [`Hex`](classes/Hex.md) | Recipient data to validate. |
+| `destinationChainId` | `number` | Wormhole chain ID of the depositor's destination chain. |
 
 #### Returns
 
 `boolean`
 
-True if the recipient is a 20-byte address or 32-byte Wormhole recipient.
+True if `normalizeNttRecipient` accepts the recipient for the
+         destination chain.
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:48](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L48)
+[src/lib/utils/ntt.ts:112](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L112)
 
 ___
 
@@ -1731,32 +1736,55 @@ ___
 
 ### normalizeNttRecipient
 
-▸ **normalizeNttRecipient**(`recipient`): [`Hex`](classes/Hex.md)
+▸ **normalizeNttRecipient**(`recipient`, `destinationChainId`): [`Hex`](classes/Hex.md)
 
-Normalizes an NTT recipient into the bytes32 format expected by Wormhole NTT.
+Normalizes an NTT recipient into the bytes32 deposit extra data for a
+destination chain and checks that the recipient's encoding suits that
+chain.
+
+Solana and Sui take a 20-byte or 32-byte recipient. Every other
+destination is an EVM chain, which takes a 20-byte address, or a 32-byte
+value whose high 12 bytes are zero.
+
+Validate the recipient before funding the Bitcoin deposit. The funding
+output's script commits to the extra data, and the L1 NTT depositor
+rejects a recipient only when the deposit is initialized, after which the
+deposit can only be refunded on Bitcoin. Besides the encoding checked
+here, the L1 NTT depositor rejects a zero recipient on every destination,
+so also check that the recipient is not zero.
 
 #### Parameters
 
 | Name | Type | Description |
 | :------ | :------ | :------ |
-| `recipient` | `string` \| [`Hex`](classes/Hex.md) | EVM address (20 bytes) or full Wormhole recipient (32 bytes). |
+| `recipient` | `string` \| [`Hex`](classes/Hex.md) | 20-byte address or 32-byte Wormhole recipient. |
+| `destinationChainId` | `number` | Wormhole chain ID of the depositor's destination chain, for example from `WORMHOLE_CHAIN_IDS`. |
 
 #### Returns
 
 [`Hex`](classes/Hex.md)
 
-Recipient as a 32-byte hex string. EVM addresses are left-padded.
+Recipient as a 32-byte hex string. 20-byte addresses are left-padded.
+
+**`Throws`**
+
+Error if the chain ID is not an integer from 1 to 65535, if the
+        recipient is not 20 or 32 bytes of hex, or if an EVM destination's
+        32-byte recipient has a nonzero byte in its high 12 bytes.
 
 **`Example`**
 
 ```typescript
-const recipient = normalizeNttRecipient("0x1234567890123456789012345678901234567890")
+const recipient = normalizeNttRecipient(
+  "0x1234567890123456789012345678901234567890",
+  WORMHOLE_CHAIN_IDS[Chains.Base.Base]
+)
 // Returns: "0x0000000000000000000000001234567890123456789012345678901234567890"
 ```
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:23](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L23)
+[src/lib/utils/ntt.ts:56](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L56)
 
 ___
 
