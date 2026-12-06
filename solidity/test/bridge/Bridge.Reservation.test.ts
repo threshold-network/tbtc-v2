@@ -1046,18 +1046,32 @@ describe("Bridge - Reservation", () => {
         await restoreSnapshot()
       })
 
-      it("should accept a request within the grace period", async () => {
+      // Registers the reservation under test with its term ended and an
+      // hour of the grace period left, and returns the last second of that
+      // grace period.
+      async function setExpiredReservation(
+        lastTimeoutWasWalletFault: boolean
+      ): Promise<number> {
+        const expiresAt = (await lastBlockTime()) - RESERVATION_GRACE + 3600
         await bridge.setReservation(expiredKey, {
           ...(await activeReservation(
             thirdParty.address,
             walletPubKeyHash,
             amountSat
           )),
-          // The term ended, but the grace period has an hour left.
-          expiresAt: (await lastBlockTime()) - RESERVATION_GRACE + 3600,
+          expiresAt,
+          lastTimeoutWasWalletFault,
         })
+        return expiresAt + RESERVATION_GRACE
+      }
+
+      it("should accept a request in the last second of the grace period", async () => {
+        const graceEnd = await setExpiredReservation(false)
 
         const vaultSigner = await impersonateContract(reservationVault.address)
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd).toHexString(),
+        ])
         await bridge
           .connect(vaultSigner)
           .requestReservedRedemption(
@@ -1071,17 +1085,15 @@ describe("Bridge - Reservation", () => {
       })
 
       it("should revert when the grace period has elapsed", async () => {
-        await bridge.setReservation(expiredKey, {
-          ...(await activeReservation(
-            thirdParty.address,
-            walletPubKeyHash,
-            amountSat
-          )),
-          // Past term and grace: only a dissolution may spend the anchor.
-          expiresAt: (await lastBlockTime()) - RESERVATION_GRACE - 1,
-        })
+        const graceEnd = await setExpiredReservation(false)
 
         const vaultSigner = await impersonateContract(reservationVault.address)
+        // One second past term and grace, the wallet can already sign a
+        // dissolution of the anchor, which a request registered now would
+        // leave unprovable.
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd + 1).toHexString(),
+        ])
         await expect(
           bridge
             .connect(vaultSigner)
@@ -1090,6 +1102,27 @@ describe("Bridge - Reservation", () => {
               thirdParty.address,
               redeemerOutputScript,
               false
+            )
+        ).to.be.revertedWith("Reservation past grace period")
+      })
+
+      it("should revert a retry when the grace period has elapsed", async () => {
+        // The previous request timed out through wallet fault, which earns
+        // the owner a fee-free retry, but not one past the grace period.
+        const graceEnd = await setExpiredReservation(true)
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd + 1).toHexString(),
+        ])
+        await expect(
+          bridge
+            .connect(vaultSigner)
+            .requestReservedRedemption(
+              expiredKey,
+              thirdParty.address,
+              redeemerOutputScript,
+              true
             )
         ).to.be.revertedWith("Reservation past grace period")
       })
