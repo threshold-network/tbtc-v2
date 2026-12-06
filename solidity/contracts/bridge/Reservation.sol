@@ -572,6 +572,12 @@ library Reservation {
     ///      - The caller must be the reservation vault, which must have
     ///        approved the Bridge in the Bank for the gross minted amount,
     ///      - The reservation must be in the Active state,
+    ///      - The reservation must not be past its grace period: once
+    ///        `expiresAt + reservationGracePeriod` has passed, the wallet
+    ///        may sign a dissolution of the anchor, and a request
+    ///        registered while that dissolution is in flight would make
+    ///        its proof revert, leaving the wallet's main UTXO record
+    ///        stale,
     ///      - The custodying wallet must be in the Live state, matching
     ///        the pooled redemption path's requirement -- a wallet already
     ///        transitioning out (MovingFunds) does not accept new
@@ -610,6 +616,12 @@ library Reservation {
         require(
             reservation.state == ReservationState.Active,
             "Reservation is not active"
+        );
+        require(
+            /* solhint-disable-next-line not-rely-on-time */
+            block.timestamp <=
+                uint256(reservation.expiresAt) + self.reservationGracePeriod,
+            "Reservation past grace period"
         );
 
         require(

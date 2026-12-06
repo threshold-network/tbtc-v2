@@ -1013,6 +1013,87 @@ describe("Bridge - Reservation", () => {
           )
       ).to.be.revertedWith("Redeemer output script must be a standard type")
     })
+
+    context("when the custody term has expired", () => {
+      const expiredKey = 892
+
+      beforeEach(async () => {
+        await createSnapshot()
+
+        await bridge.setWallet(walletPubKeyHash, {
+          ecdsaWalletID: ethers.utils.randomBytes(32),
+          mainUtxoHash: ZERO_BYTES32,
+          pendingRedemptionsValue: 0,
+          createdAt: await lastBlockTime(),
+          movingFundsRequestedAt: 0,
+          closingStartedAt: 0,
+          pendingMovedFundsSweepRequestsCount: 0,
+          state: walletState.Live,
+          movingFundsTargetWalletsCommitmentHash: ZERO_BYTES32,
+        })
+
+        const bridgeSigner = await impersonateContract(bridge.address)
+        await bank
+          .connect(bridgeSigner)
+          .increaseBalance(reservationVault.address, amountSat)
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await bank
+          .connect(vaultSigner)
+          .approveBalance(bridge.address, amountSat)
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      it("should accept a request within the grace period", async () => {
+        await bridge.setReservation(expiredKey, {
+          ...(await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )),
+          // The term ended, but the grace period has an hour left.
+          expiresAt: (await lastBlockTime()) - RESERVATION_GRACE + 3600,
+        })
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await bridge
+          .connect(vaultSigner)
+          .requestReservedRedemption(
+            expiredKey,
+            thirdParty.address,
+            redeemerOutputScript,
+            false
+          )
+
+        expect((await bridge.reservations(expiredKey)).state).to.equal(2) // RedemptionRequested
+      })
+
+      it("should revert when the grace period has elapsed", async () => {
+        await bridge.setReservation(expiredKey, {
+          ...(await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )),
+          // Past term and grace: only a dissolution may spend the anchor.
+          expiresAt: (await lastBlockTime()) - RESERVATION_GRACE - 1,
+        })
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await expect(
+          bridge
+            .connect(vaultSigner)
+            .requestReservedRedemption(
+              expiredKey,
+              thirdParty.address,
+              redeemerOutputScript,
+              false
+            )
+        ).to.be.revertedWith("Reservation past grace period")
+      })
+    })
   })
 
   describe("ReservationVault", () => {
@@ -3752,6 +3833,56 @@ describe("Bridge - Reservation", () => {
             reservationKey
           )
       ).to.be.revertedWith("Transaction fee is too high")
+    })
+
+    it("rejects an in-kind request past the grace period, keeping the dissolution provable", async () => {
+      // Two acceptances fund the owner with enough TBTC for the gross
+      // surrender plus the redemption fee on the first reservation.
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      await makeAcceptedReservation()
+
+      await increaseTime(RESERVATION_TERM + RESERVATION_GRACE + 60)
+
+      // Past term and grace the wallet may sign this dissolution; a
+      // request registered before its proof lands would make it revert.
+      const dissolutionFee = 500
+      const dissolutionTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(dissolutionFee),
+            script: p2wpkhScript(walletPubKeyHash),
+          },
+        ]
+      )
+
+      const redemptionFee = grossTbtc.mul(20).div(10000)
+      await tbtc
+        .connect(thirdParty)
+        .approve(reservationVault.address, grossTbtc.add(redemptionFee))
+      await expect(
+        reservationVault
+          .connect(thirdParty)
+          .redeemReservation(
+            reservationKey,
+            `0x16${p2wpkhScript(
+              ethers.utils.hexlify(ethers.utils.randomBytes(20))
+            )}`,
+            redemptionFee
+          )
+      ).to.be.revertedWith("Reservation past grace period")
+
+      await expect(
+        bridge
+          .connect(spvMaintainer)
+          .submitReservationProof(
+            ProofType.Dissolution,
+            dissolutionTx.info,
+            proofFor(dissolutionTx.txHash),
+            NO_MAIN_UTXO_PARAM,
+            reservationKey
+          )
+      ).to.emit(bridge, "ReservationDissolved")
     })
   })
 })
