@@ -112,12 +112,12 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         address user;
         uint256 timestamp;
         bool exists;
-        /// @dev Snapshot of the executor delivery-price quote at the time
-        ///      parameters were staged. Finalization enforces payment against
-        ///      this cached value instead of re-quoting, so a price move
-        ///      between staging and finalization cannot revert an otherwise
-        ///      valid finalization, and finalization only pays for one
-        ///      quote call instead of two.
+        /// @dev Snapshot of the payment quoted when parameters were staged:
+        ///      the NTT delivery price plus the executor value. Finalization
+        ///      must attach exactly this amount, so a fall in the delivery
+        ///      price after staging does not revert it. The shim refunds the
+        ///      difference to the finalizer, and the reimbursement pool does
+        ///      not reimburse it. A rise still reverts in the NttManager.
         uint256 cachedRequiredPayment;
         /// @dev Snapshot of the destination chain at the time parameters
         ///      were staged. Finalization re-checks this against the
@@ -162,6 +162,18 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
 
     /// @notice Default destination gas limit for execution (500k gas)
     uint256 private constant DEFAULT_DESTINATION_GAS_LIMIT = 500000;
+
+    /// @dev Transceiver instructions that turn off the Wormhole transceiver's
+    ///      own relaying: an instruction count of one, then transceiver
+    ///      index 0, a payload length of one and the payload
+    ///      `shouldSkipRelayerSend = true`. The Wormhole Executor delivers
+    ///      these transfers and is paid `executorArgs.value`; without the
+    ///      instruction, the transceiver would also quote and charge a
+    ///      standard or special relayer delivery on a route that enables
+    ///      one. Assumes the Wormhole transceiver is registered at index 0
+    ///      of the NttManager, its only transceiver.
+    bytes private constant SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS =
+        hex"01000101";
 
     /// @dev Deprecated storage slot previously used by `defaultExecutorFeeBps`.
     ///      FeeArgs is now reserved for platform fees.
@@ -213,6 +225,13 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
     ///         initialized.
     /// @dev Set by `_lockDestinationChain` inside `_afterDepositInitialized`.
     bool private destinationChainLocked;
+
+    /// @dev Part of the latest finalization's payment that the shim refunds
+    ///      to the finalizer because the NTT delivery price fell after
+    ///      staging. Every finalization writes it during `_transferTbtc`, and
+    ///      `_refundToGasSpent` reads it later in the same transaction, so
+    ///      the reimbursement pool pays only for the net delivery payment.
+    uint256 private finalizationPaymentExcess;
 
     /// @notice Emitted when executor parameters are set
     /// @param sender Address that set the parameters
@@ -529,7 +548,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         // `executorArgs.value` to the Executor and refunds any excess to
         // `executorArgs.refundAddress`. Its platform fee is taken in tBTC.
         (, uint256 nttDeliveryPrice) = INttManager(underlyingNttManager)
-            .quoteDeliveryPrice(chainId, EMPTY_TRANSCEIVER_INSTRUCTIONS);
+            .quoteDeliveryPrice(chainId, SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS);
         uint256 requiredPayment = nttDeliveryPrice + executorArgs.value;
         // Refresh existing active parameters or generate a new nonce.
         if (userNonceCounter[msg.sender] > 0) {
@@ -611,7 +630,10 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
     /// @return cost Total cost for the transfer
     /// @dev Returns the cost snapshotted when parameters were staged (see
     ///      `setExecutorParameters`), which is the exact value finalization
-    ///      enforces -- not a fresh re-quote that could drift from it.
+    ///      enforces -- not a fresh re-quote that could drift from it. If the
+    ///      NTT delivery price falls before finalization, the shim refunds
+    ///      the difference to the finalizer, and the reimbursement pool does
+    ///      not reimburse it.
     function quoteFinalizeDeposit() external view returns (uint256 cost) {
         require(userNonceCounter[msg.sender] > 0, "Executor parameters not set");
 
@@ -794,6 +816,12 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         // cannot replay the same staged parameters against a second deposit.
         delete parametersByNonce[latestNonce];
 
+        uint256 paymentExcess = _deliveryPaymentExcess(
+            cachedParams.cachedDestinationChain,
+            cachedParams.executorArgs.value,
+            cachedParams.cachedRequiredPayment
+        );
+
         // Call internal transfer with the cached parameters
         _transferTbtcWithExecutor(
             amount,
@@ -804,6 +832,13 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             cachedParams.cachedDestinationChain,
             latestNonce
         );
+
+        // Written after the transfer, not before it: a finalization
+        // re-entered from the shim's refund writes its own excess during the
+        // transfer, and this finalization's `_refundToGasSpent` must still
+        // read this one.
+        // slither-disable-next-line reentrancy-benign,reentrancy-no-eth
+        finalizationPaymentExcess = paymentExcess;
     }
 
     /// @notice Enhanced transfer function that requires real executor parameters
@@ -813,9 +848,11 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
     /// @param feeArgs Platform fee arguments
     /// @param requiredCost Cost snapshotted when parameters were staged (see
     ///        `setExecutorParameters`). Enforced as-is rather than re-quoted,
-    ///        so a price move between staging and finalization cannot revert
-    ///        an otherwise valid finalization, and finalization only pays
-    ///        for one quote call instead of two.
+    ///        so a fall in the NTT delivery price after staging does not
+    ///        revert an otherwise valid finalization. The shim refunds the
+    ///        difference to the finalizer, and `_refundToGasSpent` leaves it
+    ///        out of the reimbursement. A rise still reverts in the
+    ///        NttManager.
     /// @param cachedDestinationChain Destination chain snapshotted when
     ///        parameters were staged (see `setExecutorParameters`).
     ///        Re-validated against the current destination chain so a
@@ -883,7 +920,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             cachedDestinationChain,
             destinationChainDepositOwner,
             refundAddress,
-            EMPTY_TRANSCEIVER_INSTRUCTIONS,
+            SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS,
             executorArgs,
             feeArgs
         );
@@ -898,6 +935,20 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             msg.value
         );
 
+    }
+
+    /// @notice Converts the finalization payment into gas for the
+    ///         reimbursement pool, leaving out the part the shim refunded to
+    ///         the finalizer.
+    /// @dev `finalizeDeposit` calls this with `msg.value` only after
+    ///      `_transferTbtc` has recorded the finalization's excess, which
+    ///      never exceeds `msg.value`.
+    function _refundToGasSpent(uint256 refund)
+        internal
+        override
+        returns (uint256)
+    {
+        return super._refundToGasSpent(refund - finalizationPaymentExcess);
     }
 
     function _setDestinationChainId(
@@ -933,6 +984,27 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         uint256 depositKey
     ) internal view override returns (bool) {
         return fixedDestinationDeposits[depositKey];
+    }
+
+    /// @notice Returns the part of a finalization payment the shim refunds
+    ///         to the finalizer.
+    /// @dev The shim spends the underlying NttManager's current delivery
+    ///      price, quoted with the instructions the transfer carries, plus
+    ///      the executor value, and refunds the rest of the payment.
+    /// @param chainId Wormhole chain ID the transfer is sent to
+    /// @param executorValue Value paid to the Wormhole Executor
+    /// @param requiredCost Payment the finalization must attach
+    /// @return Payment above what the shim spends, or zero if none
+    function _deliveryPaymentExcess(
+        uint16 chainId,
+        uint256 executorValue,
+        uint256 requiredCost
+    ) internal view returns (uint256) {
+        (, uint256 nttDeliveryPrice) = INttManager(underlyingNttManager)
+            .quoteDeliveryPrice(chainId, SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS);
+        uint256 spent = nttDeliveryPrice + executorValue;
+
+        return requiredCost > spent ? requiredCost - spent : 0;
     }
 
     /// @notice Validates the format of a signed quote from Wormhole Executor API

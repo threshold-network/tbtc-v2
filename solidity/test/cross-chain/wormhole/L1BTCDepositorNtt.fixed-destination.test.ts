@@ -43,6 +43,9 @@ const wrongChainLegacyDestinationChainDepositOwner = `0x0021${"00".repeat(
 // fixed-destination upgrade. The destination chain reuses it, so an upgraded
 // proxy starts out with the old default chain as its destination.
 const LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT = 208
+// Fee the Wormhole transceiver quotes for a standard or special relayer
+// delivery on a route that enables one.
+const RELAYER_FEE = ethers.utils.parseEther("0.05")
 
 const loadFixture = (vault: string) => ({
   fundingTx: {
@@ -348,6 +351,43 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     )
   })
 
+  context("when the route enables relaying by the Wormhole transceiver", () => {
+    // Without the executor, the transceiver's own relaying delivers the
+    // transfer, so the quote and the transfer keep the empty instructions.
+    beforeEach(async () => {
+      await nttManager.setRelayerFee(RELAYER_FEE)
+    })
+
+    it("quotes the relayer delivery", async () => {
+      expect(await l1BtcDepositorNtt.quoteFinalizeDeposit()).to.equal(
+        (await nttManager.MOCK_DELIVERY_PRICE())
+          .add(await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION))
+          .add(RELAYER_FEE)
+      )
+    })
+
+    it("transfers with empty instructions", async () => {
+      await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await l1BtcDepositorNtt.initializeDeposit(
+        fixture.fundingTx,
+        fixture.reveal,
+        destinationChainDepositOwner
+      )
+      await bridge.sweepDeposit(fixture.expectedDepositKey)
+      await tbtcToken.mint(
+        l1BtcDepositorNtt.address,
+        await calculateTbtcAmount(bridge, fixture.expectedDepositKey)
+      )
+
+      await l1BtcDepositorNtt.finalizeDeposit(fixture.expectedDepositKey, {
+        value: await l1BtcDepositorNtt.quoteFinalizeDeposit(),
+      })
+
+      // An empty list is encoded as its one-byte count, zero.
+      expect(await nttManager.lastEncodedInstructions()).to.equal("0x00")
+    })
+  })
+
   it("rejects a deposit owner an EVM destination cannot receive", async () => {
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
@@ -591,6 +631,101 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       await transferWithInstructions("0x00")
 
       expect(await nttManager.lastEncodedInstructions()).to.equal("0x00")
+    })
+
+    // Like the deployed tBTC NttManager, the mock registers one transceiver,
+    // the Wormhole transceiver, at index 0. As above, a reverted quote is
+    // compared by its raw revert data.
+    const quoteRevertData = async (encodedInstructions: string) => {
+      const revert = await nttManager
+        .quoteDeliveryPrice(WORMHOLE_CHAIN_DESTINATION, encodedInstructions)
+        .catch((error) => error)
+      return revert.data
+    }
+
+    const quoteTotalPrice = async (encodedInstructions: string) => {
+      const [, totalPrice] = await nttManager.quoteDeliveryPrice(
+        WORMHOLE_CHAIN_DESTINATION,
+        encodedInstructions
+      )
+      return totalPrice
+    }
+
+    it("rejects an instruction for an unregistered transceiver index", async () => {
+      expect(await quoteRevertData("0x01010101")).to.equal(
+        nttManager.interface.encodeErrorResult(
+          "InvalidInstructionIndex",
+          [1, 1]
+        )
+      )
+    })
+
+    it("rejects instructions whose indexes do not increase", async () => {
+      expect(await quoteRevertData("0x02000101000101")).to.equal(
+        nttManager.interface.encodeErrorResult("UnorderedInstructions", [0, 0])
+      )
+    })
+
+    it("rejects bytes after the last instruction", async () => {
+      expect(await quoteRevertData("0x0100010100")).to.equal(
+        nttManager.interface.encodeErrorResult("LengthMismatch", [5, 4])
+      )
+    })
+
+    it("rejects an instruction cut short of its payload", async () => {
+      expect(await quoteRevertData("0x010001")).to.equal(
+        nttManager.interface.encodeErrorResult("LengthMismatch", [3, 4])
+      )
+    })
+
+    it("rejects a Wormhole transceiver payload that is not a bool", async () => {
+      expect(await quoteRevertData("0x01000102")).to.equal(
+        nttManager.interface.encodeErrorResult("InvalidBoolVal", [2])
+      )
+    })
+
+    it("rejects a Wormhole transceiver payload longer than one byte", async () => {
+      expect(await quoteRevertData("0x0100020100")).to.equal(
+        nttManager.interface.encodeErrorResult("LengthMismatch", [2, 1])
+      )
+    })
+
+    it("rejects an unregistered transceiver index when transferring", async () => {
+      await expect(transferWithInstructions("0x01010101")).to.be.revertedWith(
+        "InvalidInstructionIndex(1, 1)"
+      )
+    })
+
+    context("when the route enables relaying", () => {
+      beforeEach(async () => {
+        await nttManager.setRelayerFee(RELAYER_FEE)
+      })
+
+      it("quotes the relayer delivery without an instruction", async () => {
+        expect(await quoteTotalPrice("0x00")).to.equal(
+          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+        )
+      })
+
+      it("quotes the relayer delivery for an empty Wormhole payload", async () => {
+        expect(await quoteTotalPrice("0x010000")).to.equal(
+          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+        )
+      })
+
+      it("quotes the relayer delivery when the Wormhole payload keeps it", async () => {
+        expect(await quoteTotalPrice("0x01000100")).to.equal(
+          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+        )
+      })
+
+      it("leaves the relayer delivery out when the Wormhole payload skips it", async () => {
+        expect(await quoteTotalPrice("0x01000101")).to.equal(
+          (await nttManager.MOCK_DELIVERY_PRICE()).add(
+            await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)
+          )
+        )
+      })
     })
   })
 
