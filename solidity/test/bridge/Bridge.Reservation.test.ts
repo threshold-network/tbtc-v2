@@ -2297,6 +2297,150 @@ describe("Bridge - Reservation", () => {
       ).to.be.revertedWith("Reservation custodied by different wallet")
     })
 
+    context("when the re-anchor meets a Bridge-side bound", () => {
+      const reservationKey = 24680
+
+      beforeEach(async () => {
+        await createSnapshot()
+
+        await bridge.setWallet(secondWalletPubKeyHash, {
+          ecdsaWalletID: ethers.utils.randomBytes(32),
+          mainUtxoHash: ZERO_BYTES32,
+          pendingRedemptionsValue: 0,
+          createdAt: await lastBlockTime(),
+          movingFundsRequestedAt: 0,
+          closingStartedAt: 0,
+          pendingMovedFundsSweepRequestsCount: 0,
+          state: walletState.Live,
+          movingFundsTargetWalletsCommitmentHash: ZERO_BYTES32,
+        })
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      // Registers the reservation to re-anchor, custodied by the first
+      // wallet, with the given anchor fields overridden.
+      async function setReservationToReanchor(overrides: {
+        anchorAmount?: number
+        cumulativeReanchorFee?: number
+      }) {
+        await bridge.setReservation(reservationKey, {
+          ...(await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )),
+          ...overrides,
+        })
+      }
+
+      it("rejects a re-anchor leaving the anchor at the dust floor", async () => {
+        // A 1,500 sat fee leaves exactly the 2,000 sat reservation tx max
+        // fee, which the Bridge requires the new anchor to exceed.
+        await setReservationToReanchor({
+          anchorAmount: RESERVATION_TX_MAX_FEE + 1500,
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.revertedWith("Re-anchor amount below the dust floor")
+      })
+
+      it("accepts a re-anchor leaving the anchor just above the dust floor", async () => {
+        await setReservationToReanchor({
+          anchorAmount: RESERVATION_TX_MAX_FEE + 1500,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1499,
+          })
+        ).to.be.true
+      })
+
+      it("rejects a re-anchor over the cumulative re-anchor fee budget", async () => {
+        await setReservationToReanchor({
+          cumulativeReanchorFee: MAX_CUMULATIVE_REANCHOR_FEE - 1000,
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1001,
+          })
+        ).to.be.revertedWith("Cumulative re-anchor fee budget exceeded")
+      })
+
+      it("accepts a re-anchor using up the cumulative re-anchor fee budget", async () => {
+        await setReservationToReanchor({
+          cumulativeReanchorFee: MAX_CUMULATIVE_REANCHOR_FEE - 1000,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1000,
+          })
+        ).to.be.true
+      })
+
+      it("rejects a re-anchor to a wallet at its reservations cap", async () => {
+        await setReservationToReanchor({})
+        await bridge.setReservation(
+          reservationKey + 1,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(
+            secondWalletPubKeyHash
+          ),
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.revertedWith("Wallet reservations cap exceeded")
+      })
+
+      it("ignores the reservations cap for a re-anchor within the same wallet", async () => {
+        await setReservationToReanchor({})
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: walletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
+    })
+
     it("enforces the dissolution-specific fee cap, not the reservation tx max fee", async () => {
       // Regression test: validateReservationDissolutionProposal must check
       // proposal.dissolutionTxFee against reservationDissolutionTxMaxFee,

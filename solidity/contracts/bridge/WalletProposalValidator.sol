@@ -1167,7 +1167,13 @@ contract WalletProposalValidator {
     ///        wallet,
     ///      - The target wallet must be in the Live state,
     ///      - The proposed fee must be positive and within the reservation
-    ///        transaction max fee.
+    ///        transaction max fee,
+    ///      - The re-anchored amount must stay above the reservation
+    ///        transaction max fee (dust floor),
+    ///      - The proposed fee must fit in the reservation's remaining
+    ///        cumulative re-anchor fee budget,
+    ///      - If the target wallet differs from the source wallet, the
+    ///        target wallet must be below its reservations cap.
     ///
     ///      The source wallet state is deliberately not restricted, mirroring
     ///      `Reservation.submitReservationReanchorProof`: moving reservations
@@ -1194,8 +1200,18 @@ contract WalletProposalValidator {
             "Target wallet must be in Live state"
         );
 
-        (, , uint64 reservationTxMaxFee, , , , , , , ) = bridge
-            .reservationParameters();
+        (
+            ,
+            ,
+            uint64 reservationTxMaxFee,
+            ,
+            ,
+            ,
+            ,
+            ,
+            uint32 maxReservationsPerWallet,
+            uint64 maxCumulativeReanchorFee
+        ) = bridge.reservationParameters();
         require(
             proposal.reanchorTxFee > 0,
             "Proposed transaction fee cannot be zero"
@@ -1204,6 +1220,31 @@ contract WalletProposalValidator {
             proposal.reanchorTxFee <= reservationTxMaxFee,
             "Proposed transaction fee is too high"
         );
+
+        // The Bridge checks the following again on the re-anchor proof. A
+        // re-anchor refused there leaves the reservation pointing at an
+        // anchor already spent on Bitcoin, so it can be neither redeemed
+        // in-kind nor moved again.
+        require(
+            reservation.anchorAmount >
+                reservationTxMaxFee + proposal.reanchorTxFee,
+            "Re-anchor amount below the dust floor"
+        );
+        require(
+            reservation.cumulativeReanchorFee + proposal.reanchorTxFee <=
+                maxCumulativeReanchorFee,
+            "Cumulative re-anchor fee budget exceeded"
+        );
+        if (
+            proposal.targetWalletPubKeyHash != proposal.sourceWalletPubKeyHash
+        ) {
+            require(
+                bridge.walletReservationsCount(
+                    proposal.targetWalletPubKeyHash
+                ) < maxReservationsPerWallet,
+                "Wallet reservations cap exceeded"
+            );
+        }
 
         return true;
     }
