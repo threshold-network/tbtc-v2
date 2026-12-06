@@ -90,7 +90,6 @@ contract ReservationVault is IVault, Ownable {
     uint256 public constant MAX_FEE_BASIS_POINTS = 500;
 
     Bank public immutable bank;
-    TBTCVault public immutable tbtcVault;
     TBTC public immutable tbtcToken;
     IReservationBridge public immutable bridge;
 
@@ -156,7 +155,6 @@ contract ReservationVault is IVault, Ownable {
         );
 
         bank = _bank;
-        tbtcVault = _tbtcVault;
         tbtcToken = _tbtcVault.tbtcToken();
         bridge = _bridge;
 
@@ -172,6 +170,19 @@ contract ReservationVault is IVault, Ownable {
         initiationFeeBps = 40;
         extensionFeeBps = 20;
         redemptionFeeBps = 20;
+    }
+
+    /// @notice The TBTC vault this vault mints and unmints through: the
+    ///         current owner of the TBTC token.
+    /// @dev Resolved on every call instead of being fixed at construction.
+    ///      `TBTCVault.finalizeUpgrade` hands the TBTC token ownership and
+    ///      the old vault's Bank balance to the new vault, after which the
+    ///      old vault can neither mint nor unmint. Following the token owner
+    ///      keeps acceptances and in-kind redemptions working across a
+    ///      TBTCVault upgrade without redeploying this vault, which the
+    ///      Bridge does not allow while reservations are active.
+    function tbtcVault() public view returns (TBTCVault) {
+        return TBTCVault(tbtcToken.owner());
     }
 
     /// @notice Called by the Bank when the Bridge proves a reservation's
@@ -208,8 +219,9 @@ contract ReservationVault is IVault, Ownable {
 
         // Convert the whole Bank balance credited by the Bridge into TBTC
         // minted to this vault in a single mint, then distribute it.
-        bank.approveBalance(address(tbtcVault), totalSat);
-        tbtcVault.mint(totalSat * SATOSHI_MULTIPLIER);
+        TBTCVault vault = tbtcVault();
+        bank.approveBalance(address(vault), totalSat);
+        vault.mint(totalSat * SATOSHI_MULTIPLIER);
 
         uint256 totalFee = 0;
 
@@ -296,8 +308,9 @@ contract ReservationVault is IVault, Ownable {
 
         // Unmint the gross TBTC back into Bank balance and let the Bridge
         // take it when registering the reserved redemption request.
-        IERC20(tbtcToken).safeIncreaseAllowance(address(tbtcVault), grossTbtc);
-        tbtcVault.unmint(grossTbtc);
+        TBTCVault vault = tbtcVault();
+        IERC20(tbtcToken).safeIncreaseAllowance(address(vault), grossTbtc);
+        vault.unmint(grossTbtc);
         bank.approveBalance(address(bridge), reservation.mintedAmount);
 
         // slither-disable-next-line reentrancy-events

@@ -4180,5 +4180,64 @@ describe("Bridge - Reservation", () => {
         walletState.Closing
       )
     })
+
+    // Replaces the TBTC vault through its own upgrade procedure, which
+    // hands the TBTC token ownership and the old vault's Bank balance to
+    // the new vault.
+    async function upgradeTbtcVault(): Promise<string> {
+      const newTbtcVault = await (
+        await ethers.getContractFactory("TBTCVault")
+      ).deploy(bank.address, tbtc.address, bridge.address)
+
+      const tbtcVaultOwner = await impersonateContract(await tbtcVault.owner())
+      await tbtcVault
+        .connect(tbtcVaultOwner)
+        .initiateUpgrade(newTbtcVault.address)
+      await increaseTime((await tbtcVault.GOVERNANCE_DELAY()).toNumber())
+      await tbtcVault.connect(tbtcVaultOwner).finalizeUpgrade()
+
+      return newTbtcVault.address
+    }
+
+    it("resolves the TBTC vault to the upgraded one", async () => {
+      const newTbtcVault = await upgradeTbtcVault()
+
+      expect(await reservationVault.tbtcVault()).to.equal(newTbtcVault)
+    })
+
+    it("credits a new reservation after a TBTC vault upgrade", async () => {
+      await upgradeTbtcVault()
+
+      await makeAcceptedReservation()
+
+      // Gross mint minus the 40 bps initiation fee.
+      expect(await tbtc.balanceOf(thirdParty.address)).to.equal(
+        grossTbtc.sub(grossTbtc.mul(40).div(10000))
+      )
+    })
+
+    it("redeems a reservation in-kind after a TBTC vault upgrade", async () => {
+      // Two acceptances fund the owner with enough TBTC for the gross
+      // surrender plus the redemption fee on the first reservation.
+      const { reservationKey } = await makeAcceptedReservation()
+      await makeAcceptedReservation()
+      await upgradeTbtcVault()
+
+      const redemptionFee = grossTbtc.mul(20).div(10000)
+      await tbtc
+        .connect(thirdParty)
+        .approve(reservationVault.address, grossTbtc.add(redemptionFee))
+      await reservationVault
+        .connect(thirdParty)
+        .redeemReservation(
+          reservationKey,
+          `0x16${p2wpkhScript(
+            ethers.utils.hexlify(ethers.utils.randomBytes(20))
+          )}`,
+          redemptionFee
+        )
+
+      expect((await bridge.reservations(reservationKey)).state).to.equal(2) // RedemptionRequested
+    })
   })
 })
