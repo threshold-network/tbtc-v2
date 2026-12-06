@@ -4133,5 +4133,52 @@ describe("Bridge - Reservation", () => {
           )
       ).to.emit(bridge, "ReservationDissolved")
     })
+
+    it("keeps a wallet custodying reservations Live when it becomes closeable", async () => {
+      await makeAcceptedReservation()
+      // Not the active wallet and, with no main UTXO, below the closure
+      // minimum balance: only the reservation keeps it from closing.
+      await bridge.setActiveWallet(secondWalletPubKeyHash)
+
+      await expect(
+        bridge
+          .connect(thirdParty)
+          .notifyWalletCloseable(walletPubKeyHash, NO_MAIN_UTXO_PARAM)
+      ).to.be.revertedWith("Wallet still custodies reservations")
+    })
+
+    it("lets a wallet close once its reservations are re-anchored away", async () => {
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      await liveWallet(secondWalletPubKeyHash)
+      await bridge.setActiveWallet(secondWalletPubKeyHash)
+
+      const reanchorTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(800),
+            script: p2wpkhScript(secondWalletPubKeyHash),
+          },
+        ]
+      )
+      await bridge
+        .connect(spvMaintainer)
+        .submitReservationProof(
+          ProofType.Reanchor,
+          reanchorTx.info,
+          proofFor(reanchorTx.txHash),
+          NO_MAIN_UTXO_PARAM,
+          reservationKey
+        )
+
+      await bridge
+        .connect(thirdParty)
+        .notifyWalletCloseable(walletPubKeyHash, NO_MAIN_UTXO_PARAM)
+
+      // With no main UTXO, the wallet starts closing at once.
+      expect((await bridge.wallets(walletPubKeyHash)).state).to.equal(
+        walletState.Closing
+      )
+    })
   })
 })

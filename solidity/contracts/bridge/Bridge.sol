@@ -1266,7 +1266,8 @@ contract Bridge is
     ///        Ethereum chain. If the wallet has no main UTXO, this parameter
     ///        can be empty as it is ignored since the wallet balance is
     ///        assumed to be zero,
-    ///      - Wallet must be in Live state.
+    ///      - Wallet must be in Live state,
+    ///      - Wallet must not custody any reservation anchors.
     function notifyWalletCloseable(
         bytes20 walletPubKeyHash,
         BitcoinTx.UTXO calldata walletMainUtxo

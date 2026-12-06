@@ -319,7 +319,8 @@ library Wallets {
     ///        Ethereum chain. If the wallet has no main UTXO, this parameter
     ///        can be empty as it is ignored since the wallet balance is
     ///        assumed to be zero,
-    ///      - Wallet must be in Live state.
+    ///      - Wallet must be in Live state,
+    ///      - Wallet must not custody any reservation anchors.
     function notifyWalletCloseable(
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash,
@@ -334,6 +335,17 @@ library Wallets {
         require(
             wallet.state == WalletState.Live,
             "Wallet must be in Live state"
+        );
+
+        // Reservation anchors are not part of the main UTXO balance checked
+        // below. A wallet that leaves Live stops accepting in-kind
+        // redemption requests at once, and once Closing it can neither
+        // dissolve its reservations nor finish closing. A wallet custodying
+        // reservations therefore stays Live until they are re-anchored,
+        // redeemed or dissolved.
+        require(
+            self.walletReservationsCount[walletPubKeyHash] == 0,
+            "Wallet still custodies reservations"
         );
 
         /* solhint-disable-next-line not-rely-on-time */
