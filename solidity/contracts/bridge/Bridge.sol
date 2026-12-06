@@ -1266,7 +1266,8 @@ contract Bridge is
     ///        Ethereum chain. If the wallet has no main UTXO, this parameter
     ///        can be empty as it is ignored since the wallet balance is
     ///        assumed to be zero,
-    ///      - Wallet must be in Live state.
+    ///      - Wallet must be in Live state,
+    ///      - Wallet must not custody any reservation anchors.
     function notifyWalletCloseable(
         bytes20 walletPubKeyHash,
         BitcoinTx.UTXO calldata walletMainUtxo
@@ -2330,6 +2331,18 @@ contract Bridge is
         returns (Reservation.ReservationRequest memory)
     {
         return self.reservations[reservationKey];
+    }
+
+    /// @notice Number of reservation anchors currently custodied by the
+    ///         given wallet, checked against `maxReservationsPerWallet`
+    ///         whenever an anchor or re-anchor lands on the wallet.
+    /// @param walletPubKeyHash 20-byte public key hash of the wallet.
+    function walletReservationsCount(bytes20 walletPubKeyHash)
+        external
+        view
+        returns (uint32)
+    {
+        return self.walletReservationsCount[walletPubKeyHash];
     }
 
     /// @notice Returns the current values of Bridge reservation parameters.

@@ -149,6 +149,7 @@ describe("Bridge - Reservation", () => {
       redeemerOutputScriptHash: ZERO_BYTES32,
       cumulativeReanchorFee: 0,
       lastTimeoutWasWalletFault: false,
+      currentRequestIsRetry: false,
     }
   }
 
@@ -1011,6 +1012,120 @@ describe("Bridge - Reservation", () => {
             false
           )
       ).to.be.revertedWith("Redeemer output script must be a standard type")
+    })
+
+    context("when the custody term has expired", () => {
+      const expiredKey = 892
+
+      beforeEach(async () => {
+        await createSnapshot()
+
+        await bridge.setWallet(walletPubKeyHash, {
+          ecdsaWalletID: ethers.utils.randomBytes(32),
+          mainUtxoHash: ZERO_BYTES32,
+          pendingRedemptionsValue: 0,
+          createdAt: await lastBlockTime(),
+          movingFundsRequestedAt: 0,
+          closingStartedAt: 0,
+          pendingMovedFundsSweepRequestsCount: 0,
+          state: walletState.Live,
+          movingFundsTargetWalletsCommitmentHash: ZERO_BYTES32,
+        })
+
+        const bridgeSigner = await impersonateContract(bridge.address)
+        await bank
+          .connect(bridgeSigner)
+          .increaseBalance(reservationVault.address, amountSat)
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await bank
+          .connect(vaultSigner)
+          .approveBalance(bridge.address, amountSat)
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      // Registers the reservation under test with its term ended and an
+      // hour of the grace period left, and returns the last second of that
+      // grace period.
+      async function setExpiredReservation(
+        lastTimeoutWasWalletFault: boolean
+      ): Promise<number> {
+        const expiresAt = (await lastBlockTime()) - RESERVATION_GRACE + 3600
+        await bridge.setReservation(expiredKey, {
+          ...(await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )),
+          expiresAt,
+          lastTimeoutWasWalletFault,
+        })
+        return expiresAt + RESERVATION_GRACE
+      }
+
+      it("should accept a request in the last second of the grace period", async () => {
+        const graceEnd = await setExpiredReservation(false)
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd).toHexString(),
+        ])
+        await bridge
+          .connect(vaultSigner)
+          .requestReservedRedemption(
+            expiredKey,
+            thirdParty.address,
+            redeemerOutputScript,
+            false
+          )
+
+        expect((await bridge.reservations(expiredKey)).state).to.equal(2) // RedemptionRequested
+      })
+
+      it("should revert when the grace period has elapsed", async () => {
+        const graceEnd = await setExpiredReservation(false)
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        // One second past term and grace, the wallet can already sign a
+        // dissolution of the anchor, which a request registered now would
+        // leave unprovable.
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd + 1).toHexString(),
+        ])
+        await expect(
+          bridge
+            .connect(vaultSigner)
+            .requestReservedRedemption(
+              expiredKey,
+              thirdParty.address,
+              redeemerOutputScript,
+              false
+            )
+        ).to.be.revertedWith("Reservation past grace period")
+      })
+
+      it("should revert a retry when the grace period has elapsed", async () => {
+        // The previous request timed out through wallet fault, which earns
+        // the owner a fee-free retry, but not one past the grace period.
+        const graceEnd = await setExpiredReservation(true)
+
+        const vaultSigner = await impersonateContract(reservationVault.address)
+        await ethers.provider.send("evm_setNextBlockTimestamp", [
+          BigNumber.from(graceEnd + 1).toHexString(),
+        ])
+        await expect(
+          bridge
+            .connect(vaultSigner)
+            .requestReservedRedemption(
+              expiredKey,
+              thirdParty.address,
+              redeemerOutputScript,
+              true
+            )
+        ).to.be.revertedWith("Reservation past grace period")
+      })
     })
   })
 
@@ -1922,6 +2037,26 @@ describe("Bridge - Reservation", () => {
     let depositKey: { fundingTxHash: string; fundingOutputIndex: number }
     let depositExtraInfo: any
 
+    // Rewires the reservation parameters, overriding the given caps.
+    async function rewireReservationCaps(caps: {
+      maxTotal?: BigNumber
+      perWallet?: number
+    }) {
+      await bridge
+        .connect(bridgeGovernanceSigner)
+        .updateReservationParameters(
+          reservationVault.address,
+          RESERVATION_MIN_AMOUNT,
+          RESERVATION_TX_MAX_FEE,
+          RESERVATION_DISSOLUTION_TX_MAX_FEE,
+          RESERVATION_TERM,
+          RESERVATION_GRACE,
+          caps.maxTotal ?? RESERVATION_MAX_TOTAL,
+          caps.perWallet ?? MAX_RESERVATIONS_PER_WALLET,
+          MAX_CUMULATIVE_REANCHOR_FEE
+        )
+    }
+
     before(async () => {
       await createSnapshot()
       await wireReservations()
@@ -2038,6 +2173,108 @@ describe("Bridge - Reservation", () => {
       ).to.be.revertedWith("Proposed transaction fee is too high")
     })
 
+    context("when the anchor meets a reservation cap", () => {
+      const anchorTxFee = 1500
+      // The deposit revealed above holds 3,000,000 sat.
+      const anchorAmount = BigNumber.from(3000000).sub(anchorTxFee)
+
+      beforeEach(async () => {
+        await createSnapshot()
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      // Registers a reservation custodied by another wallet and returns the
+      // total reserved amount, which therefore is never zero. A cap derived
+      // from it leaves room for the anchor alone, so only the amount
+      // already reserved can push the anchor over.
+      async function reserveOnAnotherWallet(): Promise<BigNumber> {
+        await bridge.setReservation(
+          97531,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
+        const { reservationTotalAmount } = await bridge.reservationParameters()
+        return reservationTotalAmount
+      }
+
+      it("rejects an anchor over the total reserved amount cap", async () => {
+        const reservedTotal = await reserveOnAnotherWallet()
+        await rewireReservationCaps({
+          maxTotal: reservedTotal.add(anchorAmount).sub(1),
+        })
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Total reserved amount cap exceeded")
+      })
+
+      it("accepts an anchor reaching the total reserved amount cap exactly", async () => {
+        const reservedTotal = await reserveOnAnotherWallet()
+        await rewireReservationCaps({
+          maxTotal: reservedTotal.add(anchorAmount),
+        })
+
+        expect(
+          await validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.true
+      })
+
+      it("rejects an anchor on a wallet at its reservations cap", async () => {
+        await bridge.setReservation(
+          13579,
+          await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Wallet reservations cap exceeded")
+      })
+
+      it("accepts an anchor taking a wallet's last reservation slot", async () => {
+        await bridge.setReservation(
+          13579,
+          await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet:
+            (await bridge.walletReservationsCount(walletPubKeyHash)) + 1,
+        })
+
+        expect(
+          await validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee },
+            depositExtraInfo
+          )
+        ).to.be.true
+      })
+    })
+
     it("validates reserved redemption, re-anchor and dissolution proposals", async () => {
       const reservationKey = 12321
       await bridge.setReservation(
@@ -2108,6 +2345,193 @@ describe("Bridge - Reservation", () => {
           redemptionTxFee: 1500,
         })
       ).to.be.revertedWith("Reservation custodied by different wallet")
+    })
+
+    context("when the re-anchor meets a Bridge-side bound", () => {
+      const reservationKey = 24680
+
+      beforeEach(async () => {
+        await createSnapshot()
+
+        await bridge.setWallet(secondWalletPubKeyHash, {
+          ecdsaWalletID: ethers.utils.randomBytes(32),
+          mainUtxoHash: ZERO_BYTES32,
+          pendingRedemptionsValue: 0,
+          createdAt: await lastBlockTime(),
+          movingFundsRequestedAt: 0,
+          closingStartedAt: 0,
+          pendingMovedFundsSweepRequestsCount: 0,
+          state: walletState.Live,
+          movingFundsTargetWalletsCommitmentHash: ZERO_BYTES32,
+        })
+      })
+
+      afterEach(async () => {
+        await restoreSnapshot()
+      })
+
+      // Registers the reservation to re-anchor, custodied by the first
+      // wallet, with the given anchor fields overridden.
+      async function setReservationToReanchor(overrides: {
+        anchorAmount?: number
+        cumulativeReanchorFee?: number
+      }) {
+        await bridge.setReservation(reservationKey, {
+          ...(await activeReservation(
+            thirdParty.address,
+            walletPubKeyHash,
+            amountSat
+          )),
+          ...overrides,
+        })
+      }
+
+      it("rejects a re-anchor leaving the anchor at the dust floor", async () => {
+        // A 1,500 sat fee leaves exactly the 2,000 sat reservation tx max
+        // fee, which the Bridge requires the new anchor to exceed.
+        await setReservationToReanchor({
+          anchorAmount: RESERVATION_TX_MAX_FEE + 1500,
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.revertedWith("Re-anchor amount below the dust floor")
+      })
+
+      it("accepts a re-anchor leaving the anchor just above the dust floor", async () => {
+        await setReservationToReanchor({
+          anchorAmount: RESERVATION_TX_MAX_FEE + 1500,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1499,
+          })
+        ).to.be.true
+      })
+
+      it("rejects a re-anchor over the cumulative re-anchor fee budget", async () => {
+        await setReservationToReanchor({
+          cumulativeReanchorFee: MAX_CUMULATIVE_REANCHOR_FEE - 1000,
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1001,
+          })
+        ).to.be.revertedWith("Cumulative re-anchor fee budget exceeded")
+      })
+
+      it("accepts a re-anchor using up the cumulative re-anchor fee budget", async () => {
+        await setReservationToReanchor({
+          cumulativeReanchorFee: MAX_CUMULATIVE_REANCHOR_FEE - 1000,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1000,
+          })
+        ).to.be.true
+      })
+
+      it("rejects a re-anchor to a wallet at its reservations cap", async () => {
+        await setReservationToReanchor({})
+        await bridge.setReservation(
+          reservationKey + 1,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(
+            secondWalletPubKeyHash
+          ),
+        })
+
+        await expect(
+          validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.revertedWith("Wallet reservations cap exceeded")
+      })
+
+      it("accepts a re-anchor taking the target wallet's last reservation slot", async () => {
+        await setReservationToReanchor({})
+        await bridge.setReservation(
+          reservationKey + 1,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet:
+            (await bridge.walletReservationsCount(secondWalletPubKeyHash)) + 1,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
+
+      it("accepts a re-anchor out of a wallet at its reservations cap", async () => {
+        // Only the target wallet's count is capped, so a full wallet can
+        // still move its reservations to a wallet with room for them.
+        await setReservationToReanchor({})
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
+
+      it("ignores the reservations cap for a re-anchor within the same wallet", async () => {
+        await setReservationToReanchor({})
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: walletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
     })
 
     it("enforces the dissolution-specific fee cap, not the reservation tx max fee", async () => {
@@ -2559,6 +2983,37 @@ describe("Bridge - Reservation", () => {
       await expect(makeAcceptedReservation()).to.be.revertedWith(
         "Wallet reservations cap exceeded"
       )
+    })
+
+    it("reports how many reservations each wallet custodies", async () => {
+      await makeAcceptedReservation()
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      expect(await bridge.walletReservationsCount(walletPubKeyHash)).to.equal(2)
+
+      await liveWallet(secondWalletPubKeyHash)
+      const reanchorTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(800),
+            script: p2wpkhScript(secondWalletPubKeyHash),
+          },
+        ]
+      )
+      await bridge
+        .connect(spvMaintainer)
+        .submitReservationProof(
+          ProofType.Reanchor,
+          reanchorTx.info,
+          proofFor(reanchorTx.txHash),
+          NO_MAIN_UTXO_PARAM,
+          reservationKey
+        )
+
+      expect(await bridge.walletReservationsCount(walletPubKeyHash)).to.equal(1)
+      expect(
+        await bridge.walletReservationsCount(secondWalletPubKeyHash)
+      ).to.equal(1)
     })
 
     it("completes an in-kind reserved redemption", async () => {
@@ -3751,6 +4206,162 @@ describe("Bridge - Reservation", () => {
             reservationKey
           )
       ).to.be.revertedWith("Transaction fee is too high")
+    })
+
+    it("rejects an in-kind request past the grace period, keeping the dissolution provable", async () => {
+      // Two acceptances fund the owner with enough TBTC for the gross
+      // surrender plus the redemption fee on the first reservation.
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      await makeAcceptedReservation()
+
+      await increaseTime(RESERVATION_TERM + RESERVATION_GRACE + 60)
+
+      // Past term and grace the wallet may sign this dissolution; a
+      // request registered before its proof lands would make it revert.
+      const dissolutionFee = 500
+      const dissolutionTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(dissolutionFee),
+            script: p2wpkhScript(walletPubKeyHash),
+          },
+        ]
+      )
+
+      const redemptionFee = grossTbtc.mul(20).div(10000)
+      await tbtc
+        .connect(thirdParty)
+        .approve(reservationVault.address, grossTbtc.add(redemptionFee))
+      await expect(
+        reservationVault
+          .connect(thirdParty)
+          .redeemReservation(
+            reservationKey,
+            `0x16${p2wpkhScript(
+              ethers.utils.hexlify(ethers.utils.randomBytes(20))
+            )}`,
+            redemptionFee
+          )
+      ).to.be.revertedWith("Reservation past grace period")
+
+      await expect(
+        bridge
+          .connect(spvMaintainer)
+          .submitReservationProof(
+            ProofType.Dissolution,
+            dissolutionTx.info,
+            proofFor(dissolutionTx.txHash),
+            NO_MAIN_UTXO_PARAM,
+            reservationKey
+          )
+      ).to.emit(bridge, "ReservationDissolved")
+    })
+
+    it("keeps a wallet custodying reservations Live when it becomes closeable", async () => {
+      await makeAcceptedReservation()
+      // Not the active wallet and, with no main UTXO, below the closure
+      // minimum balance: only the reservation keeps it from closing.
+      await bridge.setActiveWallet(secondWalletPubKeyHash)
+
+      await expect(
+        bridge
+          .connect(thirdParty)
+          .notifyWalletCloseable(walletPubKeyHash, NO_MAIN_UTXO_PARAM)
+      ).to.be.revertedWith("Wallet still custodies reservations")
+    })
+
+    it("lets a wallet close once its reservations are re-anchored away", async () => {
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      await liveWallet(secondWalletPubKeyHash)
+      await bridge.setActiveWallet(secondWalletPubKeyHash)
+
+      const reanchorTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(800),
+            script: p2wpkhScript(secondWalletPubKeyHash),
+          },
+        ]
+      )
+      await bridge
+        .connect(spvMaintainer)
+        .submitReservationProof(
+          ProofType.Reanchor,
+          reanchorTx.info,
+          proofFor(reanchorTx.txHash),
+          NO_MAIN_UTXO_PARAM,
+          reservationKey
+        )
+
+      await bridge
+        .connect(thirdParty)
+        .notifyWalletCloseable(walletPubKeyHash, NO_MAIN_UTXO_PARAM)
+
+      // With no main UTXO, the wallet starts closing at once.
+      expect((await bridge.wallets(walletPubKeyHash)).state).to.equal(
+        walletState.Closing
+      )
+    })
+
+    // Replaces the TBTC vault through its own upgrade procedure, which
+    // hands the TBTC token ownership and the old vault's Bank balance to
+    // the new vault.
+    async function upgradeTbtcVault(): Promise<string> {
+      const newTbtcVault = await (
+        await ethers.getContractFactory("TBTCVault")
+      ).deploy(bank.address, tbtc.address, bridge.address)
+
+      const tbtcVaultOwner = await impersonateContract(await tbtcVault.owner())
+      await tbtcVault
+        .connect(tbtcVaultOwner)
+        .initiateUpgrade(newTbtcVault.address)
+      await increaseTime((await tbtcVault.GOVERNANCE_DELAY()).toNumber())
+      await tbtcVault.connect(tbtcVaultOwner).finalizeUpgrade()
+
+      return newTbtcVault.address
+    }
+
+    it("resolves the TBTC vault to the upgraded one", async () => {
+      const newTbtcVault = await upgradeTbtcVault()
+
+      expect(await reservationVault.tbtcVault()).to.equal(newTbtcVault)
+    })
+
+    it("credits a new reservation after a TBTC vault upgrade", async () => {
+      await upgradeTbtcVault()
+
+      await makeAcceptedReservation()
+
+      // Gross mint minus the 40 bps initiation fee.
+      expect(await tbtc.balanceOf(thirdParty.address)).to.equal(
+        grossTbtc.sub(grossTbtc.mul(40).div(10000))
+      )
+    })
+
+    it("redeems a reservation in-kind after a TBTC vault upgrade", async () => {
+      // Two acceptances fund the owner with enough TBTC for the gross
+      // surrender plus the redemption fee on the first reservation.
+      const { reservationKey } = await makeAcceptedReservation()
+      await makeAcceptedReservation()
+      await upgradeTbtcVault()
+
+      const redemptionFee = grossTbtc.mul(20).div(10000)
+      await tbtc
+        .connect(thirdParty)
+        .approve(reservationVault.address, grossTbtc.add(redemptionFee))
+      await reservationVault
+        .connect(thirdParty)
+        .redeemReservation(
+          reservationKey,
+          `0x16${p2wpkhScript(
+            ethers.utils.hexlify(ethers.utils.randomBytes(20))
+          )}`,
+          redemptionFee
+        )
+
+      expect((await bridge.reservations(reservationKey)).state).to.equal(2) // RedemptionRequested
     })
   })
 })
