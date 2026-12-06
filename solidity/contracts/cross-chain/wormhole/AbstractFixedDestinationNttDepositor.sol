@@ -46,11 +46,25 @@ abstract contract AbstractFixedDestinationNttDepositor is
     /// @dev The destination slot reuses the old `defaultSupportedChain` slot,
     ///      so an upgraded proxy may inherit a chain it must not route to,
     ///      and the Bridge was set once at initialization with no check
-    ///      against the vault. The proxy admin upgrades with a plain
-    ///      `upgrade`, not `upgradeAndCall`, because `onlyOwner` would see
-    ///      the proxy admin as the caller; the owner then calls this before
-    ///      any deposit is initialized. Like `setDestinationChainId`, it
-    ///      reverts once a deposit has been initialized after the upgrade.
+    ///      against the vault. The proxy admin cannot run this through
+    ///      `upgradeAndCall`, because `onlyOwner` would see the proxy admin
+    ///      as the caller, so the upgrade and this migration are separate
+    ///      calls. Like `setDestinationChainId`, this reverts once a deposit
+    ///      has been initialized after the upgrade, so no deposit may be
+    ///      initialized between the two calls:
+    ///      - A proxy that cannot initialize a deposit in between may take
+    ///        them as two transactions, a plain `upgrade` by the proxy admin
+    ///        and then this call by the owner. That holds when the proxy's
+    ///        current Bridge has no code, as on the mainnet executor proxy,
+    ///        or when its inherited destination slot is zero, so that
+    ///        `_beforeDepositInitialized` reverts.
+    ///      - Every other proxy, with a working Bridge and a nonzero
+    ///        inherited destination, must take both calls atomically, in one
+    ///        governance batch: for example a Safe MultiSend, from an account
+    ///        that owns both the proxy admin and this contract, that calls
+    ///        `ProxyAdmin.upgrade` and then this. A deposit initialized in
+    ///        between would lock the inherited chain, after which both this
+    ///        and `setDestinationChainId` revert.
     ///      Deposits initialized before the upgrade do not set that lock,
     ///      and each finalizes only if its packed chain ID matches the
     ///      destination, so check that none is in flight before upgrading.
