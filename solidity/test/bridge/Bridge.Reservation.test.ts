@@ -2474,6 +2474,49 @@ describe("Bridge - Reservation", () => {
         ).to.be.revertedWith("Wallet reservations cap exceeded")
       })
 
+      it("accepts a re-anchor taking the target wallet's last reservation slot", async () => {
+        await setReservationToReanchor({})
+        await bridge.setReservation(
+          reservationKey + 1,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
+        await rewireReservationCaps({
+          perWallet:
+            (await bridge.walletReservationsCount(secondWalletPubKeyHash)) + 1,
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
+
+      it("accepts a re-anchor out of a wallet at its reservations cap", async () => {
+        // Only the target wallet's count is capped, so a full wallet can
+        // still move its reservations to a wallet with room for them.
+        await setReservationToReanchor({})
+        await rewireReservationCaps({
+          perWallet: await bridge.walletReservationsCount(walletPubKeyHash),
+        })
+
+        expect(
+          await validator.validateReservationReanchorProposal({
+            sourceWalletPubKeyHash: walletPubKeyHash,
+            reservationKey,
+            targetWalletPubKeyHash: secondWalletPubKeyHash,
+            reanchorTxFee: 1500,
+          })
+        ).to.be.true
+      })
+
       it("ignores the reservations cap for a re-anchor within the same wallet", async () => {
         await setReservationToReanchor({})
         await rewireReservationCaps({
