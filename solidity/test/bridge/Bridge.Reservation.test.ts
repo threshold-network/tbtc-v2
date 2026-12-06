@@ -149,6 +149,7 @@ describe("Bridge - Reservation", () => {
       redeemerOutputScriptHash: ZERO_BYTES32,
       cumulativeReanchorFee: 0,
       lastTimeoutWasWalletFault: false,
+      currentRequestIsRetry: false,
     }
   }
 
