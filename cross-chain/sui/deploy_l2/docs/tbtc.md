@@ -13,7 +13,7 @@ A one-time witness struct for the coin type, used during initialization.
 A capability that grants administrative privileges to manage the token contract.
 
 ### `MinterCap`
-A certificate proving an address has minting permissions. It does not have the `store` ability, preventing it from being freely transferred outside the module.
+A certificate proving an address has minting permissions. It has the `store` ability, which the published package declares and an upgrade cannot remove, so its holder can transfer it; `mint` accepts it only while the address it names is a registered minter.
 
 ### `GuardianCap`
 A certificate proving an address has guardian permissions.
@@ -136,7 +136,7 @@ The contract is initialized with:
 - `ctx: &mut TxContext`: Transaction context
 
 **Behavior:**
-- Verifies the caller is an authorized minter registered in `TokenState`
+- Verifies the minter address recorded in `minter_cap`, not the caller, is registered in `TokenState`
 - Ensures the contract is not paused
 - Mints tokens to the specified recipient
 - Emits a `TokensMinted` event
@@ -183,7 +183,7 @@ The contract emits various events to track important actions:
 - Supports pausing the entire token contract
 - Granular access control through minters and guardians with active registry verification
 - Prevents unauthorized minting and burning
-- `MinterCap` lacks the `store` ability, preventing it from acting as a freely-transferable bearer object
+- `MinterCap` can be transferred, but `mint` accepts it only while the address it names stays registered in `TokenState`
 
 ## Deployment
 

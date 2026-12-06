@@ -213,7 +213,7 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
         uint16 chainId = _destinationChain();
         (, cost) = nttManager.quoteDeliveryPrice(
             chainId,
-            "" // Empty transceiver instructions for basic transfer
+            EMPTY_TRANSCEIVER_INSTRUCTIONS
         );
     }
 
@@ -261,7 +261,7 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
         uint16 chainId = _destinationChain();
         (, uint256 requiredFee) = nttManager.quoteDeliveryPrice(
             chainId,
-            "" // Empty transceiver instructions for basic transfer
+            EMPTY_TRANSCEIVER_INSTRUCTIONS
         );
         require(
             msg.value == requiredFee,

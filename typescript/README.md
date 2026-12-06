@@ -179,15 +179,20 @@ to the [`api-reference`](./api-reference) directory.
 The SDK includes utility functions for NTT (Native Token Transfer) bridges:
 
 ```typescript
-import { normalizeNttRecipient } from "@keep-network/tbtc-v2"
+import {
+  Chains,
+  WORMHOLE_CHAIN_IDS,
+  normalizeNttRecipient,
+} from "@keep-network/tbtc-v2.ts"
 
 // EVM recipients are left-padded to bytes32 for Wormhole NTT.
 const recipient = normalizeNttRecipient(
-  "0x1234567890123456789012345678901234567890"
+  "0x1234567890123456789012345678901234567890",
+  WORMHOLE_CHAIN_IDS[Chains.Base.Base]
 )
 ```
 
-NTT direct depositors use a fixed destination chain per deployed contract. Do not pack a chain ID into the deposit recipient; the recipient remains the full bytes32 deposit extra data.
+NTT direct depositors use a fixed destination chain per deployed contract. Do not pack a chain ID into the deposit recipient; the recipient remains the full bytes32 deposit extra data. Pass the Wormhole chain ID of the depositor's destination chain, and normalize the recipient before funding the Bitcoin deposit: the funding script commits to the extra data, and the depositor rejects a recipient only when the deposit is initialized. The helper checks the recipient's encoding for the destination chain; the depositor also rejects a zero recipient on every destination, so check that the recipient is not zero as well.
 
 For more details, see the [NTT Utilities documentation](./src/lib/utils/README.md).
 
