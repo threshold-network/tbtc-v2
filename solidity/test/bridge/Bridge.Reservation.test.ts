@@ -2186,10 +2186,27 @@ describe("Bridge - Reservation", () => {
         await restoreSnapshot()
       })
 
-      it("rejects an anchor over the total reserved amount cap", async () => {
+      // Registers a reservation custodied by another wallet and returns the
+      // total reserved amount, which therefore is never zero. A cap derived
+      // from it leaves room for the anchor alone, so only the amount
+      // already reserved can push the anchor over.
+      async function reserveOnAnotherWallet(): Promise<BigNumber> {
+        await bridge.setReservation(
+          97531,
+          await activeReservation(
+            thirdParty.address,
+            secondWalletPubKeyHash,
+            amountSat
+          )
+        )
         const { reservationTotalAmount } = await bridge.reservationParameters()
+        return reservationTotalAmount
+      }
+
+      it("rejects an anchor over the total reserved amount cap", async () => {
+        const reservedTotal = await reserveOnAnotherWallet()
         await rewireReservationCaps({
-          maxTotal: reservationTotalAmount.add(anchorAmount).sub(1),
+          maxTotal: reservedTotal.add(anchorAmount).sub(1),
         })
 
         await expect(
@@ -2201,9 +2218,9 @@ describe("Bridge - Reservation", () => {
       })
 
       it("accepts an anchor reaching the total reserved amount cap exactly", async () => {
-        const { reservationTotalAmount } = await bridge.reservationParameters()
+        const reservedTotal = await reserveOnAnotherWallet()
         await rewireReservationCaps({
-          maxTotal: reservationTotalAmount.add(anchorAmount),
+          maxTotal: reservedTotal.add(anchorAmount),
         })
 
         expect(
@@ -2923,6 +2940,37 @@ describe("Bridge - Reservation", () => {
       await expect(makeAcceptedReservation()).to.be.revertedWith(
         "Wallet reservations cap exceeded"
       )
+    })
+
+    it("reports how many reservations each wallet custodies", async () => {
+      await makeAcceptedReservation()
+      const { anchorTx, reservationKey } = await makeAcceptedReservation()
+      expect(await bridge.walletReservationsCount(walletPubKeyHash)).to.equal(2)
+
+      await liveWallet(secondWalletPubKeyHash)
+      const reanchorTx = buildTx(
+        [{ txHash: anchorTx.txHash, index: 0 }],
+        [
+          {
+            valueSat: anchorAmount.sub(800),
+            script: p2wpkhScript(secondWalletPubKeyHash),
+          },
+        ]
+      )
+      await bridge
+        .connect(spvMaintainer)
+        .submitReservationProof(
+          ProofType.Reanchor,
+          reanchorTx.info,
+          proofFor(reanchorTx.txHash),
+          NO_MAIN_UTXO_PARAM,
+          reservationKey
+        )
+
+      expect(await bridge.walletReservationsCount(walletPubKeyHash)).to.equal(1)
+      expect(
+        await bridge.walletReservationsCount(secondWalletPubKeyHash)
+      ).to.equal(1)
     })
 
     it("completes an in-kind reserved redemption", async () => {
