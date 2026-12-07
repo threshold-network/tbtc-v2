@@ -38,4 +38,10 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
 export default func
 
 func.tags = ["ReservationVault"]
-func.dependencies = ["Bank", "TBTCVault", "Bridge"]
+// The Bridge is read above but deliberately not listed as a dependency:
+// hardhat-deploy would then run `06_deploy_bridge.ts` with this tag, and that
+// script throws once a Bridge deployment exists, breaking this tag and
+// `ReservationVaultOwnership` on every network that already has a Bridge.
+// A network without a Bridge gets the vault from the full deployment, which
+// runs every script in file order.
+func.dependencies = ["Bank", "TBTCVault"]
