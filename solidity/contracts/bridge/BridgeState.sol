@@ -479,7 +479,6 @@ library BridgeState {
         // reintroducing slashable T collateral, never with relying on a
         // stale "no T is staked" assertion.
         bool slashingActive;
-
         // Binds each revealed Taproot-native deposit outpoint to its registered
         // wallet ID and deposit-specific output key. The value is
         // keccak256(walletID || outputKey). Zero denotes a legacy, unrevealed,

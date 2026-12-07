@@ -280,7 +280,9 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
       })
     } catch (rawErr) {
       throw new Error(
-        `Bridge.ecdsaFraudRouter() raw eth_call failed; treating as a real revert and aborting so the operator can investigate: ${(rawErr as Error).message}`
+        `Bridge.ecdsaFraudRouter() raw eth_call failed; treating as a real revert and aborting so the operator can investigate: ${
+          (rawErr as Error).message
+        }`
       )
     }
     // (3) Only empty data + deployed code => selector genuinely absent

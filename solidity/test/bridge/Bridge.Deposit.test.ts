@@ -1283,24 +1283,14 @@ describe("Bridge - Deposit", () => {
       await restoreSnapshot()
     })
 
-    it("should reveal a Taproot deposit and emit compatibility events", async () => {
+    it("should reveal a Taproot deposit and emit only the Taproot event", async () => {
       const tx = await bridge
         .connect(depositor)
         .revealTaprootDeposit(P2TRFundingTx, reveal)
 
-      await expect(tx)
-        .to.emit(bridge, "DepositRevealed")
-        .withArgs(
-          await transactionHash(P2TRFundingTx),
-          reveal.fundingOutputIndex,
-          depositorAddress,
-          10000,
-          reveal.blindingFactor,
-          reveal.walletPubKeyHash,
-          reveal.refundPubKeyHash,
-          reveal.refundLocktime,
-          reveal.vault
-        )
+      // The legacy event would carry the synthetic refund alias, which is
+      // not a real Bitcoin script hash, so Taproot reveals do not emit it.
+      await expect(tx).to.not.emit(bridge, "DepositRevealed")
 
       await expect(tx)
         .to.emit(bridge, "TaprootDepositRevealed")

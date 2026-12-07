@@ -1314,12 +1314,18 @@ describe("WalletProposalValidator", () => {
           depositKey(deposit.key.fundingTxHash, deposit.key.fundingOutputIndex)
         )
         .returns(deposit.request)
+
+      // A FROST registration records the x-only output key as the wallet ID.
+      bridge.walletID
+        .whenCalledWith(walletPubKeyHash)
+        .returns(deposit.extraInfo.walletXOnlyPublicKey)
     })
 
     after(async () => {
       bridge.depositParameters.reset()
       bridge.wallets.reset()
       bridge.deposits.reset()
+      bridge.walletID.reset()
 
       await restoreSnapshot()
     })
@@ -1357,6 +1363,36 @@ describe("WalletProposalValidator", () => {
           ]
         )
       ).to.be.revertedWith("Wrong Taproot output key")
+    })
+
+    context("when the wallet ID is not the deposit's x-only key", () => {
+      before(async () => {
+        // An ECDSA wallet has no FROST registration, so the Bridge returns
+        // the legacy left-padded public key hash as its wallet ID.
+        bridge.walletID
+          .whenCalledWith(walletPubKeyHash)
+          .returns(ethers.utils.hexZeroPad(walletPubKeyHash, 32))
+      })
+
+      after(async () => {
+        bridge.walletID
+          .whenCalledWith(walletPubKeyHash)
+          .returns(deposit.extraInfo.walletXOnlyPublicKey)
+      })
+
+      it("should revert", async () => {
+        await expect(
+          walletProposalValidator.validateTaprootDepositSweepProposal(
+            {
+              walletPubKeyHash,
+              depositsKeys: [deposit.key],
+              sweepTxFee,
+              depositsRevealBlocks: [], // Not relevant in this scenario.
+            },
+            [deposit.extraInfo]
+          )
+        ).to.be.revertedWith("Wallet x-only key not registered")
+      })
     })
   })
 

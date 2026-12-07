@@ -89,6 +89,7 @@ describe("FrostWalletRegistry DKG liveness integration", () => {
       randomBeacon.address,
       reimbursementPool.address,
       walletOwner.address,
+      "0x0000000000000000000000000000000000000000",
     ])
     const Proxy = await ethers.getContractFactory("TransparentUpgradeableProxy")
     const proxy = await Proxy.deploy(

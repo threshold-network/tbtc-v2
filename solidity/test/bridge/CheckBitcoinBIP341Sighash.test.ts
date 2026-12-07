@@ -338,4 +338,42 @@ describe("CheckBitcoinBIP341Sighash", () => {
       ).not.to.be.reverted
     }
   })
+
+  describe("concat", () => {
+    // Distinct bytes per position, so a tail copied from the wrong offset
+    // of its part shows up in the result.
+    const pattern = (length: number, seed: number): string =>
+      ethers.utils.hexlify(
+        Array.from({ length }, (_, i) => (seed * 59 + i * 7 + 1) % 256)
+      )
+
+    // Lengths on both sides of the 32-byte word copy, including the
+    // 35-byte scriptPubKey and 36-byte outpoint encodings.
+    const partLengths = [0, 1, 31, 32, 33, 35, 36, 63, 64, 65]
+
+    it("equals byte concatenation for parts around the word size", async () => {
+      // eslint-disable-next-line no-restricted-syntax
+      for (const length of partLengths) {
+        // Unaligned neighbours put the part at an unaligned offset.
+        const parts = [pattern(3, 1), pattern(length, 2), pattern(5, 3)]
+        // eslint-disable-next-line no-await-in-loop
+        expect(
+          await bip341Harness.concat(parts),
+          `${length}-byte part`
+        ).to.equal(ethers.utils.hexConcat(parts))
+      }
+    })
+
+    it("equals byte concatenation for many parts in one call", async () => {
+      const parts = partLengths.map((length, index) => pattern(length, index))
+
+      expect(await bip341Harness.concat(parts)).to.equal(
+        ethers.utils.hexConcat(parts)
+      )
+    })
+
+    it("returns empty bytes for no parts", async () => {
+      expect(await bip341Harness.concat([])).to.equal("0x")
+    })
+  })
 })

@@ -46,7 +46,13 @@ export type P2TRCanonicalTaprootDepositRevealSource =
   }
 
 export type P2TRDepositScanFailure = {
-  stage: "reveal-history" | "deposit-request" | "outspend" | "raw-transaction"
+  stage:
+    | "reveal-history"
+    | "deposit-request"
+    | "outspend"
+    | "raw-transaction"
+    | "wallet-mempool"
+  walletAddress?: string
   spendingTxid?: string
   fundingTxid?: string
   fundingOutputIndex?: number
@@ -113,9 +119,9 @@ const DEFAULT_TAPROOT_DEPOSIT_REVEAL_CONFIRMATION_DEPTH = 12
 
 /**
  * Esplora's /address/:addr/txs/mempool view caps its response with no cursor.
- * When the response equals or exceeds this size, more entries exist in the
- * mempool than Esplora returns, so we cannot see the full picture and an
- * attacker could dust-spam a wallet to push a fraudulent spend out of view.
+ * When the response reaches this size, more entries may exist in the mempool
+ * than Esplora returns, so we cannot see the full picture and an attacker
+ * could dust-spam a wallet to push a fraudulent spend out of view.
  */
 const ESPLORA_MEMPOOL_PAGE_CAP = 50
 const DEFAULT_TAPROOT_DEPOSIT_REVEAL_MAX_BLOCK_RANGE = 2000
@@ -127,26 +133,6 @@ const ZERO_BYTES32 = "00".repeat(32)
 // P2TR addresses are encoded via the SDK's BitcoinAddressConverter
 // (see deriveP2TRWalletAddress below). The local bech32m implementation has
 // been removed to avoid divergence with the SDK's canonical encoder.
-
-/**
- * Concrete evidence that the Esplora mempool view is truncated for a wallet.
- * An attacker can dust-spam the wallet's address to push a fraudulent
- * spend out of the visible window, so the watchtower must surface this
- * as a regular operator alert rather than silently continue.
- */
-export class EsploraMempoolTruncationAlert extends Error {
-  readonly address: string
-  readonly visibleCount: number
-  constructor(address: string, visibleCount: number) {
-    super(
-      `Esplora mempool view for ${address} is truncated at ${visibleCount} entries; ` +
-        `additional mempool transactions are not visible and may evade detection.`
-    )
-    this.name = "EsploraMempoolTruncationAlert"
-    this.address = address
-    this.visibleCount = visibleCount
-  }
-}
 
 /**
  * Rehearsal-only Esplora observer.
@@ -1015,7 +1001,8 @@ export class EsploraP2TRSignatureFraudTransactionSource
     if (
       cachedBinding !== undefined &&
       cachedBinding.fundingOutputIndex === fundingOutputIndex &&
-      cachedBinding.fundingTxid === normalizeTxid(event.fundingTxHash.toString())
+      cachedBinding.fundingTxid ===
+        normalizeTxid(event.fundingTxHash.toString())
     ) {
       return cachedBinding
     }
@@ -1199,7 +1186,17 @@ export class EsploraP2TRSignatureFraudTransactionSource
       `fetch mempool P2TR wallet transactions for ${address}`
     )
     if (transactions.length >= ESPLORA_MEMPOOL_PAGE_CAP) {
-      throw new EsploraMempoolTruncationAlert(address, transactions.length)
+      // Report the cut-off view and keep its visible entries rather than
+      // failing the scan: one dust-spammed address must not hide the other
+      // wallets or the deposit-spend leg. Hidden entries surface in the
+      // confirmed history scan once they confirm.
+      this.reportDepositScanFailure({
+        stage: "wallet-mempool",
+        walletAddress: address,
+        error:
+          `Esplora mempool view for ${address} returned ${transactions.length} entries, ` +
+          `its page cap; further mempool transactions are not visible until they confirm.`,
+      })
     }
     return transactions
   }

@@ -107,6 +107,7 @@ describe("FrostWalletRegistry 100-operator fixture (B-1.5 slice 2)", () => {
           randomBeacon.address,
           reimbursementPool.address,
           bridge.address,
+          "0x0000000000000000000000000000000000000000",
         ],
         factoryOpts: {
           signer: deployer,
@@ -154,7 +155,7 @@ describe("FrostWalletRegistry 100-operator fixture (B-1.5 slice 2)", () => {
 
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     // Generate 100 deterministic funded wallets, admit them through
     // the permissioned allowlist, and register each as an operator.

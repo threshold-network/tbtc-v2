@@ -4461,6 +4461,8 @@ export class P2TRWatchtowerSerializedChallengeStore
    * Joins the next flush that has not started writing yet, creating one if
    * needed. Mutations arriving while a write is in flight ride the following
    * flush rather than each forcing its own full-collection write.
+   * @returns A promise that resolves once the joined flush has persisted every
+   *          record pending when it started writing.
    */
   private scheduleFlush(): Promise<void> {
     if (this.queuedFlush !== undefined) {
@@ -5505,7 +5507,6 @@ export const validateP2TRSignatureFraudPayloadBounds = (
     }
   })
 
-
   inputPrevouts.forEach((prevout) => {
     requireWithinPayloadBound(
       toBuffer(prevout.scriptPubKey).length,
@@ -5748,6 +5749,8 @@ export const extractP2TRWalletIDFromScriptPubKey = (
  *        outputs are considered "registered" for this scan.
  * @param walletInputKeyBindings Revealed-deposit output keys bound to their
  *        registered wallet IDs and exact funding outpoints.
+ * @param outOfBandAlerts Operator alerts raised outside this parse. Accepted
+ *        for call-site symmetry; this parser does not read them.
  * @returns Candidate witness records for each input whose prevout script
  *          matches a registered wallet's P2TR output key, directly or through
  *          an exact revealed-deposit binding.
@@ -6331,7 +6334,6 @@ export class P2TRSignatureFraudBridgeChallengeSubmitter
         "COMPLETE_V2 submission requires a domain-bound Bridge challenge key"
       )
     }
-
 
     const payload = encodeP2TRSignatureFraudBridgeChallengePayload(observation)
     const challengeDepositAmount = await this.challengeDepositAmount()

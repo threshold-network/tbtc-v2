@@ -20,10 +20,10 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     )
     // Still emit the calldata so the operator has a script-ready artifact
     // for mainnet, mirroring the sibling frost scripts (44/45/48/49/53).
-    const existingAuthCalldata =
-      reimbursementPool.interface.encodeFunctionData("authorize", [
-        FrostWalletRegistry.address,
-      ])
+    const existingAuthCalldata = reimbursementPool.interface.encodeFunctionData(
+      "authorize",
+      [FrostWalletRegistry.address]
+    )
     console.log(
       "ReimbursementPool.authorize() calldata (idempotent, for reference):\n" +
         `  target: ${reimbursementPool.address}\n` +

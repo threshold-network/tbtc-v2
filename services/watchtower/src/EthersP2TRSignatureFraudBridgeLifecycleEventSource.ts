@@ -893,11 +893,7 @@ export class P2TRBridgeLifecycleCursorReorgDetectedError extends Error {
   readonly fromBlock: number
   readonly toBlock: number
   readonly cursorOverlapBlocks: number
-  constructor(
-    fromBlock: number,
-    toBlock: number,
-    cursorOverlapBlocks: number
-  ) {
+  constructor(fromBlock: number, toBlock: number, cursorOverlapBlocks: number) {
     super(
       // Keeps the original "block hash mismatch" wording that callers and
       // operator runbooks match on, and appends what the source did about it.
@@ -913,20 +909,32 @@ export class P2TRBridgeLifecycleCursorReorgDetectedError extends Error {
 
 /**
  * Detect a reorg-derived cursor block-hash mismatch, walk the cursor back
- * by `cursorOverlapBlocks`, persist the rewound cursor, and surface it as
- * a typed error so the caller can alert. The deterministic rewind
- + persistence prevents a single reorg from permanently wedging the
- * watchtower on a hot loop of identical mismatches every cycle.
+ * by `cursorOverlapBlocks` (at least one block, so the mismatched block is
+ * scanned again), persist the rewound cursor, and surface it as a typed error
+ * so the caller can alert. The deterministic rewind + persistence prevents a
+ * single reorg from permanently wedging the watchtower on a hot loop of
+ * identical mismatches every cycle.
  */
 async function rewindCursorOnReorg(
+  canonicalLogVerifier: P2TRCanonicalBridgeLifecycleLogVerifier,
   cursorStore: P2TRBridgeLifecycleScanCursorStore,
   cursor: P2TRBridgeLifecycleScanCursor,
   cursorOverlapBlocks: number
 ): Promise<number> {
   const fromBlock = cursor.lastScannedBlock
-  const toBlock = Math.max(0, fromBlock - cursorOverlapBlocks)
-  const rewoundCursor = { ...cursor, lastScannedBlock: toBlock }
-  await cursorStore.saveBridgeLifecycleScanCursor(rewoundCursor)
+  const toBlock = Math.max(0, fromBlock - Math.max(1, cursorOverlapBlocks))
+  // The rewound cursor carries the canonical hash of its own block. Keeping
+  // the pre-reorg hash of `fromBlock` would mismatch on every later cycle and
+  // rewind again instead of resuming the scan.
+  const toBlockHash = await resolveCanonicalBridgeBlockHash(
+    canonicalLogVerifier,
+    toBlock,
+    "Bridge lifecycle canonical rewound cursor block"
+  )
+  await cursorStore.saveBridgeLifecycleScanCursor({
+    lastScannedBlock: toBlock,
+    lastScannedBlockHash: toBlockHash,
+  })
   return toBlock
 }
 
@@ -966,6 +974,7 @@ async function validateCursorBlockHash(
     // the same mismatch until an operator hand-edits the cursor JSON.
     const fromBlock = cursor.lastScannedBlock
     const toBlock = await rewindCursorOnReorg(
+      canonicalLogVerifier,
       cursorStore,
       cursor,
       cursorOverlapBlocks

@@ -835,7 +835,10 @@ library Deposit {
         // strict script prefix and output-key checks below rule out
         // same-length non-P2TR outputs.
         require(fundingOutput.length == 43, "Wrong output length");
-        require(fundingOutput.slice3(8) == hex"225120", "Wrong output script prefix");
+        require(
+            fundingOutput.slice3(8) == hex"225120",
+            "Wrong output script prefix"
+        );
         require(
             fundingOutput.slice32(11) == taprootOutputKey,
             "Wrong Taproot output key"
