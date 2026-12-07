@@ -1236,14 +1236,14 @@ D-2 changes:
 >   §"Phase D" v7 note).
 > - D-2 step 1 (`finalizeEcdsaRetirement(bytes20[])`) —
 >   DROPPED ENTIRELY.
-> - **C-2 setter removed under D-2.2 slice 3 (PR #971):** > `setNewWalletScheme` external + `setNewWalletScheme`
->   internal + `requestNewWalletOfScheme` governance override
->   - `NewWalletSchemeSet` event emission were all removed.
->     `currentNewWalletScheme` storage field is preserved
->     (layout-only) but never read or written. Steps 2/3/6/7
->     below describe a surface that no longer ships on the
->     canonical Bridge implementation; the canonical mirror is
->     irreversible by code.
+> - **C-2 setter removed under D-2.2 slice 3 (PR #971):** `setNewWalletScheme`
+>   external + `setNewWalletScheme` internal + `requestNewWalletOfScheme`
+>   governance override + `NewWalletSchemeSet` event emission were all
+>   removed. `currentNewWalletScheme` storage field is preserved
+>   (layout-only) but never read or written. Steps 2/3/6/7
+>   below describe a surface that no longer ships on the
+>   canonical Bridge implementation; the canonical mirror is
+>   irreversible by code.
 >
 > Use the body of this section as historical design intent
 > only; the live operator-facing reference is the v7

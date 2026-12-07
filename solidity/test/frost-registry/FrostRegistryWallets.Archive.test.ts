@@ -4,6 +4,7 @@ import { Contract } from "ethers"
 import {
   FROST_REGISTRY_MAX_RUNTIME_BYTES,
   EXPECTED_UNLINKED_REGISTRY_RUNTIME_HASH,
+  EXPECTED_NORMALIZED_FROST_INACTIVITY_RUNTIME_HASH,
   zeroRuntimeLinks,
 } from "../../deploy/54_upgrade_frost_wallet_registry_archive"
 
@@ -379,5 +380,15 @@ describe("FrostRegistryWallets archive", () => {
     expect(buildInfo!.input.settings.metadata).to.deep.equal({
       useLiteralContent: true,
     })
+  })
+
+  it("pins the production FrostInactivity runtime", async () => {
+    // The archive upgrade checks this pin only when it runs; comparing it
+    // with the artifact here catches a stale pin without the upgrade.
+    const artifact = await artifacts.readArtifact("FrostInactivity")
+
+    expect(ethers.utils.keccak256(artifact.deployedBytecode)).to.equal(
+      EXPECTED_NORMALIZED_FROST_INACTIVITY_RUNTIME_HASH
+    )
   })
 })

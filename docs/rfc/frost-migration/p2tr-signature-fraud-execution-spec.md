@@ -869,7 +869,7 @@ true:
 - P2TR signature-fraud spec freeze is approved by maintainers and security
   reviewers.
 - Canonical vectors exist and pass across independent implementations.
-  \*\*The Rust (or Go) FROST/ROAST implementation MUST derive its
+  **The Rust (or Go) FROST/ROAST implementation MUST derive its
   test vectors from Bitcoin Core's BIP-341 reference test cases
   (`test/functional/data/tx_invalid.json` + `test_runner.py`'s
   BIP-341 reference cases) or from rust-bitcoin's test corpus, NOT
@@ -883,8 +883,8 @@ true:
   Bitcoin-Core-derived vectors as the canonical source. The
   "three independent implementations" property becomes real only
   when at least one of them uses an external Bitcoin reference
-  oracle; `p2tr-signature-fraud-full-sighash-v0.json` (bitcoinjs-lib
-  - `@noble/curves`) is the closest currently available substitute.\*\*
+  oracle; `p2tr-signature-fraud-full-sighash-v0.json` (bitcoinjs-lib +
+  `@noble/curves`) is the closest currently available substitute.**
 - Watchtower/operator payload extraction is implemented and rehearsed.
 - Fraud lifecycle tests pass for challenge, defeat, timeout, slashing, replay,
   and inactive-wallet rejection.

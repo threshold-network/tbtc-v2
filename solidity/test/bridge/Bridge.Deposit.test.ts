@@ -3904,7 +3904,7 @@ describe("Bridge - Deposit", () => {
               })
             })
 
-            context("when single output is neither P2PKH nor P2WPKH", () => {
+            context("when single output is P2SH", () => {
               const data: DepositSweepTestData = SingleMainUtxoP2SHOutput
 
               before(async () => {
@@ -3917,7 +3917,7 @@ describe("Bridge - Deposit", () => {
 
               it("should revert", async () => {
                 await expect(runDepositSweepScenario(data)).to.be.revertedWith(
-                  "Output must be P2PKH or P2WPKH"
+                  "Output must be P2PKH or P2WPKH or P2TR"
                 )
               })
             })

@@ -158,9 +158,9 @@ paired with either:
 - A `migrate_legacy_fraud_challenges.ts` deploy script that takes
   the approved classification manifest as input, dry-runs against a
   forked state, emits the exact batch calldata, and asserts the
-  post-conditions `EcdsaFraudRouter.openFraudChallengeCount() == 0`
-  - `P2TRSignatureFraudRouter.openChallengeCount() == 0` after each
-    batch; **or**
+  post-conditions `EcdsaFraudRouter.openFraudChallengeCount() == 0` +
+  `P2TRSignatureFraudRouter.openChallengeCount() == 0` after each
+  batch; **or**
 - A documented, peer-reviewed runbook template with a
   machine-checkable classification manifest format (JSON schema +
   event-derivation check + dry-run harness) such that an operator
