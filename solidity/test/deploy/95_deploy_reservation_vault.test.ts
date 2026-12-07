@@ -62,6 +62,9 @@ describe("Deploy Script 95: ReservationVault", () => {
   // The full fixture stands in for a live network whose deployment records
   // already hold every contract, the Bridge included. Re-running a tag on it
   // runs the tag's dependency scripts the way `hardhat deploy --tags` does.
+  // `06_deploy_bridge.ts` throws on such a network, as its proxy deployment
+  // refuses an existing Bridge record, so a tag run that completes also shows
+  // that the tag left the Bridge script out.
   describe("when the network already has a Bridge", () => {
     const runOptions = {
       resetMemory: false,
@@ -69,36 +72,34 @@ describe("Deploy Script 95: ReservationVault", () => {
       writeDeploymentsToFiles: false,
     }
 
+    const readDeployedAddresses = async () => {
+      const bridgeDeployment = await deployments.get("Bridge")
+      return {
+        bridge: bridgeDeployment.address,
+        bridgeImplementation: bridgeDeployment.implementation,
+        reservationRouter: (await deployments.get("ReservationRouter")).address,
+        reservationVault: (await deployments.get("ReservationVault")).address,
+      }
+    }
+
     before(async () => {
       await deployments.fixture()
     })
 
-    it("deploys through the ReservationVault tag without redeploying the Bridge", async () => {
-      const bridgeBefore = await deployments.get("Bridge")
-      const routerBefore = await deployments.get("ReservationRouter")
-      const vaultBefore = await deployments.get("ReservationVault")
+    it("runs the ReservationVault tag without redeploying the Bridge, the router or the vault", async () => {
+      const addressesBefore = await readDeployedAddresses()
 
       await deployments.run(["ReservationVault"], runOptions)
 
-      const bridgeAfter = await deployments.get("Bridge")
-      expect(bridgeAfter.address).to.equal(bridgeBefore.address)
-      expect(bridgeAfter.implementation).to.equal(bridgeBefore.implementation)
-      expect((await deployments.get("ReservationRouter")).address).to.equal(
-        routerBefore.address
-      )
-      expect((await deployments.get("ReservationVault")).address).to.equal(
-        vaultBefore.address
-      )
+      expect(await readDeployedAddresses()).to.deep.equal(addressesBefore)
     })
 
-    it("runs the ReservationVaultOwnership tag", async () => {
-      const vaultBefore = await deployments.get("ReservationVault")
+    it("runs the ReservationVaultOwnership tag without redeploying the Bridge, the router or the vault", async () => {
+      const addressesBefore = await readDeployedAddresses()
 
       await deployments.run(["ReservationVaultOwnership"], runOptions)
 
-      expect((await deployments.get("ReservationVault")).address).to.equal(
-        vaultBefore.address
-      )
+      expect(await readDeployedAddresses()).to.deep.equal(addressesBefore)
     })
   })
 })
