@@ -492,6 +492,7 @@ contract FrostWalletRegistry is
     _;
   }
 }
+
 ```
 
 Why split: close/seize calls come from the router
@@ -535,6 +536,7 @@ function approveDkgResult(DKG.Result calldata dkgResult) external {
   }
   // ... approval body ...
 }
+
 ```
 
 ### Custom-error vocabulary
@@ -562,6 +564,7 @@ error XOnlyOutputKeyIsZero();
 error XOnlyOutputKeyIsLegacyAlias();
 error XOnlyOutputKeyAlreadyRegistered();
 error WalletNotRegistered();
+
 ```
 
 > **(2026-08-14 canonical-mirror reconciliation):** The
@@ -599,6 +602,7 @@ function submitDkgResult(DKG.Result calldata dkgResult) external {
   wallets.validateXOnlyOutputKey(dkgResult.xOnlyOutputKey);
   dkg.submitResult(dkgResult);
 }
+
 ```
 
 ### Bridge-side walletPubKeyHash derivation
