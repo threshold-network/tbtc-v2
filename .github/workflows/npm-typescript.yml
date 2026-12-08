@@ -76,7 +76,18 @@ jobs:
           branch: ${{ github.ref }}
           commit: ${{ github.sha }}
 
+      - name: Pack and check the Starknet mainnet token
+        run: |
+          archive=$(npm pack --silent --pack-destination "$RUNNER_TEMP")
+          mv "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/tbtc-sdk.tgz"
+          # Extract under the SDK workspace to use the dependencies from the build.
+          consumer=$(mktemp -d ./.starknet-package.XXXXXX)
+          trap 'rm -rf "$consumer"' EXIT
+          tar -xzf "$RUNNER_TEMP/tbtc-sdk.tgz" -C "$consumer"
+          test -f "$consumer/package/package.json"
+          node scripts/test-package-starknet.js "$consumer/package"
+
       - name: Publish package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access=public --tag=development
+        run: npm publish "$RUNNER_TEMP/tbtc-sdk.tgz" --access=public --tag=development

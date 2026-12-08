@@ -121,6 +121,11 @@ try {
       [join(__dirname, "test-package-electrum.js"), manifest.name],
       consumerOptions
     )
+    execFileSync(
+      process.execPath,
+      [join(__dirname, "test-package-starknet.js")],
+      consumerOptions
+    )
   }
 } finally {
   rmSync(testRoot, { recursive: true, force: true })
