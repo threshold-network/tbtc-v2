@@ -1566,7 +1566,10 @@ export class InMemoryOutboxStore
       if (
         current.activeSignerInvocationStartedAtUnixMs === undefined ||
         current.reservedNonce === undefined ||
-        nextBurnClaim.recordVersion !== current.version
+        nextBurnClaim.recordVersion !== current.version ||
+        (current.preparationLease !== undefined &&
+          nextBurnClaim.claimedAtUnixMs <
+            current.preparationLease.expiresAtUnixMs)
       ) {
         return false
       }

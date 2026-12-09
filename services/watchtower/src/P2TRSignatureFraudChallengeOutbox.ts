@@ -5795,6 +5795,11 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
    * independently resolved while the burn signer is in flight, but recovery
    * cannot release the reservation until the claim is atomically replaced by
    * the exact signed burn bytes.
+   *
+   * A boundary whose preparation lease is still live is not an orphan: its
+   * owner may yet return signed challenge bytes, and a burn at twice the lane
+   * fee caps would usually outbid them for the same nonce. A new burn claim is
+   * therefore refused until that lease has expired.
    */
   async burnContestedNonce(
     recordID: Hex | Buffer | string
@@ -5815,6 +5820,15 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     ) {
       throw new Error(
         "Only a boundary with an unresolved signer invocation may burn its nonce"
+      )
+    }
+    if (
+      existingClaim === undefined &&
+      current.preparationLease !== undefined &&
+      current.preparationLease.expiresAtUnixMs > this.now()
+    ) {
+      throw new Error(
+        "A signer boundary may burn its nonce only after its preparation lease has expired"
       )
     }
     const reservation = requireReservedNonce(current, "Contested nonce burn")

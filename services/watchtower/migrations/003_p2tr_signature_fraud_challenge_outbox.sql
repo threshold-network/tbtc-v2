@@ -4627,7 +4627,9 @@ BEGIN
     -- The burn signer is a second external signer boundary. Its record-state
     -- claim is committed before that RPC and may outlive resolution of the
     -- original boundary, so it must retain the exact reservation until signed
-    -- burn bytes replace the claim in the same CAS.
+    -- burn bytes replace the claim in the same CAS. Only an orphan may be
+    -- burned: a claim made before the preparation lease expires would race the
+    -- lease owner's own signed bytes for the same nonce.
     IF NOT (OLD.record_state ? 'contestedNonceBurnClaim')
        AND NEW.record_state ? 'contestedNonceBurnClaim' THEN
         IF OLD.active_signer_invocation_started_at_unix_ms IS NULL
@@ -4641,6 +4643,14 @@ BEGIN
                 NEW.record_state -> 'contestedNonceBurnClaim' ->> 'reservationID'
               ) IS DISTINCT FROM (
                 '0x' || encode(OLD.nonce_reservation_id, 'hex')
+              )
+           OR (
+                OLD.preparation_lease_expires_at_unix_ms IS NOT NULL
+                AND (
+                    NEW.record_state -> 'contestedNonceBurnClaim' ->> 'claimedAtUnixMs' IS NULL
+                    OR (NEW.record_state -> 'contestedNonceBurnClaim' ->> 'claimedAtUnixMs')::bigint
+                         < OLD.preparation_lease_expires_at_unix_ms
+                )
               ) THEN
             RAISE EXCEPTION 'contested nonce burn claim lacks its exact pre-I/O boundary';
         END IF;

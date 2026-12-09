@@ -23,7 +23,7 @@ const postgresURL = process.env.P2TR_WATCHTOWER_TEST_POSTGRES_URL
 // accidental edits remain visible, while allowing intentional schema resets
 // before the first deployment.
 const CURRENT_PREPRODUCTION_OUTBOX_MIGRATION_CHECKSUM =
-  "c7ac748db91d1fa560b41b6c2e5f45413cdc97c71f408c2651f3fdb17030902e"
+  "a9c34cd4e6fce6caaa715089bbf0edbd71fa201e10226901f98bc93a365a07d0"
 
 describe("P2TR watchtower migration bodies", () => {
   it("pins the current pre-production migration 003 checksum", async () => {

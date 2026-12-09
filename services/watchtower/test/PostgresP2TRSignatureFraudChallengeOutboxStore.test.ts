@@ -6622,19 +6622,36 @@ postgresTest(
     const { boundary } = await orphanedSignerBoundary(database, 208)
     assert.equal(await barrierSignerInvocationCount(database), 1)
 
-    const claim: P2TRSignatureFraudChallengeOutboxRecord = {
+    // The boundary's preparation lease runs until 10_000. Before then its
+    // owner may still sign, so the database refuses a burn claim.
+    const claimAt = (
+      claimedAtUnixMs: number
+    ): P2TRSignatureFraudChallengeOutboxRecord => ({
       ...boundary,
       version: boundary.version + 1,
-      updatedAtUnixMs: 1_400,
+      updatedAtUnixMs: claimedAtUnixMs,
       contestedNonceBurnClaim: {
         signerInvocationID: `0x${"e1".repeat(32)}`,
         signerRequestDigest: `0x${"e2".repeat(32)}`,
         reservationID: boundary.reservedNonce!.reservationID.toPrefixedString(),
         recordVersion: boundary.version,
         preparationAttempts: boundary.preparationAttempts,
-        claimedAtUnixMs: 1_400,
+        claimedAtUnixMs,
       },
-    }
+    })
+    assert.equal(boundary.preparationLease?.expiresAtUnixMs, 10_000)
+    await begin(database.client)
+    await assert.rejects(
+      database.store.compareAndSwap(
+        boundary.recordID,
+        boundary.version,
+        claimAt(9_999)
+      ),
+      /contested nonce burn claim lacks its exact pre-I\/O boundary/
+    )
+    await database.client.query("ROLLBACK")
+
+    const claim = claimAt(10_000)
     await begin(database.client)
     assert.equal(
       await database.store.compareAndSwap(
@@ -6679,7 +6696,7 @@ postgresTest(
       return {
         ...resolved,
         version: resolved.version + 1,
-        updatedAtUnixMs: 2_500,
+        updatedAtUnixMs: 10_500,
         contestedNonceBurnClaim: undefined,
         contestedNonceBurn: {
           transactionHash: parsed.hash!,
@@ -6689,7 +6706,7 @@ postgresTest(
           maxFeePerGas: parsed.maxFeePerGas!.toString(),
           maxPriorityFeePerGas: parsed.maxPriorityFeePerGas!.toString(),
           signerInvocationID: claim.contestedNonceBurnClaim!.signerInvocationID,
-          signedAtUnixMs: 2_500,
+          signedAtUnixMs: 10_500,
         },
       }
     }
@@ -6765,14 +6782,14 @@ postgresTest(
       `jsonb_set(
           record_state,
           '{contestedNonceBurn,broadcastAtUnixMs}',
-          to_jsonb(2600)
+          to_jsonb(10600)
       )`
     )
     await commit(database.client)
     assert.equal(
       (await database.store.get(burned.recordID))?.contestedNonceBurn
         ?.broadcastAtUnixMs,
-      2_600
+      10_600
     )
 
     await begin(database.client)
@@ -6781,7 +6798,7 @@ postgresTest(
         `jsonb_set(
             record_state,
             '{contestedNonceBurn,broadcastAtUnixMs}',
-            to_jsonb(2601)
+            to_jsonb(10601)
         )`
       ),
       /signed contested nonce burn is immutable after its durable append/

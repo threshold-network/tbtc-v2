@@ -5538,6 +5538,11 @@ test("rejects a signer that returns no invocation echo at all", async () => {
  * durable and the signer call never returns. `prepare` is deliberately not
  * awaited — the worker is gone.
  */
+// The dispatcher's default 30-second preparation lease, taken at 2_000, has
+// expired here. Only from this time on is a stranded boundary an orphan whose
+// nonce may be burned.
+const LAPSED_PREPARATION_LEASE_UNIX_MS = 32_000
+
 const strandSignerBoundary = async (
   store: InMemoryOutboxStore,
   outbox: ReturnType<typeof dispatcher>,
@@ -5628,13 +5633,14 @@ test("burns the contested nonce and makes the bytes durable before broadcast", a
   broadcaster.inspectDurableBoundary = async () => {
     atBroadcast = await store.get(record.recordID)
   }
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     broadcaster,
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
@@ -5645,6 +5651,7 @@ test("burns the contested nonce and makes the bytes durable before broadcast", a
     authorizer,
     record.recordID
   )
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
   const burned = await outbox.burnContestedNonce(record.recordID)
 
@@ -5674,11 +5681,73 @@ test("burns the contested nonce and makes the bytes durable before broadcast", a
     atBroadcast?.contestedNonceBurn?.transactionHash,
     burn.transactionHash
   )
-  assert.equal(burn.broadcastAtUnixMs, 2_000)
+  assert.equal(burn.broadcastAtUnixMs, now)
 
   // The marker is untouched: a burn resolves nothing about the signer, it only
   // makes whatever the signer may hold unable to land.
   assert.equal(burned.activeSignerInvocationStartedAtUnixMs, 2_000)
+})
+
+test("refuses to burn a signer boundary whose preparation lease is still live", async () => {
+  const store = new InMemoryOutboxStore()
+  const record = await enqueue(store)
+  const preparer = new FixedPreparer()
+  const authorizer = new FixedBoundaryAuthorizer()
+  let now = 2_000
+  const outbox = dispatcher(
+    store,
+    preparer,
+    new RecordingBroadcaster(),
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => now,
+    100,
+    undefined,
+    authorizer
+  )
+  const stranded = await strandSignerBoundary(
+    store,
+    outbox,
+    authorizer,
+    record.recordID
+  )
+  const authorizationsBeforeBurn = authorizer.bindings.length
+
+  // Until the lease expires its owner may still return signed challenge bytes
+  // for this nonce, so the boundary is not an orphan yet.
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS - 1
+  await assert.rejects(
+    outbox.burnContestedNonce(record.recordID),
+    /only after its preparation lease has expired/
+  )
+  const untouched = await store.get(record.recordID)
+  assert.equal(untouched?.version, stranded.version)
+  assert.equal(untouched?.contestedNonceBurnClaim, undefined)
+  assert.equal(preparer.burnCalls, 0)
+  assert.equal(authorizer.bindings.length, authorizationsBeforeBurn)
+
+  // The store refuses such a claim from any other writer as well.
+  assert.equal(
+    await store.compareAndSwap(stranded.recordID, stranded.version, {
+      ...stranded,
+      version: stranded.version + 1,
+      updatedAtUnixMs: now,
+      contestedNonceBurnClaim: {
+        signerInvocationID: `0x${"e1".repeat(32)}`,
+        signerRequestDigest: `0x${"e2".repeat(32)}`,
+        reservationID: stranded.reservedNonce!.reservationID.toPrefixedString(),
+        recordVersion: stranded.version,
+        preparationAttempts: stranded.preparationAttempts,
+        claimedAtUnixMs: now,
+      },
+    }),
+    false
+  )
+
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
+  const burned = await outbox.burnContestedNonce(record.recordID)
+  assert.ok(burned.contestedNonceBurn)
+  assert.equal(preparer.burnCalls, 1)
 })
 
 test("re-burning re-sends the identical bytes and signs nothing new", async () => {
@@ -5686,18 +5755,20 @@ test("re-burning re-sends the identical bytes and signs nothing new", async () =
   const record = await enqueue(store)
   const preparer = new FixedPreparer()
   const authorizer = new FixedBoundaryAuthorizer()
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     new RecordingBroadcaster(),
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
   )
   await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
   const first = await outbox.burnContestedNonce(record.recordID)
   const again = await outbox.burnContestedNonce(record.recordID)
@@ -5721,18 +5792,20 @@ test("retains authenticated burn bytes before quarantining a malformed echo", as
   broadcaster.inspectDurableBoundary = async () => {
     atBroadcast = await store.get(record.recordID)
   }
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     broadcaster,
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
   )
   await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
   preparer.echoInvocation = () =>
     ({
       invocationID: "not-a-bytes32",
@@ -5764,18 +5837,20 @@ test("persists a successful contested-burn retry acknowledgement", async () => {
   const authorizer = new FixedBoundaryAuthorizer()
   const broadcaster = new RecordingBroadcaster()
   broadcaster.throwAfterSend = new Error("provider disconnected after send")
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     broadcaster,
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
   )
   await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
   await assert.rejects(
     outbox.burnContestedNonce(record.recordID),
@@ -5791,7 +5866,7 @@ test("persists a successful contested-burn retry acknowledgement", async () => {
 
   assert.equal(preparer.burnCalls, 1)
   assert.equal(broadcaster.rawTransactions.length, 2)
-  assert.equal(retried.contestedNonceBurn?.broadcastAtUnixMs, 2_000)
+  assert.equal(retried.contestedNonceBurn?.broadcastAtUnixMs, now)
 })
 
 test("does not acknowledge a contested burn under a mismatched provider hash", async () => {
@@ -5801,13 +5876,14 @@ test("does not acknowledge a contested burn under a mismatched provider hash", a
   const authorizer = new FixedBoundaryAuthorizer()
   const broadcaster = new RecordingBroadcaster()
   broadcaster.returnedHash = `0x${"99".repeat(32)}`
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     broadcaster,
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
@@ -5818,6 +5894,7 @@ test("does not acknowledge a contested burn under a mismatched provider hash", a
     authorizer,
     record.recordID
   )
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
   const mismatched = await outbox.burnContestedNonce(record.recordID)
 
@@ -5861,6 +5938,7 @@ test("keeps a durable burn claim through boundary resolution and lease recovery"
     authorizer,
     record.recordID
   )
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
   let signed!: () => void
   let release!: () => void
   const signedBurn = new Promise<void>((resolve) => {
@@ -5880,7 +5958,7 @@ test("keeps a durable burn claim through boundary resolution and lease recovery"
   assert.ok(inFlight?.contestedNonceBurnClaim)
   assert.equal(inFlight.contestedNonceBurn, undefined)
 
-  now = 2_200
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS + 200
   await store.resolveOrphanedSignerBoundary(
     neverInvokedBoundaryResolution(stranded)
   )
@@ -5953,13 +6031,14 @@ test("makes a burn claim reconcilable when first-person authorization fails", as
   const record = await enqueue(store)
   const preparer = new FixedPreparer()
   const authorizer = new FixedBoundaryAuthorizer()
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     new RecordingBroadcaster(),
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
@@ -5995,6 +6074,8 @@ test("makes a burn claim reconcilable when first-person authorization fails", as
     burnReached()
     await burnSignerGate
   }
+  // The original call is still in authorization, but its lease has lapsed.
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
   const burning = outbox.burnContestedNonce(record.recordID)
   await atBurnSigner
 
@@ -6020,13 +6101,14 @@ test("treats a durable burn as signer escape evidence", async () => {
   const record = await enqueue(store)
   const preparer = new FixedPreparer()
   const authorizer = new FixedBoundaryAuthorizer()
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     new RecordingBroadcaster(),
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
@@ -6037,6 +6119,7 @@ test("treats a durable burn as signer escape evidence", async () => {
     authorizer,
     record.recordID
   )
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
   await outbox.burnContestedNonce(record.recordID)
 
   await assert.rejects(
@@ -6052,18 +6135,20 @@ test("freezes a contested burn after its first durable append", async () => {
   const record = await enqueue(store)
   const preparer = new FixedPreparer()
   const authorizer = new FixedBoundaryAuthorizer()
+  let now = 2_000
   const outbox = dispatcher(
     store,
     preparer,
     new RecordingBroadcaster(),
     new FixedRechecker(),
     new FixedReconciler(),
-    () => 2_000,
+    () => now,
     100,
     undefined,
     authorizer
   )
   await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+  now = LAPSED_PREPARATION_LEASE_UNIX_MS
   const burned = await outbox.burnContestedNonce(record.recordID)
 
   assert.equal(
@@ -6132,18 +6217,20 @@ test("refuses a burn that is not a self-transfer of nothing", async () => {
     const preparer = new FixedPreparer()
     Object.assign(preparer, lever)
     const authorizer = new FixedBoundaryAuthorizer()
+    let now = 2_000
     const outbox = dispatcher(
       store,
       preparer,
       new RecordingBroadcaster(),
       new FixedRechecker(),
       new FixedReconciler(),
-      () => 2_000,
+      () => now,
       100,
       undefined,
       authorizer
     )
     await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+    now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
     await assert.rejects(
       outbox.burnContestedNonce(record.recordID),
