@@ -119,16 +119,22 @@ BEGIN
             'orphaned signer boundary resolution does not name the durable signer stage';
     END IF;
 
-    IF NEW.provider_invocation_id <> sha256(
-           convert_to('tbtc-p2tr-signer-invocation-v1', 'UTF8')
-           || NEW.record_id
-           || int8send(NEW.boundary_started_at_unix_ms)
-           || int8send(NEW.preparation_attempts::bigint)
-           || NEW.nonce_reservation_id
-           || sha256(convert_to(NEW.stage, 'UTF8'))
-       ) THEN
+    -- A provider tombstones the invocation ID it was handed, which for v5
+    -- evidence is the request-binding signer invocation ID. A resolution
+    -- without a tombstone keeps naming the deterministic boundary tuple.
+    IF (NEW.provider_tombstone_receipt IS NOT NULL
+            AND NEW.provider_invocation_id <> NEW.signer_invocation_id)
+       OR (NEW.provider_tombstone_receipt IS NULL
+            AND NEW.provider_invocation_id <> sha256(
+                convert_to('tbtc-p2tr-signer-invocation-v1', 'UTF8')
+                || NEW.record_id
+                || int8send(NEW.boundary_started_at_unix_ms)
+                || int8send(NEW.preparation_attempts::bigint)
+                || NEW.nonce_reservation_id
+                || sha256(convert_to(NEW.stage, 'UTF8'))
+            )) THEN
         RAISE EXCEPTION
-            'orphaned signer boundary tombstone does not name the deterministic provider invocation';
+            'orphaned signer boundary tombstone does not name the provider invocation';
     END IF;
 
     IF NEW.resolution_evidence_digest <> sha256(

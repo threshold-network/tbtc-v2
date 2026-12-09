@@ -860,7 +860,10 @@ export type P2TRSignatureFraudNonceConsumptionEvidence = {
 export type P2TRSignatureFraudSignerInvocationTombstone = {
   /** Must name the same invocation the resolution speaks for. */
   signerInvocationID: string
-  /** Provider-facing spelling of the same invocation identity. */
+  /**
+   * The invocation ID the provider tombstoned: the request-binding ID it was
+   * handed, so the same value as `signerInvocationID` for version 5 evidence.
+   */
   invocationID: string
   /**
    * Provider-authenticated bytes; opaque here, exactly like an attestation.
@@ -868,7 +871,7 @@ export type P2TRSignatureFraudSignerInvocationTombstone = {
    * exact bytes rather than to the verdict alone.
    */
   receipt: string
-  /** Provider-stable digest of the exact authenticated receipt bytes. */
+  /** SHA-256 digest of the exact authenticated receipt bytes. */
   receiptDigest: string
   tombstonedAtUnixMs: number
 }
@@ -1367,14 +1370,20 @@ const validateVersionedIndependentSignerBoundaryResolution = (
           resolution.signedTransactionHash,
           "Orphaned signer boundary signed transaction hash"
         )
-  const expectedInvocationID =
-    computeP2TRSignatureFraudLegacySignerInvocationID({
-      recordID,
-      boundaryStartedAtUnixMs,
-      preparationAttempts,
-      nonceReservationID,
-      stage: resolution.stage,
-    })
+  // A provider can only tombstone the invocation ID it was handed. Version 5
+  // hands the signer the request-binding invocation ID. Version 4 evidence
+  // predates that request binding, when the signer was handed the
+  // deterministic boundary tuple instead.
+  const expectedTombstoneInvocationID =
+    evidenceVersion === 5
+      ? signerInvocationID
+      : computeP2TRSignatureFraudLegacySignerInvocationID({
+          recordID,
+          boundaryStartedAtUnixMs,
+          preparationAttempts,
+          nonceReservationID,
+          stage: resolution.stage,
+        })
   if (resolution.outcome === "never-invoked") {
     if (providerTombstone === undefined) {
       throw new Error(
@@ -1382,7 +1391,7 @@ const validateVersionedIndependentSignerBoundaryResolution = (
       )
     }
     if (
-      providerTombstone.invocationID !== expectedInvocationID ||
+      providerTombstone.invocationID !== expectedTombstoneInvocationID ||
       providerTombstone.signerInvocationID !== signerInvocationID ||
       providerTombstone.tombstonedAtUnixMs < invokedAtUnixMs ||
       providerTombstone.tombstonedAtUnixMs > resolvedAtUnixMs

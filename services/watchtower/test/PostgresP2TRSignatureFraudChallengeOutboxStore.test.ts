@@ -6409,10 +6409,7 @@ function boundaryResolution(
           overrides.omitProviderTombstone !== true
         ? {
             signerInvocationID,
-            invocationID:
-              computeP2TRSignatureFraudLegacySignerInvocationID(
-                invocationBinding
-              ),
+            invocationID: signerInvocationID,
             receipt: BOUNDARY_TOMBSTONE_RECEIPT,
             tombstonedAtUnixMs: 1_900,
             receiptDigest: BOUNDARY_TOMBSTONE_RECEIPT_DIGEST,

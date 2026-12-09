@@ -536,6 +536,7 @@ class FixedPreparer implements P2TRSignatureFraudChallengeTransactionPreparer {
   readonly initialInvocationIDs: string[] = []
   readonly replacementInvocationIDs: string[] = []
   readonly tombstonedInvocationIDs = new Set<string>()
+  tombstoneTimeUnixMs = 1_900
   reservationCalls = 0
   releasedReservations: string[] = []
   readonly acknowledgedReleaseRequests = new Set<string>()
@@ -666,6 +667,7 @@ class FixedPreparer implements P2TRSignatureFraudChallengeTransactionPreparer {
     _feePolicy: P2TRSignatureFraudChallengeTransactionFeePolicy,
     invocation: P2TRSignatureFraudSignerInvocationRequest
   ): Promise<P2TRSignatureFraudPreparedChallengeTransactionResponse> {
+    this.refuseTombstonedInvocation(invocation)
     this.calls++
     this.invocations.push(invocation)
     this.initialInvocationIDs.push(invocation.invocationID.toPrefixedString())
@@ -695,6 +697,7 @@ class FixedPreparer implements P2TRSignatureFraudChallengeTransactionPreparer {
     envelope: P2TRSignatureFraudNonceBurnEnvelope,
     invocation: P2TRSignatureFraudSignerInvocationRequest
   ): Promise<P2TRSignatureFraudPreparedNonceBurnTransaction> {
+    this.refuseTombstonedInvocation(invocation)
     this.burnCalls++
     this.invocations.push(invocation)
     const rawTransaction = await this.wallet.signTransaction({
@@ -733,6 +736,7 @@ class FixedPreparer implements P2TRSignatureFraudChallengeTransactionPreparer {
     _feePolicy: P2TRSignatureFraudChallengeTransactionFeePolicy,
     invocation: P2TRSignatureFraudSignerInvocationRequest
   ): Promise<P2TRSignatureFraudPreparedChallengeTransactionResponse> {
+    this.refuseTombstonedInvocation(invocation)
     this.replacementCalls++
     this.invocations.push(invocation)
     this.replacementInvocationIDs.push(
@@ -781,12 +785,27 @@ class FixedPreparer implements P2TRSignatureFraudChallengeTransactionPreparer {
   async tombstoneSignatureFraudSignerInvocation(signerInvocationID: Hex) {
     const invocationID = signerInvocationID.toPrefixedString()
     this.tombstonedInvocationIDs.add(invocationID)
+    const receipt = utils.toUtf8Bytes(`tombstone:${invocationID}`)
     return {
       invocationID: signerInvocationID,
-      tombstonedAtUnixMs: 1_900,
+      tombstonedAtUnixMs: this.tombstoneTimeUnixMs,
+      receipt: Hex.from(utils.hexlify(receipt)),
       receiptDigest: Hex.from(
-        utils.keccak256(utils.toUtf8Bytes(`tombstone:${invocationID}`))
+        `0x${createHash("sha256").update(receipt).digest("hex")}`
       ),
+    }
+  }
+
+  /** A tombstoned invocation never reaches the signer, queued or retried. */
+  private refuseTombstonedInvocation(
+    invocation: P2TRSignatureFraudSignerInvocationRequest
+  ): void {
+    if (
+      this.tombstonedInvocationIDs.has(
+        invocation.invocationID.toPrefixedString()
+      )
+    ) {
+      throw new Error("signer invocation is tombstoned")
     }
   }
 }
@@ -5617,29 +5636,37 @@ const strandSignerBoundary = async (
 
 const neverInvokedBoundaryResolution = (
   record: P2TRSignatureFraudChallengeOutboxRecord,
-  receipt = "0xfeed"
+  receipt = "0xfeed",
+  providerTombstone?: {
+    invocationID: Hex
+    receipt: Hex
+    receiptDigest: Hex
+    tombstonedAtUnixMs: number
+  }
 ): P2TRSignatureFraudIndependentSignerBoundaryResolution => {
   const signerInvocationID = record.activeSignerInvocationID!
   const boundaryStartedAtUnixMs = record.activeSignerInvocationStartedAtUnixMs!
   const binding = {
     recordID: record.recordID,
     signerInvocationID,
-    providerTombstone: {
-      signerInvocationID,
-      invocationID: computeP2TRSignatureFraudLegacySignerInvocationID({
-        recordID: record.recordID,
-        boundaryStartedAtUnixMs,
-        preparationAttempts: record.preparationAttempts,
-        nonceReservationID:
-          record.reservedNonce!.reservationID.toPrefixedString(),
-        stage: "prepare",
-      }),
-      receipt,
-      receiptDigest: `0x${createHash("sha256")
-        .update(Buffer.from(receipt.slice(2), "hex"))
-        .digest("hex")}`,
-      tombstonedAtUnixMs: boundaryStartedAtUnixMs,
-    },
+    providerTombstone:
+      providerTombstone === undefined
+        ? {
+            signerInvocationID,
+            invocationID: signerInvocationID,
+            receipt,
+            receiptDigest: `0x${createHash("sha256")
+              .update(Buffer.from(receipt.slice(2), "hex"))
+              .digest("hex")}`,
+            tombstonedAtUnixMs: boundaryStartedAtUnixMs,
+          }
+        : {
+            signerInvocationID,
+            invocationID: providerTombstone.invocationID.toPrefixedString(),
+            receipt: providerTombstone.receipt.toPrefixedString(),
+            receiptDigest: providerTombstone.receiptDigest.toPrefixedString(),
+            tombstonedAtUnixMs: providerTombstone.tombstonedAtUnixMs,
+          },
     boundaryStartedAtUnixMs,
     preparationAttempts: record.preparationAttempts,
     nonceReservationID: record.reservedNonce!.reservationID.toPrefixedString(),
@@ -6219,6 +6246,112 @@ test("freezes a contested burn after its first durable append", async () => {
       },
     }),
     false
+  )
+})
+
+test("resolves an orphan as never-invoked from the provider's own tombstone", async () => {
+  const store = new InMemoryOutboxStore()
+  const record = await enqueue(store)
+  const preparer = new FixedPreparer()
+  const authorizer = new FixedBoundaryAuthorizer()
+  const outbox = dispatcher(
+    store,
+    preparer,
+    new RecordingBroadcaster(),
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => 2_000,
+    100,
+    undefined,
+    authorizer
+  )
+  const stranded = await strandSignerBoundary(
+    store,
+    outbox,
+    authorizer,
+    record.recordID
+  )
+  const invocation = {
+    invocationID: Hex.from(stranded.activeSignerInvocationID!),
+    requestDigest: Hex.from(`0x${"d1".repeat(32)}`),
+  }
+
+  // The provider tombstones the request-binding ID it is handed, and from then
+  // on a delayed or retried request carrying that ID never reaches the signer.
+  preparer.tombstoneTimeUnixMs = 2_000
+  const tombstone = await preparer.tombstoneSignatureFraudSignerInvocation(
+    invocation.invocationID
+  )
+  await assert.rejects(
+    preparer.prepareSignatureFraudChallengeTransaction(
+      stranded.intent,
+      stranded.reservedNonce!,
+      {} as never,
+      invocation
+    ),
+    /signer invocation is tombstoned/
+  )
+
+  // That receipt, unchanged, is what resolves the orphan.
+  assert.equal(
+    await store.resolveOrphanedSignerBoundary(
+      neverInvokedBoundaryResolution(stranded, undefined, tombstone)
+    ),
+    "acknowledged"
+  )
+  const resolved = await store.get(record.recordID)
+  assert.equal(resolved?.activeSignerInvocationStartedAtUnixMs, undefined)
+  assert.equal(resolved?.activeSignerInvocationID, undefined)
+})
+
+test("refuses a tombstone for an invocation ID the provider was never handed", async () => {
+  const store = new InMemoryOutboxStore()
+  const record = await enqueue(store)
+  const authorizer = new FixedBoundaryAuthorizer()
+  const outbox = dispatcher(
+    store,
+    new FixedPreparer(),
+    new RecordingBroadcaster(),
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => 2_000,
+    100,
+    undefined,
+    authorizer
+  )
+  const stranded = await strandSignerBoundary(
+    store,
+    outbox,
+    authorizer,
+    record.recordID
+  )
+  const receipt = Hex.from("0xfeed")
+  // The deterministic boundary tuple is not what the signer receives.
+  const legacyInvocationID = computeP2TRSignatureFraudLegacySignerInvocationID({
+    recordID: stranded.recordID,
+    boundaryStartedAtUnixMs: stranded.activeSignerInvocationStartedAtUnixMs!,
+    preparationAttempts: stranded.preparationAttempts,
+    nonceReservationID:
+      stranded.reservedNonce!.reservationID.toPrefixedString(),
+    stage: "prepare",
+  })
+  assert.notEqual(legacyInvocationID, stranded.activeSignerInvocationID)
+
+  assert.throws(
+    () =>
+      validateP2TRSignatureFraudIndependentSignerBoundaryResolution(
+        neverInvokedBoundaryResolution(stranded, undefined, {
+          invocationID: Hex.from(legacyInvocationID),
+          receipt,
+          receiptDigest: Hex.from(
+            `0x${createHash("sha256")
+              .update(Buffer.from("feed", "hex"))
+              .digest("hex")}`
+          ),
+          tombstonedAtUnixMs: stranded.activeSignerInvocationStartedAtUnixMs!,
+        })
+      ),
+    /provider tombstone does not bind the exact invocation window/
   )
 })
 

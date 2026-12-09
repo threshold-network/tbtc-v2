@@ -771,8 +771,12 @@ export type P2TRSignatureFraudSignerLaneIdentity = {
  * receipt.
  */
 export type P2TRSignatureFraudSignerInvocationTombstone = {
+  /** The signer invocation ID the tombstone was requested for. */
   invocationID: Hex
   tombstonedAtUnixMs: number
+  /** Provider-authenticated receipt bytes, between 1 and 2048 bytes long. */
+  receipt: Hex
+  /** SHA-256 digest of the exact receipt bytes. */
   receiptDigest: Hex
 }
 
