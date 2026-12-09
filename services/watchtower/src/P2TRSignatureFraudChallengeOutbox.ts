@@ -4093,20 +4093,13 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     }
 
     try {
-      const broadcastAuthorizationBinding =
-        this.buildIrreversibleBoundaryBinding(
-          attempted,
-          "broadcast",
-          attempted.broadcastAttempts,
-          broadcastFeePolicy,
-          preparedTransaction.transactionHash
-        )
-      const broadcastAuthorization =
-        await this.irreversibleBoundaryAuthorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
-          broadcastAuthorizationBinding
-        )
-      // This synchronous one-use check is intentionally the final operation
-      // before invoking the broadcaster with the exact persisted bytes.
+      // The provenance CAS is asynchronous. Keep the one-use capability
+      // pending across it, then synchronously revalidate and consume it at the
+      // final boundary so receipt expiry or a newer export fence cannot become
+      // a stale broadcast. Authorizing again here would need fresh evidence
+      // after the attempt is already durable, so a refusal would leave an
+      // attempt that was never sent. No await is permitted between this call
+      // and the broadcaster invocation below.
       this.irreversibleBoundaryAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
         broadcastAuthorization,
         broadcastAuthorizationBinding,

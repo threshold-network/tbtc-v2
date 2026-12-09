@@ -2612,10 +2612,15 @@ test("authorizes exact signer and projected pre-CAS broadcast boundaries", async
     (await outbox.prepareReplacement(record.recordID, "worker-b")).status,
     "prepared"
   )
-  assert.equal(
-    (await outbox.broadcast(record.recordID)).status,
-    "broadcast-pending"
-  )
+  const broadcasted = await outbox.broadcast(record.recordID)
+  assert.equal(broadcasted.status, "broadcast-pending")
+  // The status alone is also what a refused authorization leaves behind, so
+  // the exact persisted bytes must have reached the provider and been accepted.
+  assert.deepEqual(broadcaster.rawTransactions, [
+    broadcasted.preparedTransaction?.rawTransaction,
+  ])
+  assert.equal(broadcasted.lastBroadcastProviderAccepted, true)
+  assert.deepEqual(consumedStages, ["prepare", "replacement", "broadcast"])
 
   assert.deepEqual(
     authorizer.bindings.map(
@@ -2665,6 +2670,51 @@ test("authorizes exact signer and projected pre-CAS broadcast boundaries", async
     assert.equal(binding.maxPriorityFeePerGas, "10")
     assert.equal(binding.maxTotalFeeWei, "100000000")
   }
+})
+
+test("authorizes each broadcast once, before its durable attempt", async () => {
+  const store = new InMemoryOutboxStore()
+  const record = await enqueue(store)
+  const broadcaster = new RecordingBroadcaster()
+  const authorizer = new FixedBoundaryAuthorizer()
+  // Like the verified authorizer, which raises its export-fence floor on every
+  // authorization, evidence that already authorized one boundary cannot
+  // authorize it again.
+  const authorized = new Set<string>()
+  authorizer.beforeAuthorize = async (binding) => {
+    const boundary = `${binding.stage}:${binding.recordVersion}:${binding.attempt}`
+    if (authorized.has(boundary)) {
+      throw new Error(
+        "Verified reconciler evidence is stale or for another attempt"
+      )
+    }
+    authorized.add(boundary)
+  }
+  const outbox = dispatcher(
+    store,
+    new FixedPreparer(),
+    broadcaster,
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => 2_000,
+    100,
+    undefined,
+    authorizer
+  )
+  assert.equal(
+    (await outbox.prepare(record.recordID, "worker-a")).status,
+    "prepared"
+  )
+
+  const broadcasted = await outbox.broadcast(record.recordID)
+
+  assert.equal(
+    authorizer.bindings.filter(({ stage }) => stage === "broadcast").length,
+    1
+  )
+  assert.equal(broadcaster.rawTransactions.length, 1)
+  assert.equal(broadcasted.broadcastAttempts, 1)
+  assert.equal(broadcasted.lastBroadcastProviderAccepted, true)
 })
 
 test("recovers an initial reservation when authorization rejects before signer I/O", async () => {

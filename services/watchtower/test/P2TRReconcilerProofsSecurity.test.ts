@@ -1299,4 +1299,27 @@ describe("irreversible outbox boundary authorization", () => {
       NOW
     )
   })
+
+  it("refuses to authorize one boundary twice from the same evidence", async () => {
+    const fixture = makeProofFixture()
+    const evidence = await makeVerifiedBoundaryEvidence(fixture)
+    const authorizer = boundaryAuthorizer(evidence)
+    const binding = irreversibleBinding(fixture)
+    const first =
+      await authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(binding)
+
+    // The first authorization raised the fence floor to this evidence's own
+    // fence, so authorizing the same boundary again needs newer evidence. The
+    // outbox therefore authorizes a broadcast once and consumes that pending
+    // capability after its attempt is durable.
+    await assert.rejects(
+      authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(binding),
+      /stale or for another attempt/
+    )
+    authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      first,
+      binding,
+      NOW
+    )
+  })
 })
