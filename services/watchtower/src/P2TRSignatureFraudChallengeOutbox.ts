@@ -5825,6 +5825,17 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
       )
     }
     const reservation = requireReservedNonce(current, "Contested nonce burn")
+    if (
+      (current.signerQuarantines ?? []).some(
+        (quarantine) =>
+          quarantine.laneID === reservation.laneID &&
+          quarantine.signerIdentity === reservation.signerIdentity
+      )
+    ) {
+      // A quarantined signer, for example one that already returned an invalid
+      // burn under this claim, is never asked to sign for this nonce again.
+      throw new Error("Contested nonce burn signer lane is quarantined")
+    }
 
     const feePolicy = feePolicyForReservation(current, reservation)
     const envelope = contestedNonceBurnEnvelope(current, feePolicy, reservation)
@@ -5903,18 +5914,32 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
       requireUnixMilliseconds(this.now(), "Burn authorization consumption time")
     )
 
-    // First authenticate the raw transaction independently of the signer echo.
-    // Echo metadata is not signed and must never make exact nonce-consuming
-    // bytes disappear after the signer boundary has been crossed.
-    const signed = validateP2TRSignatureFraudPreparedNonceBurnTransaction(
-      reservation,
-      envelope,
+    const preparedBurn =
       await preparer.prepareSignatureFraudNonceBurnTransaction(
         reservation,
         envelope,
         signerInvocationRequest(invocation)
       )
-    )
+    // First authenticate the raw transaction independently of the signer echo.
+    // Echo metadata is not signed and must never make exact nonce-consuming
+    // bytes disappear after the signer boundary has been crossed.
+    let signed: P2TRSignatureFraudPreparedNonceBurnTransaction
+    try {
+      signed = validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+        reservation,
+        envelope,
+        preparedBurn
+      )
+    } catch (error) {
+      await this.quarantineInvalidContestedNonceBurn(
+        key,
+        claimed,
+        reservation,
+        preparedBurn,
+        errorMessage(error)
+      )
+      throw error
+    }
     const echoMismatch = signerInvocationEchoMismatch(signed, invocation)
 
     // Durable before the broadcaster is called, exactly as the challenge send
@@ -5967,6 +5992,85 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
       )
     }
     return this.broadcastPersistedContestedNonceBurn(key, burned)
+  }
+
+  /**
+   * Signer output is untrusted. A burn that does not spend exactly its
+   * reserved nonce on nothing may still be a signed transaction from the lane
+   * sender, possibly at another nonce, so its recoverable bytes are journaled
+   * as an unexpected signed artifact and the lane is quarantined before the
+   * burn is rejected, as the challenge path does for signer output it cannot
+   * accept. The burn claim and any active signer marker stay in place: the
+   * claim still guards the reservation, and only independent evidence may
+   * resolve the original boundary.
+   */
+  private async quarantineInvalidContestedNonceBurn(
+    recordID: string,
+    claimed: P2TRSignatureFraudChallengeOutboxRecord,
+    reservation: P2TRSignatureFraudBoundNonceReservation,
+    preparedBurn: P2TRSignatureFraudPreparedNonceBurnTransaction,
+    reason: string
+  ): Promise<void> {
+    let escaped: P2TRSignatureFraudPreparedChallengeTransaction | undefined
+    try {
+      escaped = {
+        intentID: claimed.intent.intentID,
+        ...recoverP2TRSignatureFraudSignedTransactionEnvelope(
+          preparedBurn.rawTransaction
+        ),
+      }
+    } catch {
+      escaped = undefined
+    }
+    const reasonCode =
+      escaped === undefined
+        ? "malformed-signed-envelope"
+        : classifyReservationMismatch(
+            claimed.intent.chainID,
+            reservation,
+            escaped
+          )
+    const normalizedReason = requireReason(
+      `Contested nonce burn signer returned an invalid burn: ${reason}`,
+      "Invalid contested nonce burn reason"
+    )
+    let durable = claimed
+    for (let retry = 0; retry < 8; retry++) {
+      const capturedAtUnixMs = requireUnixMilliseconds(
+        this.now(),
+        "Invalid contested nonce burn capture time"
+      )
+      const quarantined = nextRecord(durable, {
+        signerQuarantines: appendSignerQuarantine(
+          durable.signerQuarantines,
+          reservation,
+          capturedAtUnixMs,
+          normalizedReason,
+          reasonCode
+        ),
+        unexpectedSignedArtifacts:
+          escaped === undefined
+            ? durable.unexpectedSignedArtifacts
+            : appendUnexpectedSignedArtifact(
+                durable.unexpectedSignedArtifacts,
+                escaped,
+                reservation.reservationID.toPrefixedString(),
+                capturedAtUnixMs,
+                normalizedReason
+              ),
+        updatedAtUnixMs: Math.max(durable.updatedAtUnixMs, capturedAtUnixMs),
+        lastError: normalizedReason,
+      })
+      if (
+        await this.store.compareAndSwap(recordID, durable.version, quarantined)
+      ) {
+        return
+      }
+      durable = await this.requireRecord(recordID)
+    }
+    throw new Error(
+      "Invalid contested nonce burn could not be journaled after repeated concurrent transitions"
+    )
   }
 
   private async captureContestedNonceBurnAfterLostCas(

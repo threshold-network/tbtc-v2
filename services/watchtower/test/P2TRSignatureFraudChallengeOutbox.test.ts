@@ -6255,12 +6255,20 @@ test("enforces provider tombstone receipt bounds before digest acceptance", asyn
   }
 })
 
-test("refuses a burn that is not a self-transfer of nothing", async () => {
-  for (const [name, lever] of [
-    ["pays elsewhere", { burnRecipient: ROUTER_ADDRESS }],
-    ["carries value", { burnValue: 1 }],
-    ["carries calldata", { burnData: "0xdeadbeef" }],
-    ["spends another nonce", { burnNonce: 9 }],
+test("journals and quarantines a burn that is not a self-transfer of nothing", async () => {
+  for (const [name, lever, reasonCode] of [
+    [
+      "pays elsewhere",
+      { burnRecipient: ROUTER_ADDRESS },
+      "malformed-signed-envelope",
+    ],
+    ["carries value", { burnValue: 1 }, "malformed-signed-envelope"],
+    [
+      "carries calldata",
+      { burnData: "0xdeadbeef" },
+      "malformed-signed-envelope",
+    ],
+    ["spends another nonce", { burnNonce: 9 }, "wrong-nonce"],
   ] as const) {
     const store = new InMemoryOutboxStore()
     const record = await enqueue(store)
@@ -6279,7 +6287,12 @@ test("refuses a burn that is not a self-transfer of nothing", async () => {
       undefined,
       authorizer
     )
-    await strandSignerBoundary(store, outbox, authorizer, record.recordID)
+    const stranded = await strandSignerBoundary(
+      store,
+      outbox,
+      authorizer,
+      record.recordID
+    )
     now = LAPSED_PREPARATION_LEASE_UNIX_MS
 
     await assert.rejects(
@@ -6287,12 +6300,45 @@ test("refuses a burn that is not a self-transfer of nothing", async () => {
       /spend exactly its reserved nonce on nothing/,
       name
     )
-    // Nothing is made durable for a burn that was refused.
+    const journaled = await store.get(record.recordID)
+    assert.ok(journaled, name)
+    // The refused bytes are never a burn this record may send.
+    assert.equal(journaled.contestedNonceBurn, undefined, name)
+    // They are signer output all the same, so they are kept for forensics...
+    assert.equal(journaled.unexpectedSignedArtifacts?.length, 1, name)
+    const [artifact] = journaled.unexpectedSignedArtifacts!
     assert.equal(
-      (await store.get(record.recordID))?.contestedNonceBurn,
-      undefined,
+      artifact.preparedTransaction.nonce,
+      lever.burnNonce ?? stranded.reservedNonce!.nonce,
       name
     )
+    assert.equal(
+      normalizeKey(artifact.expectedReservationID),
+      normalizeKey(stranded.reservedNonce!.reservationID.toPrefixedString()),
+      name
+    )
+    // ...and the lane that produced them is quarantined.
+    assert.deepEqual(
+      journaled.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      [reasonCode],
+      name
+    )
+    // The claim still guards the reservation, and the original boundary still
+    // waits for independent evidence.
+    assert.ok(journaled.contestedNonceBurnClaim, name)
+    assert.equal(
+      journaled.activeSignerInvocationStartedAtUnixMs,
+      stranded.activeSignerInvocationStartedAtUnixMs,
+      name
+    )
+
+    // A retry never asks the quarantined signer for this nonce again.
+    await assert.rejects(
+      outbox.burnContestedNonce(record.recordID),
+      /signer lane is quarantined/,
+      name
+    )
+    assert.equal(preparer.burnCalls, 1, name)
   }
 })
 

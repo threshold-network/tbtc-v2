@@ -27,6 +27,7 @@ import {
   P2TRSignatureFraudNonceReleaseRequest,
   P2TRSignatureFraudSignerQuarantine,
   P2TRSignatureFraudUnexpectedSignedArtifact,
+  appendSignerQuarantine,
   computeP2TRSignatureFraudCanonicalCandidateDigest,
   computeP2TRSignatureFraudCanonicalEventSetHash,
   computeP2TRSignatureFraudCanonicalProvenanceFingerprint,
@@ -6805,6 +6806,115 @@ postgresTest(
     )
     await database.client.query("ROLLBACK")
     await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals an invalid burn and quarantines its lane under a retained claim",
+  async () => {
+    for (const [seed, nonceOffset, to, reasonCode] of [
+      [213, 0, ROUTER_ADDRESS, "malformed-signed-envelope"],
+      [214, 2, WALLET.address, "wrong-nonce"],
+    ] as const) {
+      // One orphan holds its sender's lane, so each case gets its own schema.
+      const database = await createTestDatabase()
+      const { boundary } = await orphanedSignerBoundary(database, seed)
+      const reservation = boundary.reservedNonce!
+      const claimed: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...boundary,
+        version: boundary.version + 1,
+        updatedAtUnixMs: 10_000,
+        contestedNonceBurnClaim: {
+          signerInvocationID: `0x${"e1".repeat(32)}`,
+          signerRequestDigest: `0x${"e2".repeat(32)}`,
+          reservationID: reservation.reservationID.toPrefixedString(),
+          recordVersion: boundary.version,
+          preparationAttempts: boundary.preparationAttempts,
+          claimedAtUnixMs: 10_000,
+        },
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          boundary.recordID,
+          boundary.version,
+          claimed
+        ),
+        true
+      )
+      await commit(database.client)
+
+      // What the outbox journals when the burn signer returns a signed
+      // transaction that is not a self-transfer of nothing at the reserved
+      // nonce.
+      const rawTransaction = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to,
+        data: "0x",
+        value: 0,
+        nonce: reservation.nonce + nonceOffset,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      const reason = `Contested nonce burn signer returned an invalid burn (${reasonCode})`
+      const artifact: P2TRSignatureFraudUnexpectedSignedArtifact = {
+        preparedTransaction: {
+          intentID: claimed.intent.intentID,
+          ...recoverP2TRSignatureFraudSignedTransactionEnvelope(rawTransaction),
+        },
+        expectedReservationID: reservation.reservationID.toPrefixedString(),
+        capturedAtUnixMs: 10_100,
+        reason,
+      }
+      const journaled: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...claimed,
+        version: claimed.version + 1,
+        updatedAtUnixMs: 10_100,
+        signerQuarantines: appendSignerQuarantine(
+          claimed.signerQuarantines,
+          reservation,
+          10_100,
+          reason,
+          reasonCode
+        ),
+        unexpectedSignedArtifacts: [artifact],
+        lastError: reason,
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          claimed.recordID,
+          claimed.version,
+          journaled
+        ),
+        true,
+        reasonCode
+      )
+      await commit(database.client)
+
+      const durable = (await database.store.get(boundary.recordID))!
+      assert.ok(durable.contestedNonceBurnClaim, reasonCode)
+      assert.equal(durable.contestedNonceBurn, undefined, reasonCode)
+      assert.equal(
+        durable.activeSignerInvocationStartedAtUnixMs,
+        boundary.activeSignerInvocationStartedAtUnixMs,
+        reasonCode
+      )
+      assert.deepEqual(
+        durable.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+        [reasonCode]
+      )
+      assert.equal(
+        durable.unexpectedSignedArtifacts?.[0].preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase(),
+        utils.keccak256(rawTransaction).toLowerCase(),
+        reasonCode
+      )
+      await database.client.end()
+    }
   }
 )
 
