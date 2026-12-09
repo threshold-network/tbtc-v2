@@ -1487,7 +1487,7 @@ describe("P2TR watchtower migrations apply to PostgreSQL", () => {
   })
 
   postgresIt(
-    "upgrades a checksum-tracked migration 003 database through migration 018",
+    "upgrades a checksum-tracked migration 003 database through the latest migration",
     async () => {
       const migrationsURL = new URL("../migrations/", import.meta.url)
       const migrations = await loadP2TRWatchtowerMigrations(
@@ -1520,9 +1520,9 @@ describe("P2TR watchtower migrations apply to PostgreSQL", () => {
         const upgraded = await runP2TRWatchtowerMigrations(pool, migrations)
         assert.deepEqual(
           upgraded.applied.map(({ version }) => version),
-          [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+          migrations.slice(4).map(({ version }) => version)
         )
-        assert.equal(upgraded.current.length, 17)
+        assert.equal(upgraded.current.length, migrations.length)
 
         const columns = await client.query<{ column_name: string }>(
           `SELECT column_name

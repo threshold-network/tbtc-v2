@@ -20,6 +20,7 @@ import {
   P2TRSignatureFraudChallengeOutboxPage,
   P2TRSignatureFraudChallengeOutboxPageRequest,
   P2TRSignatureFraudChallengeOutboxRecord,
+  P2TRSignatureFraudChallengeOutboxStatus,
   P2TRSignatureFraudChallengeOutboxStore,
   P2TRSignatureFraudIndependentNonceReleaseResolution,
   P2TRSignatureFraudIndependentSignerBoundaryResolution,
@@ -82,12 +83,13 @@ const hexByteLength = (value: Hex | string): number => {
  * second or late invalidation, exactly as the `provenance_invalidation_id
  * IS NULL AND status NOT IN (...)` predicate would behave against Postgres.
  */
-const INVALIDATED_PROVENANCE_EXCLUDED_STATUSES = [
-  "cancelled-before-broadcast",
-  "cancelled-honest-spend",
-  "cancelled-reorg",
-  "cancelled-provenance-invalidated",
-] as const
+const INVALIDATED_PROVENANCE_EXCLUDED_STATUSES: readonly P2TRSignatureFraudChallengeOutboxStatus[] =
+  [
+    "cancelled-before-broadcast",
+    "cancelled-honest-spend",
+    "cancelled-reorg",
+    "cancelled-provenance-invalidated",
+  ]
 
 export const normalizeOwner = (value: string): string => {
   const normalized = value.trim()

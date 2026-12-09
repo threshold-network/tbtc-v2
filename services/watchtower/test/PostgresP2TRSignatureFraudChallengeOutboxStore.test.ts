@@ -5141,6 +5141,7 @@ type EscapedCaptureRequest = {
 type EscapedCaptureOutcome = {
   results: string[]
   alertCodes: string[]
+  transactionTypes: number[]
   envelopes: Array<{
     transactionHash: string
     chainID: number
@@ -8795,6 +8796,7 @@ postgresTest(
       )[0]
 
       const retiredBoundary = {
+        signerInvocationID: boundaryInvocationID(1_300),
         startedAtUnixMs: 1_300,
         preparationAttempts: invalidated.preparationAttempts,
         nonceReservationID: invalidated.reservedNonce!.reservationID.toString(),
@@ -8818,6 +8820,7 @@ postgresTest(
           ...invalidated,
           version: invalidated.version + 1,
           activeSignerInvocationStartedAtUnixMs: undefined,
+          activeSignerInvocationID: undefined,
           updatedAtUnixMs: 2_400,
         },
         retiredBoundary,
@@ -8852,6 +8855,7 @@ postgresTest(
       await commit(database.client)
 
       const retiredBoundary = {
+        signerInvocationID: boundaryInvocationID(1_300),
         startedAtUnixMs: 1_300,
         preparationAttempts: invalidated.preparationAttempts,
         nonceReservationID: invalidated.reservedNonce!.reservationID.toString(),
@@ -8884,6 +8888,7 @@ postgresTest(
               ...invalidated,
               version: invalidated.version + 1,
               activeSignerInvocationStartedAtUnixMs: undefined,
+              activeSignerInvocationID: undefined,
               updatedAtUnixMs: 2_400,
             },
             retiredBoundary,
