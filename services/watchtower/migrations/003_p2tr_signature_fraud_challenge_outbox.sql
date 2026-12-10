@@ -1463,7 +1463,18 @@ CREATE TABLE p2tr_signature_fraud_challenge_cancellation_evidence (
             AND bitcoin_cursor_block_height >= canonical_spend_block_height
             AND ethereum_cursor_block_number >= bridge_proof_block_number
             AND replacement_bitcoin_block_hash IS NULL
-            AND replacement_bitcoin_block_height IS NULL)
+            AND replacement_bitcoin_block_height IS NULL
+            -- An honest spend ends the series for good, so it must be a
+            -- Bridge proof of the candidate itself at the challenged input.
+            -- The outbox update guard binds the funding outpoint.
+            AND canonical_spend_tx_hash = prior_bitcoin_tx_hash
+            AND canonical_spend_input_index = prior_bitcoin_input_index
+            AND bridge_proof_type IN (
+                'deposit-sweep',
+                'moving-funds',
+                'moved-funds-sweep',
+                'redemption'
+            ))
         OR
         (evidence_kind = 'canonical-reorg'
             AND replacement_bitcoin_block_hash IS NOT NULL
@@ -1674,13 +1685,42 @@ CREATE TABLE p2tr_signature_fraud_challenge_provenance_incident_resolution (
 -- an incident for a record that carries ANY escape evidence. This mirrors the
 -- `hasPriorSignedState` predicate in the TypeScript uninvoked-completion path,
 -- and is enforced against the durable row rather than the caller's claim.
+--
+-- The row must also speak for its own incident: the incident's record and
+-- invalidation, a boundary-shaped kind, and that record's boundary, already
+-- cleared in the same transaction under the same reservation and attempt.
+-- Otherwise a row naming a clean record could retire another record's
+-- blocking incident.
 CREATE FUNCTION p2tr_signature_fraud_guard_provenance_incident_resolution()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
+    incident_record_id bytea;
+    incident_invalidation_id bytea;
+    incident_kind text;
     escaped boolean;
+    boundary_cleared boolean;
 BEGIN
+    SELECT incident.record_id,
+           incident.provenance_invalidation_id,
+           incident.incident_kind
+      INTO incident_record_id, incident_invalidation_id, incident_kind
+      FROM p2tr_signature_fraud_challenge_provenance_incident incident
+     WHERE incident.incident_id = NEW.incident_id
+     FOR SHARE;
+
+    IF incident_record_id IS NULL
+       OR incident_record_id <> NEW.record_id
+       OR incident_invalidation_id <> NEW.provenance_invalidation_id
+       OR incident_kind NOT IN (
+              'signer-boundary-active',
+              'reservation-intent-in-flight'
+          ) THEN
+        RAISE EXCEPTION
+            'provenance incident resolution must name its own boundary-shaped incident';
+    END IF;
+
     SELECT
         outbox.signer_invocation_started_at_unix_ms IS NOT NULL
         OR outbox.prepared_transaction_hash IS NOT NULL
@@ -1690,8 +1730,11 @@ BEGIN
                    outbox.record_state -> 'unexpectedSignedArtifacts'
                ),
                0
-           ) > 0
-      INTO escaped
+           ) > 0,
+        outbox.active_signer_invocation_started_at_unix_ms IS NULL
+        AND outbox.nonce_reservation_id = NEW.nonce_reservation_id
+        AND outbox.preparation_attempts = NEW.preparation_attempts
+      INTO escaped, boundary_cleared
       FROM p2tr_signature_fraud_challenge_outbox outbox
      WHERE outbox.record_id = NEW.record_id
      FOR SHARE;
@@ -1703,6 +1746,10 @@ BEGIN
     IF escaped THEN
         RAISE EXCEPTION
             'provenance incident resolution requires a boundary with no signer escape evidence';
+    END IF;
+    IF boundary_cleared IS NOT TRUE THEN
+        RAISE EXCEPTION
+            'provenance incident resolution must follow the clearing of its record''s own signer boundary';
     END IF;
     RETURN NEW;
 END
@@ -2808,6 +2855,11 @@ BEGIN
       AND generation = NEW.generation
     FOR SHARE;
 
+    -- A row naming another record or generation finds no alert, and a NULL
+    -- code would slip past the NOT IN whitelist below.
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'critical alert resolution must name its alert''s own record and generation';
+    END IF;
     IF alert_code NOT IN (
         'late-signed-artifact-captured',
         'signed-state-quarantined'
@@ -4531,7 +4583,12 @@ BEGIN
                OR ce.bitcoin_cursor_block_hash = NEW.bitcoin_cursor_block_hash)
           AND ce.ethereum_cursor_block_number >= NEW.ethereum_lifecycle_block_number
           AND (ce.ethereum_cursor_block_number > NEW.ethereum_lifecycle_block_number
-               OR ce.ethereum_cursor_block_hash = NEW.ethereum_lifecycle_block_hash);
+               OR ce.ethereum_cursor_block_hash = NEW.ethereum_lifecycle_block_hash)
+          -- An honest spend must prove the challenged input's own funding
+          -- outpoint, not another UTXO of the same wallet.
+          AND (ce.evidence_kind <> 'honest-spend'
+               OR (ce.conflicting_outpoint_tx_hash = NEW.canonical_funding_txid
+                   AND ce.conflicting_outpoint_index = NEW.canonical_funding_vout));
 
         SELECT count(DISTINCT independence_domain_id) INTO attestation_count
         FROM p2tr_signature_fraud_challenge_cancellation_attestation
@@ -5049,6 +5106,11 @@ BEGIN
 
     UPDATE p2tr_signature_fraud_challenge_outbox o
        SET provenance_invalidation_id = pi.provenance_invalidation_id,
+           -- No row leaves rotation 'quarantined', and the quarantine link is
+           -- valid only on a 'quarantined' row. The quarantine itself stays in
+           -- its append-only journal, and a recorded signer invocation has
+           -- already raised the blocking incident above.
+           signer_quarantine_id = NULL,
            status = CASE
                WHEN o.status IN (
                    'accepted-own',

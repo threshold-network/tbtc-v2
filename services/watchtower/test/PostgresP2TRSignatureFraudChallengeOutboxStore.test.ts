@@ -17,16 +17,25 @@ import {
   computeP2TRSignatureFraudSubmissionIntentID,
   getP2TRSignatureFraudPreparedTransactionType,
   recoverP2TRSignatureFraudSignedTransactionEnvelope,
+  type P2TRSignatureFraudChallengeTransactionPreparer,
 } from "@keep-network/tbtc-v2.ts"
 
 import {
+  P2TRSignatureFraudCancellationEvidenceVerifier,
+  P2TRSignatureFraudCanonicalCancellationEvidenceWithoutHash,
   P2TRSignatureFraudCanonicalProvenanceInvalidationEvidence,
+  P2TRSignatureFraudCanonicalResolutionEvidenceVerifier,
+  P2TRSignatureFraudChallengeOutboxDispatcher,
   P2TRSignatureFraudChallengeOutboxEligibilitySnapshot,
+  P2TRSignatureFraudChallengeOutboxReconciler,
   P2TRSignatureFraudChallengeOutboxRecord,
   P2TRSignatureFraudIndependentSignerBoundaryResolution,
   P2TRSignatureFraudNonceReleaseRequest,
+  P2TRSignatureFraudPreBroadcastRechecker,
+  P2TRSignatureFraudRawTransactionBroadcaster,
   P2TRSignatureFraudSignerQuarantine,
   P2TRSignatureFraudUnexpectedSignedArtifact,
+  computeP2TRSignatureFraudCancellationEvidenceHash,
   computeP2TRSignatureFraudCanonicalCandidateDigest,
   computeP2TRSignatureFraudCanonicalEventSetHash,
   computeP2TRSignatureFraudCanonicalProvenanceFingerprint,
@@ -1993,6 +2002,169 @@ postgresTest(
     await secondClient.end()
     const durable = await database.store.get(record.recordID)
     assert.equal(durable?.updatedAtUnixMs, 1_001)
+    await database.client.end()
+  }
+)
+
+type HonestSpendEvidenceWithoutHash = Extract<
+  P2TRSignatureFraudCanonicalCancellationEvidenceWithoutHash,
+  { kind: "honest-spend" }
+>
+
+function honestSpendCancellation(
+  record: P2TRSignatureFraudChallengeOutboxRecord,
+  change = (
+    evidence: HonestSpendEvidenceWithoutHash
+  ): HonestSpendEvidenceWithoutHash => evidence
+): P2TRSignatureFraudChallengeOutboxRecord {
+  const checkpoint = record.evidenceCheckpoint
+  const candidate = {
+    txid: checkpoint.bitcoinTxHash,
+    wtxid: checkpoint.bitcoinWitnessTxHash,
+    inputIndex: checkpoint.bitcoinInputIndex,
+    blockHash: checkpoint.bitcoinBlockHash,
+    blockHeight: checkpoint.bitcoinBlockHeight,
+  }
+  const withoutHash = change({
+    kind: "honest-spend",
+    originalCandidate: candidate,
+    canonicalCursor: {
+      bitcoinBlockHash: checkpoint.bitcoinCursorBlockHash,
+      bitcoinBlockHeight: checkpoint.bitcoinCursorBlockHeight,
+      ethereumBlockHash: checkpoint.ethereumLifecycleBlockHash,
+      ethereumBlockNumber: checkpoint.ethereumLifecycleBlockNumber,
+    },
+    agreement: {
+      primaryTrustDomainID: "recheck.test",
+      corroboratingTrustDomainID: "cancellation.test",
+      primaryIndependenceDomainID: "recheck-infra.test",
+      corroboratingIndependenceDomainID: "cancellation-infra.test",
+      primaryAttestation: "0x11",
+      corroboratingAttestation: "0x22",
+      checkedAtUnixMs: 1_001,
+    },
+    conflictingOutpoint: {
+      txid: record.canonicalProvenance.fundingTxid,
+      vout: record.canonicalProvenance.fundingVout,
+    },
+    canonicalSpend: candidate,
+    bridgeProofReceipt: {
+      transactionHash: `0x${"38".repeat(32)}`,
+      blockHash: checkpoint.ethereumLifecycleBlockHash,
+      blockNumber: checkpoint.ethereumLifecycleBlockNumber,
+      logIndex: 1,
+      proofType: "deposit-sweep",
+    },
+  })
+  return {
+    ...record,
+    version: record.version + 1,
+    status: "cancelled-honest-spend",
+    cancellationEvidence: {
+      ...withoutHash,
+      evidenceHash:
+        computeP2TRSignatureFraudCancellationEvidenceHash(withoutHash),
+    },
+    lastPreBroadcastRecheckAtUnixMs: 1_001,
+    lastPreBroadcastRecheckStatus: "cancelled-honest-spend",
+    updatedAtUnixMs: 1_001,
+    lastError: "canonical proof now identifies an honest spend",
+  }
+}
+
+postgresTest(
+  "accepts honest-spend cancellation only for the challenged input's own proof",
+  async () => {
+    const database = await createTestDatabase()
+    const cases: Array<{
+      seed: number
+      change?: (
+        evidence: HonestSpendEvidenceWithoutHash
+      ) => HonestSpendEvidenceWithoutHash
+      error?: RegExp
+    }> = [
+      { seed: 71 },
+      {
+        seed: 72,
+        change: (evidence) => ({
+          ...evidence,
+          conflictingOutpoint: { txid: `0x${"ee".repeat(32)}`, vout: 9 },
+        }),
+        error:
+          /cancellation lacks matching independently attested canonical evidence/,
+      },
+      {
+        seed: 73,
+        change: (evidence) => ({
+          ...evidence,
+          canonicalSpend: {
+            ...evidence.canonicalSpend,
+            txid: `0x${"ef".repeat(32)}`,
+            wtxid: `0x${"f0".repeat(32)}`,
+          },
+        }),
+        error: /violates check constraint/,
+      },
+      {
+        seed: 74,
+        change: (evidence) => ({
+          ...evidence,
+          canonicalSpend: {
+            ...evidence.canonicalSpend,
+            inputIndex: evidence.canonicalSpend.inputIndex + 5,
+          },
+        }),
+        error: /violates check constraint/,
+      },
+      {
+        seed: 75,
+        change: (evidence) => ({
+          ...evidence,
+          bridgeProofReceipt: {
+            ...evidence.bridgeProofReceipt,
+            proofType: "not-a-bridge-proof",
+          },
+        }),
+        error: /violates check constraint/,
+      },
+    ]
+
+    for (const { seed, change, error } of cases) {
+      const record = outboxRecord(seed)
+      await insertRecord(database, record)
+      const cancelled = honestSpendCancellation(record, change)
+      await begin(database.client)
+      if (error === undefined) {
+        assert.equal(
+          await database.store.compareAndSwap(
+            record.recordID,
+            record.version,
+            cancelled
+          ),
+          true
+        )
+        await commit(database.client)
+        assert.equal(
+          (await database.store.get(record.recordID))?.status,
+          "cancelled-honest-spend"
+        )
+      } else {
+        await assert.rejects(
+          database.store.compareAndSwap(
+            record.recordID,
+            record.version,
+            cancelled
+          ),
+          error,
+          `seed ${seed}`
+        )
+        await database.client.query("ROLLBACK")
+        assert.equal(
+          (await database.store.get(record.recordID))?.status,
+          "queued"
+        )
+      }
+    }
     await database.client.end()
   }
 )
@@ -4838,6 +5010,102 @@ postgresTest(
 )
 
 postgresTest(
+  "refuses an incident resolution that names a record other than its incident's",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const { initial: escapedRecord } = await orphanedSignerBoundary(
+        database,
+        65
+      )
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(escapedRecord)
+      )
+      await commit(database.client)
+      // The worker observed the signer return, so the record now carries
+      // escape evidence and its incident must stay blocking.
+      await begin(database.client)
+      await forceDurableReconciliation(database, escapedRecord.recordID)
+      await commit(database.client)
+
+      const cleanRecord = outboxRecord(66)
+      await insertRecord(database, cleanRecord)
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(cleanRecord)
+      )
+      await commit(database.client)
+      assert.equal(await blockingProvenanceIncidents(database), 1)
+
+      await assert.rejects(
+        database.client.query(
+          `INSERT INTO p2tr_signature_fraud_challenge_provenance_incident_resolution (
+              incident_id, record_id, provenance_invalidation_id,
+              boundary_started_at_unix_ms, preparation_attempts,
+              nonce_reservation_id, resolution_digest, resolved_at_unix_ms
+           )
+           SELECT incident.incident_id, named.record_id,
+                  named.provenance_invalidation_id, 1, 0,
+                  decode(repeat('11', 32), 'hex'),
+                  decode(repeat('22', 32), 'hex'), 4000
+             FROM p2tr_signature_fraud_challenge_provenance_incident incident
+             JOIN p2tr_signature_fraud_challenge_outbox named
+               ON named.record_id = decode($2, 'hex')
+            WHERE incident.record_id = decode($1, 'hex')`,
+          [escapedRecord.recordID.slice(2), cleanRecord.recordID.slice(2)]
+        ),
+        /must name its own boundary-shaped incident/
+      )
+      assert.equal(await blockingProvenanceIncidents(database), 1)
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "refuses an incident resolution while its record's signer boundary is still active",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const { initial } = await orphanedSignerBoundary(database, 67)
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(initial)
+      )
+      await commit(database.client)
+      assert.equal(await blockingProvenanceIncidents(database), 1)
+
+      // The incident's own record, invalidation, reservation and attempt, but
+      // the boundary has not been cleared by the swap that must precede it.
+      await assert.rejects(
+        database.client.query(
+          `INSERT INTO p2tr_signature_fraud_challenge_provenance_incident_resolution (
+              incident_id, record_id, provenance_invalidation_id,
+              boundary_started_at_unix_ms, preparation_attempts,
+              nonce_reservation_id, resolution_digest, resolved_at_unix_ms
+           )
+           SELECT incident.incident_id, incident.record_id,
+                  incident.provenance_invalidation_id, 1300,
+                  outbox.preparation_attempts, outbox.nonce_reservation_id,
+                  decode(repeat('22', 32), 'hex'), 2400
+             FROM p2tr_signature_fraud_challenge_provenance_incident incident
+             JOIN p2tr_signature_fraud_challenge_outbox outbox
+               ON outbox.record_id = incident.record_id
+            WHERE incident.record_id = decode($1, 'hex')`,
+          [initial.recordID.slice(2)]
+        ),
+        /must follow the clearing of its record's own signer boundary/
+      )
+      assert.equal(await blockingProvenanceIncidents(database), 1)
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
   "excludes a genuinely inactive unsigned preparation from provenance incidents",
   async () => {
     const database = await createTestDatabase()
@@ -4956,6 +5224,476 @@ postgresTest(
     )
     await database.client.query("ROLLBACK")
     await database.client.end()
+  }
+)
+
+async function storedProvenanceInvalidationID(
+  database: TestDatabase,
+  recordID: string
+): Promise<string | null> {
+  const result = await database.client.query<{ id: string | null }>(
+    `SELECT '0x' || encode(provenance_invalidation_id, 'hex') AS id
+       FROM p2tr_signature_fraud_challenge_outbox
+      WHERE record_id = decode($1, 'hex')`,
+    [recordID.slice(2)]
+  )
+  return result.rows[0]?.id ?? null
+}
+
+postgresTest(
+  "keeps a manifest rotation's invalidation link through an adapter swap",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const { initial } = await orphanedSignerBoundary(database, 57)
+      await rotateActivationManifest(database, `0x${"f5".repeat(32)}`)
+      const rotationLink = await storedProvenanceInvalidationID(
+        database,
+        initial.recordID
+      )
+      const durable = (await database.store.get(initial.recordID))!
+      // The hydrated evidence hash is derived in TypeScript; the rotation's
+      // link is derived in SQL, so the two differ by construction.
+      assert.notEqual(rotationLink, null)
+      assert.notEqual(
+        durable.provenanceInvalidationEvidence?.evidenceHash.toLowerCase(),
+        rotationLink
+      )
+
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          durable.recordID,
+          durable.version,
+          // The rotation trigger stamps wall-clock time, so keep the swap
+          // monotonic and let only the link decide the outcome.
+          reconciliationTransition(durable, durable.updatedAtUnixMs + 1_000)
+        ),
+        true
+      )
+      await commit(database.client)
+
+      assert.equal(
+        (await database.store.get(initial.recordID))?.status,
+        "provenance-invalidated-awaiting-reconciliation"
+      )
+      assert.equal(
+        await storedProvenanceInvalidationID(database, initial.recordID),
+        rotationLink
+      )
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "captures escaped signed bytes on a record a manifest rotation invalidated",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const { initial, boundary } = await orphanedSignerBoundary(database, 58)
+      await rotateActivationManifest(database, `0x${"f6".repeat(32)}`)
+      const rotationLink = await storedProvenanceInvalidationID(
+        database,
+        initial.recordID
+      )
+      const durable = (await database.store.get(initial.recordID))!
+
+      const captured = await createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      ).captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        await escapedCaptureArtifact(boundary, {
+          capturedAtUnixMs: durable.updatedAtUnixMs + 1_000,
+        })
+      )
+
+      assert.equal(
+        captured.status,
+        "provenance-invalidated-awaiting-reconciliation"
+      )
+      assert.equal(captured.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(captured.unexpectedSignedArtifacts?.length, 1)
+      const incidents = await database.client.query<{
+        kind: string
+        link: string
+      }>(
+        `SELECT incident_kind AS kind,
+                '0x' || encode(provenance_invalidation_id, 'hex') AS link
+           FROM p2tr_signature_fraud_challenge_provenance_incident
+          WHERE record_id = decode($1, 'hex')
+          ORDER BY incident_kind`,
+        [initial.recordID.slice(2)]
+      )
+      assert.deepEqual(incidents.rows, [
+        { kind: "signed-envelope-escaped", link: rotationLink },
+        { kind: "signer-boundary-active", link: rotationLink },
+      ])
+      assert.equal(
+        await storedProvenanceInvalidationID(database, initial.recordID),
+        rotationLink
+      )
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "resolves an orphaned signer boundary on a record a manifest rotation invalidated",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const { initial } = await orphanedSignerBoundary(database, 59)
+      await rotateActivationManifest(database, `0x${"f7".repeat(32)}`)
+      const rotationLink = await storedProvenanceInvalidationID(
+        database,
+        initial.recordID
+      )
+      const durable = (await database.store.get(initial.recordID))!
+
+      await begin(database.client)
+      assert.equal(
+        await database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(durable)
+        ),
+        "acknowledged"
+      )
+      await commit(database.client)
+
+      const resolved = await database.store.get(initial.recordID)
+      assert.equal(resolved?.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(
+        await storedProvenanceInvalidationID(database, initial.recordID),
+        rotationLink
+      )
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "rotates the manifest over a record quarantined after its signer was invoked",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const initial = outboxRecord(68)
+      await insertRecord(database, initial)
+      const reserved = await advanceToReservation(database, initial)
+      const boundary = activeInitialSignerBoundary(reserved)
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          reserved.recordID,
+          reserved.version,
+          boundary
+        ),
+        true
+      )
+      await commit(database.client)
+      // The shape a signer failure after invocation persists: quarantined,
+      // invocation recorded, marker cleared, quarantine linked.
+      const failed: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...boundary,
+        status: "quarantined",
+        version: boundary.version + 1,
+        preparationLease: undefined,
+        preparationResumeStatus: undefined,
+        activeSignerInvocationStartedAtUnixMs: undefined,
+        signerInvocationStartedAtUnixMs: 1_300,
+        signerQuarantines: [
+          {
+            laneID: LANE_ID,
+            signerIdentity: SIGNER_IDENTITY,
+            expectedSender: WALLET.address,
+            expectedNonce: 7,
+            reservationID:
+              boundary.reservedNonce!.reservationID.toPrefixedString(),
+            reasonCode: "ambiguous-signer-invocation",
+            quarantinedAtUnixMs: 1_400,
+            reason: "signer call failed after invocation",
+            detailsDigest: `0x${"f2".repeat(32)}`,
+          },
+        ],
+        updatedAtUnixMs: 1_400,
+        lastError: "signer call failed after invocation",
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          boundary.recordID,
+          boundary.version,
+          failed
+        ),
+        true
+      )
+      await commit(database.client)
+
+      await rotateActivationManifest(database, `0x${"f4".repeat(32)}`)
+
+      const rotated = await database.client.query<{
+        sequence: string
+        status: string
+        linked: boolean
+        quarantines: string
+        incident: string | null
+      }>(
+        `SELECT m.activation_sequence::text AS sequence,
+                o.status,
+                o.signer_quarantine_id IS NOT NULL AS linked,
+                (SELECT count(*)::text
+                   FROM p2tr_signature_fraud_challenge_signer_quarantine sq
+                  WHERE sq.record_id = o.record_id) AS quarantines,
+                (SELECT incident_kind
+                   FROM p2tr_signature_fraud_challenge_provenance_incident pii
+                  WHERE pii.record_id = o.record_id
+                    AND pii.provenance_invalidation_id =
+                          o.provenance_invalidation_id) AS incident
+           FROM p2tr_signature_fraud_challenge_outbox o
+          CROSS JOIN p2tr_watchtower_activation_manifest m`
+      )
+      assert.deepEqual(rotated.rows, [
+        {
+          sequence: "2",
+          status: "provenance-invalidated-awaiting-reconciliation",
+          linked: false,
+          quarantines: "1",
+          incident: "signer-boundary-active",
+        },
+      ])
+      const durable = await database.store.get(initial.recordID)
+      assert.equal(
+        durable?.status,
+        "provenance-invalidated-awaiting-reconciliation"
+      )
+      assert.equal(durable?.signerQuarantines?.length, 1)
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "refuses an alert resolution that names a record other than its alert's",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      // A record whose expected-lane late artifact is covered by an exact,
+      // independently attested nonce disposition.
+      const disposed = outboxRecord(69)
+      await insertRecord(database, disposed)
+      const reserved = await advanceToReservation(database, disposed)
+      const boundary: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...reserved,
+        version: reserved.version + 1,
+        updatedAtUnixMs: 1_300,
+        signerInvocationStartedAtUnixMs: 1_300,
+        activeSignerInvocationStartedAtUnixMs: 1_300,
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          reserved.recordID,
+          reserved.version,
+          boundary
+        ),
+        true
+      )
+      await commit(database.client)
+      const expired: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...boundary,
+        status: "quarantined",
+        version: boundary.version + 1,
+        preparationLease: undefined,
+        signerQuarantines: [
+          {
+            laneID: LANE_ID,
+            signerIdentity: SIGNER_IDENTITY,
+            expectedSender: WALLET.address,
+            expectedNonce: 7,
+            reservationID:
+              boundary.reservedNonce!.reservationID.toPrefixedString(),
+            reasonCode: "ambiguous-signer-invocation",
+            quarantinedAtUnixMs: 40_001,
+            reason: "lease expired after the signer boundary",
+            detailsDigest: `0x${"f1".repeat(32)}`,
+          },
+        ],
+        updatedAtUnixMs: 40_001,
+        lastError: "lease expired after the signer boundary",
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          boundary.recordID,
+          boundary.version,
+          expired
+        ),
+        true
+      )
+      await commit(database.client)
+      const rawTransaction = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: disposed.intent.routerAddress,
+        data: disposed.intent.calldata,
+        value: disposed.intent.value,
+        nonce: 7,
+        gasLimit: 100_000,
+        maxFeePerGas: 100,
+        maxPriorityFeePerGas: 10,
+      })
+      const transactionHash = utils.keccak256(rawTransaction)
+      await createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(disposed)
+      ).captureEscapedSignedArtifact(
+        disposed.recordID,
+        disposed.canonicalProvenance.provenanceFingerprint,
+        {
+          expectedReservationID:
+            boundary.reservedNonce!.reservationID.toPrefixedString(),
+          capturedAtUnixMs: 40_002,
+          reason: "signer returned after its preparation lease expired",
+          preparedTransaction: {
+            intentID: disposed.intent.intentID,
+            rawTransaction,
+            transactionHash: Hex.from(transactionHash),
+            sender: WALLET.address,
+            nonce: 7,
+          },
+        }
+      )
+      const dispositionID = "d9".repeat(32)
+      const evidenceDigest = "e5".repeat(32)
+      await begin(database.client)
+      await database.client.query(
+        `INSERT INTO p2tr_signature_fraud_challenge_nonce_disposition (
+            nonce_disposition_id, record_id, generation, nonce_reservation_id,
+            chain_id, signer_lane_id, signer_identity, sender,
+            transaction_nonce, disposition_kind, transaction_hash,
+            transaction_block_hash, transaction_block_number,
+            finalized_through_block_hash, finalized_through_block_number,
+            sender_account_nonce_at_finality, router_challenge_present,
+            evidence_digest, verified_at_unix_ms
+         ) VALUES (
+            decode($1, 'hex'), decode($2, 'hex'), 0, decode($3, 'hex'),
+            $4, $5, $6, decode($7, 'hex'), 7, 'finalized-nonce-consumed',
+            decode($8, 'hex'), decode(repeat('c1', 32), 'hex'), 600,
+            decode(repeat('c2', 32), 'hex'), 700, 8, false,
+            decode($9, 'hex'), 41000
+         )`,
+        [
+          dispositionID,
+          disposed.recordID.slice(2),
+          boundary.reservedNonce!.reservationID.toPrefixedString().slice(2),
+          CHAIN_ID,
+          LANE_ID,
+          SIGNER_IDENTITY,
+          WALLET.address.slice(2).toLowerCase(),
+          transactionHash.slice(2),
+          evidenceDigest,
+        ]
+      )
+      for (const [trust, independence, attestation] of [
+        ["trust-a", "independence-a", "aa"],
+        ["trust-b", "independence-b", "bb"],
+      ]) {
+        await database.client.query(
+          `INSERT INTO p2tr_signature_fraud_challenge_nonce_disposition_attestation (
+              nonce_disposition_id, trust_domain_id, independence_domain_id,
+              evidence_digest, finalized_through_block_hash,
+              finalized_through_block_number, attestation, attested_at_unix_ms
+           ) VALUES (
+              decode($1, 'hex'), $2, $3, decode($4, 'hex'),
+              decode(repeat('c2', 32), 'hex'), 700, decode($5, 'hex'), 41000
+           )`,
+          [dispositionID, trust, independence, evidenceDigest, attestation]
+        )
+      }
+      await database.client.query(
+        `UPDATE p2tr_signature_fraud_challenge_outbox
+            SET status = 'terminal-nonce-consumed',
+                nonce_disposition_id = decode($2, 'hex'),
+                lane_released_at_unix_ms = updated_at_unix_ms + 1,
+                signer_quarantine_id = NULL,
+                version = version + 1,
+                updated_at_unix_ms = updated_at_unix_ms + 1,
+                record_state = record_state || jsonb_build_object(
+                  'status', 'terminal-nonce-consumed',
+                  'version', version + 1,
+                  'updatedAtUnixMs', updated_at_unix_ms + 1)
+          WHERE record_id = decode($1, 'hex')`,
+        [disposed.recordID.slice(2), dispositionID]
+      )
+      await commit(database.client)
+
+      // An unrelated record whose alert code admits no resolution at all.
+      const blocked = outboxRecord(70)
+      await insertRecord(database, blocked)
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(blocked)
+      )
+      await database.client.query(
+        `INSERT INTO p2tr_signature_fraud_challenge_provenance_incident (
+            incident_id, record_id, provenance_invalidation_id, incident_kind,
+            details_digest, activation_blocking, created_at_unix_ms)
+         SELECT decode(repeat('ab', 32), 'hex'), record_id,
+                provenance_invalidation_id, 'terminal-chain-effect',
+                decode(repeat('ac', 32), 'hex'), true, 2000
+           FROM p2tr_signature_fraud_challenge_outbox
+          WHERE record_id = decode($1, 'hex')`,
+        [blocked.recordID.slice(2)]
+      )
+      await database.client.query(
+        `INSERT INTO p2tr_signature_fraud_challenge_critical_alert (
+            alert_id, series_id, record_id, generation, code, details_digest,
+            created_at_unix_ms, activation_blocking)
+         SELECT decode(repeat('ad', 32), 'hex'), series_id, record_id, 0,
+                'provenance-reconciliation-incident',
+                decode(repeat('ae', 32), 'hex'), 2000, true
+           FROM p2tr_signature_fraud_challenge_outbox
+          WHERE record_id = decode($1, 'hex')`,
+        [blocked.recordID.slice(2)]
+      )
+      await commit(database.client)
+
+      const resolve = (namedRecordID: string) =>
+        database.client.query(
+          `INSERT INTO p2tr_signature_fraud_challenge_critical_alert_resolution (
+              alert_id, record_id, generation, nonce_disposition_id,
+              resolution_digest, resolved_at_unix_ms)
+           VALUES (
+              decode(repeat('ad', 32), 'hex'), decode($1, 'hex'), 0,
+              decode($2, 'hex'),
+              sha256(decode(repeat('ad', 32), 'hex') || decode($2, 'hex')
+                     || decode($3, 'hex')),
+              42000)`,
+          [namedRecordID.slice(2), dispositionID, evidenceDigest]
+        )
+      await assert.rejects(
+        resolve(blocked.recordID),
+        /only an expected-lane signed-state alert can be resolved/
+      )
+      // Naming the disposed record satisfies every disposition check, so only
+      // the alert's own record binding can refuse it.
+      await assert.rejects(
+        resolve(disposed.recordID),
+        /must name its alert's own record and generation/
+      )
+      const resolutions = await database.client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM p2tr_signature_fraud_challenge_critical_alert_resolution`
+      )
+      assert.equal(resolutions.rows[0].count, "0")
+    } finally {
+      await database.client.end()
+    }
   }
 )
 
@@ -5833,6 +6571,192 @@ postgresTest(
         (await database.store.get(initial.recordID))?.status,
         "quarantined"
       )
+    } finally {
+      await database.client.end()
+    }
+  }
+)
+
+/**
+ * A dispatcher whose external collaborators all refuse, so lease recovery
+ * can only succeed as a pure database transition.
+ */
+function leaseRecoveryOnlyDispatcher(
+  store: PostgresP2TRSignatureFraudChallengeOutboxStore,
+  now: () => number,
+  externalCalls: string[]
+): P2TRSignatureFraudChallengeOutboxDispatcher {
+  const refuse = (operation: string) => async (): Promise<never> => {
+    externalCalls.push(operation)
+    throw new Error(`Lease recovery must not ${operation}`)
+  }
+  const preparer: P2TRSignatureFraudChallengeTransactionPreparer = {
+    laneID: LANE_ID,
+    signerIdentity: SIGNER_IDENTITY,
+    transactionSender: WALLET.address,
+    reserveSignatureFraudChallengeNonce: refuse("reserve a nonce"),
+    releaseSignatureFraudChallengeNonce: refuse("release a nonce"),
+    prepareSignatureFraudChallengeTransaction: refuse("sign"),
+    prepareSignatureFraudChallengeReplacementTransaction:
+      refuse("sign a replacement"),
+    tombstoneSignatureFraudSignerInvocation: refuse(
+      "tombstone a signer invocation"
+    ),
+  }
+  const broadcaster: P2TRSignatureFraudRawTransactionBroadcaster = {
+    submissionTrustDomainID: "submission.test",
+    submissionIndependenceDomainID: "submission-infra.test",
+    providerIdentity: {},
+    broadcastRawTransaction: refuse("broadcast"),
+  }
+  const rechecker: P2TRSignatureFraudPreBroadcastRechecker = {
+    recheckTrustDomainID: "recheck.test",
+    recheckIndependenceDomainID: "recheck-infra.test",
+    providerIdentity: {},
+    recheckSignatureFraudChallengeBeforeBroadcast: refuse("recheck"),
+  }
+  const cancellationVerifier: P2TRSignatureFraudCancellationEvidenceVerifier = {
+    cancellationVerificationTrustDomainID: "cancellation.test",
+    cancellationVerificationIndependenceDomainID: "cancellation-infra.test",
+    providerIdentity: {},
+    verifySignatureFraudCancellationEvidence: refuse("verify a cancellation"),
+  }
+  const reconciler: P2TRSignatureFraudChallengeOutboxReconciler = {
+    reconciliationTrustDomainID: "reconciliation.test",
+    reconciliationIndependenceDomainID: "reconciliation-infra.test",
+    providerIdentity: {},
+    finalityConfirmationBlocks: 12,
+    canonicalSubmissionSelectors: [
+      { variant: "router-process", selector: "0xf1f87d85" },
+      { variant: "router-direct", selector: "0xa1c114f9" },
+    ],
+    reconcileSignatureFraudChallengeOutbox: refuse("reconcile"),
+  }
+  const canonicalVerifier: P2TRSignatureFraudCanonicalResolutionEvidenceVerifier =
+    {
+      canonicalVerificationTrustDomainID: "canonical.test",
+      canonicalVerificationIndependenceDomainID: "canonical-infra.test",
+      providerIdentity: {},
+      verifySignatureFraudCanonicalResolutionEvidence: refuse(
+        "verify a resolution"
+      ),
+    }
+  return new P2TRSignatureFraudChallengeOutboxDispatcher(
+    store,
+    preparer,
+    broadcaster,
+    rechecker,
+    cancellationVerifier,
+    reconciler,
+    canonicalVerifier,
+    {
+      irreversibleBoundaryAuthorizer: {
+        authorizeP2TRSignatureFraudIrreversibleBoundary: refuse(
+          "authorize a signer boundary"
+        ),
+        assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization:
+          () => {
+            externalCalls.push("consume a signer authorization")
+            throw new Error(
+              "Lease recovery must not consume a signer authorization"
+            )
+          },
+      },
+      now,
+    }
+  )
+}
+
+postgresTest(
+  "quarantines an expired preparation whose full-size signed bytes were captured",
+  async () => {
+    const database = await createTestDatabase()
+    try {
+      const initial = outboxRecord(191)
+      await insertRecord(database, initial)
+      const reserved = await advanceToReservation(database, initial)
+      const boundary = signerBoundaryRecord(reserved)
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          reserved.recordID,
+          reserved.version,
+          boundary
+        ),
+        true
+      )
+      await commit(database.client)
+
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      )
+      // The state a completion that lost its swap leaves behind: valid
+      // expected-lane bytes journaled, the marker cleared, the claim kept.
+      const captured = await managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        await escapedCaptureArtifact(boundary, { capturedAtUnixMs: 2_100 })
+      )
+      assert.equal(captured.status, "preparing")
+      assert.notEqual(captured.preparationLease, undefined)
+      assert.equal(captured.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(captured.signerQuarantines, undefined)
+
+      const externalCalls: string[] = []
+      await leaseRecoveryOnlyDispatcher(
+        managed,
+        () => 20_000,
+        externalCalls
+      ).recoverExpiredPreparationLeases()
+
+      const recovered = await managed.get(initial.recordID)
+      assert.equal(recovered?.status, "quarantined")
+      assert.equal(recovered?.preparationLease, undefined)
+      assert.equal(recovered?.reservedNonce?.nonce, 7)
+      assert.equal(recovered?.voidedNonceReservations, undefined)
+      assert.equal(
+        recovered?.signerQuarantines?.at(-1)?.reasonCode,
+        "ambiguous-signer-invocation"
+      )
+      assert.equal(
+        recovered?.signerQuarantines?.at(-1)?.reservationID?.toLowerCase(),
+        reserved.reservedNonce!.reservationID.toPrefixedString().toLowerCase()
+      )
+      assert.deepEqual(externalCalls, [])
+      assert.equal(
+        await database.store.hasExpiredPreparationLeases(50_000),
+        false
+      )
+      const evidence = await database.client.query<{
+        voided: string
+        releases: string
+        alerts: string
+      }>(
+        `SELECT
+           (SELECT count(*)::text FROM p2tr_signature_fraud_challenge_nonce_guard
+             WHERE voided_before_sign_at_unix_ms IS NOT NULL) AS voided,
+           (SELECT count(*)::text FROM p2tr_signature_fraud_challenge_nonce_release_request) AS releases,
+           (SELECT count(*)::text FROM p2tr_signature_fraud_challenge_critical_alert
+             WHERE code = 'signed-state-quarantined') AS alerts`
+      )
+      assert.deepEqual(evidence.rows[0], {
+        voided: "0",
+        releases: "0",
+        alerts: "1",
+      })
+
+      // A later sweep, such as a fresh dispatcher's startup barrier, passes.
+      await leaseRecoveryOnlyDispatcher(
+        managed,
+        () => 30_000,
+        externalCalls
+      ).recoverExpiredPreparationLeases()
+      assert.equal(
+        (await managed.get(initial.recordID))?.version,
+        recovered?.version
+      )
+      assert.deepEqual(externalCalls, [])
     } finally {
       await database.client.end()
     }

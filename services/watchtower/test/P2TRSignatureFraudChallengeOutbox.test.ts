@@ -31,6 +31,7 @@ import {
   P2TRSignatureFraudChallengeOutboxDispatcher,
   P2TRSignatureFraudCancellationEvidenceVerifier,
   P2TRSignatureFraudCanonicalCancellationEvidence,
+  P2TRSignatureFraudCanonicalCancellationEvidenceWithoutHash,
   P2TRSignatureFraudCanonicalProvenanceBinding,
   P2TRSignatureFraudCanonicalProvenanceInvalidationEvidence,
   P2TRSignatureFraudCanonicalResolutionEvidenceVerifier,
@@ -1169,9 +1170,17 @@ const provenanceInvalidationEvidence = (
   }
 }
 
+type HonestSpendEvidenceWithoutHash = Extract<
+  P2TRSignatureFraudCanonicalCancellationEvidenceWithoutHash,
+  { kind: "honest-spend" }
+>
+
 const cancellationEvidence = (
   record: P2TRSignatureFraudChallengeOutboxRecord,
-  kind: "honest-spend" | "canonical-reorg"
+  kind: "honest-spend" | "canonical-reorg",
+  changeHonestSpend = (
+    evidence: HonestSpendEvidenceWithoutHash
+  ): HonestSpendEvidenceWithoutHash => evidence
 ): P2TRSignatureFraudCanonicalCancellationEvidence => {
   const common = {
     originalCandidate: {
@@ -1208,19 +1217,19 @@ const cancellationEvidence = (
             blockHeight: 130,
           },
         }
-      : {
+      : changeHonestSpend({
           ...common,
           kind,
           conflictingOutpoint: {
-            txid: `0x${"34".repeat(32)}`,
-            vout: 0,
+            txid: record.canonicalProvenance.fundingTxid,
+            vout: record.canonicalProvenance.fundingVout,
           },
           canonicalSpend: {
-            txid: `0x${"35".repeat(32)}`,
-            wtxid: `0x${"36".repeat(32)}`,
-            inputIndex: 0,
-            blockHash: `0x${"37".repeat(32)}`,
-            blockHeight: 125,
+            txid: record.evidenceCheckpoint.bitcoinTxHash,
+            wtxid: record.evidenceCheckpoint.bitcoinWitnessTxHash,
+            inputIndex: record.evidenceCheckpoint.bitcoinInputIndex,
+            blockHash: record.evidenceCheckpoint.bitcoinBlockHash,
+            blockHeight: record.evidenceCheckpoint.bitcoinBlockHeight,
           },
           bridgeProofReceipt: {
             transactionHash: `0x${"38".repeat(32)}`,
@@ -1229,7 +1238,7 @@ const cancellationEvidence = (
             logIndex: 1,
             proofType: "deposit-sweep",
           },
-        }
+        })
   return {
     ...withoutHash,
     evidenceHash:
@@ -3487,6 +3496,226 @@ test("does not let lease recovery steal an active signer boundary", async () => 
   assert.equal(result.activeSignerInvocationStartedAtUnixMs, undefined)
 })
 
+/**
+ * Fails the first signer completion of the chosen status with a retryable
+ * persistence error, either before anything commits or after the swap has
+ * committed and only its response is lost.
+ */
+class RetryableSignerCompletionFailureStore extends InMemoryOutboxStore {
+  failure?: "aborted-before-commit" | "lost-commit-response"
+  completionFailures = 0
+
+  override async compareAndSwap(
+    recordID: string,
+    expectedVersion: number,
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<boolean> {
+    const failure = this.failure
+    if (failure === undefined || next.status !== "prepared") {
+      return super.compareAndSwap(recordID, expectedVersion, next)
+    }
+    this.failure = undefined
+    this.completionFailures++
+    if (failure === "lost-commit-response") {
+      assert.equal(
+        await super.compareAndSwap(recordID, expectedVersion, next),
+        true
+      )
+    }
+    const error = new Error("could not serialize access")
+    this.retryablePersistenceErrors.add(error)
+    throw error
+  }
+}
+
+/** Lets a concurrent transition win the first signer completion swap. */
+class LostSignerCompletionStore extends InMemoryOutboxStore {
+  loseCompletionWithStatus?: P2TRSignatureFraudChallengeOutboxRecord["status"] =
+    "prepared"
+
+  override async compareAndSwap(
+    recordID: string,
+    expectedVersion: number,
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<boolean> {
+    if (
+      this.loseCompletionWithStatus !== undefined &&
+      next.status === this.loseCompletionWithStatus
+    ) {
+      this.loseCompletionWithStatus = undefined
+      return false
+    }
+    return super.compareAndSwap(recordID, expectedVersion, next)
+  }
+}
+
+for (const failure of [
+  "aborted-before-commit",
+  "lost-commit-response",
+] as const) {
+  test(`persists valid initial signed bytes after a retryable completion failure (${failure})`, async () => {
+    const store = new RetryableSignerCompletionFailureStore()
+    store.failure = failure
+    const record = await enqueue(store)
+    const preparer = new FixedPreparer()
+
+    const prepared = await dispatcher(store, preparer).prepare(
+      record.recordID,
+      "worker-a"
+    )
+
+    assert.equal(store.completionFailures, 1)
+    assert.equal(prepared.status, "prepared")
+    assert.equal(prepared.preparedTransactionVariants?.length, 1)
+    assert.equal(prepared.unexpectedSignedArtifacts, undefined)
+    assert.equal(prepared.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(preparer.calls, 1)
+    const durable = await store.get(record.recordID)
+    assert.equal(durable?.status, "prepared")
+    assert.equal(durable?.version, prepared.version)
+    assert.equal(
+      store.criticalAlerts.some(
+        ({ code }) => code === "late-signed-artifact-captured"
+      ),
+      false
+    )
+  })
+}
+
+test("quarantines an expired preparation whose valid signed bytes were journaled after a lost completion", async () => {
+  const store = new LostSignerCompletionStore()
+  const record = await enqueue(store)
+  const preparer = new FixedPreparer()
+  let now = 2_000
+  const outbox = dispatcher(
+    store,
+    preparer,
+    new RecordingBroadcaster(),
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => now
+  )
+
+  const captured = await outbox.prepare(record.recordID, "worker-a")
+  assert.equal(captured.status, "preparing")
+  assert.notEqual(captured.preparationLease, undefined)
+  assert.equal(captured.activeSignerInvocationStartedAtUnixMs, undefined)
+  assert.equal(captured.signerInvocationStartedAtUnixMs, 2_000)
+  assert.equal(captured.unexpectedSignedArtifacts?.length, 1)
+  assert.equal(captured.signerQuarantines, undefined)
+
+  now = 40_001
+  const report = await outbox.recoverExpiredPreparationLeases()
+  const recovered = await store.get(record.recordID)
+
+  assert.equal(report.backlogRemaining, false)
+  assert.equal(recovered?.status, "quarantined")
+  assert.equal(recovered?.preparationLease, undefined)
+  assert.equal(recovered?.reservedNonce?.nonce, 7)
+  assert.equal(recovered?.voidedNonceReservations, undefined)
+  assert.equal(recovered?.unexpectedSignedArtifacts?.length, 1)
+  assert.equal(recovered?.signerQuarantines?.length, 1)
+  assert.equal(
+    recovered?.signerQuarantines?.[0].reasonCode,
+    "ambiguous-signer-invocation"
+  )
+  assert.equal(
+    normalizeKey(recovered!.signerQuarantines![0].reservationID!),
+    normalizeKey(captured.reservedNonce!.reservationID)
+  )
+  assert.equal(preparer.releasedReservations.length, 0)
+  assert.equal(store.nonceReleaseRequests.size, 0)
+  assert.ok(
+    store.criticalAlerts.some(({ code }) => code === "signed-state-quarantined")
+  )
+
+  const retried = await outbox.prepare(record.recordID, "worker-b")
+  assert.equal(retried.status, "quarantined")
+  assert.equal(preparer.calls, 1)
+})
+
+test("keeps the capture's quarantine when an invalid same-lane envelope outlives its lease", async () => {
+  const store = new LostSignerCompletionStore()
+  store.loseCompletionWithStatus = "quarantined"
+  const record = await enqueue(store)
+  const preparer = new FixedPreparer()
+  const overpriced = signTestChallengeTransaction(
+    defaultTestCall.calldata,
+    200,
+    2
+  )
+  preparer.rawTransaction = overpriced.rawTransaction
+  preparer.transactionHash = overpriced.transactionHash
+  let now = 2_000
+  const outbox = dispatcher(
+    store,
+    preparer,
+    new RecordingBroadcaster(),
+    new FixedRechecker(),
+    new FixedReconciler(),
+    () => now
+  )
+
+  const captured = await outbox.prepare(record.recordID, "worker-a")
+  assert.equal(captured.status, "preparing")
+  assert.equal(captured.unexpectedSignedArtifacts?.length, 1)
+  assert.equal(captured.signerQuarantines?.length, 1)
+  assert.equal(
+    captured.signerQuarantines?.[0].reasonCode,
+    "malformed-signed-envelope"
+  )
+
+  now = 40_001
+  await outbox.recoverExpiredPreparationLeases()
+  const recovered = await store.get(record.recordID)
+
+  assert.equal(recovered?.status, "quarantined")
+  assert.equal(recovered?.reservedNonce?.nonce, 7)
+  assert.equal(recovered?.voidedNonceReservations, undefined)
+  assert.deepEqual(recovered?.signerQuarantines, captured.signerQuarantines)
+  assert.equal(preparer.releasedReservations.length, 0)
+})
+
+test("refuses a pre-sign void of a reservation whose signed bytes are durable", async () => {
+  const store = new LostSignerCompletionStore()
+  const record = await enqueue(store)
+  const captured = await dispatcher(store).prepare(record.recordID, "worker-a")
+  assert.equal(captured.signerInvocationStartedAtUnixMs, 2_000)
+  const reservation = captured.reservedNonce!
+
+  // The swap lease recovery used to write for this state; the database void
+  // trigger refuses it because the stored row already carries signed state.
+  const voided: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...captured,
+    version: captured.version + 1,
+    status: "queued",
+    preparationLease: undefined,
+    preparationSender: undefined,
+    selectedLaneID: undefined,
+    selectedSignerIdentity: undefined,
+    reservedNonce: undefined,
+    nonceReservedAtUnixMs: undefined,
+    voidedNonceReservations: [
+      {
+        reservation,
+        voidedAtUnixMs: 40_001,
+        reasonCode: "reservation-expired",
+        reason:
+          "Preparation lease expired before transaction signer invocation",
+        evidenceDigest: `0x${"ab".repeat(32)}`,
+      },
+    ],
+    updatedAtUnixMs: 40_001,
+  }
+
+  await assert.rejects(
+    store.compareAndSwap(captured.recordID, captured.version, voided),
+    /only an unsigned selected reservation can be voided/
+  )
+  assert.equal((await store.get(record.recordID))?.version, captured.version)
+  assert.equal(store.nonceReleaseRequests.size, 0)
+})
+
 // A preparation lease can expire while another replica is still inside the
 // signer boundary. Lease expiry is a local timeout, not proof that the remote
 // call stopped, so recovery must leave `activeSignerInvocationStartedAtUnixMs`
@@ -4471,6 +4700,108 @@ test("pre-send recheck cancels only before the irreversible boundary", async () 
   assert.equal(pending.broadcastAttempts, 1)
   assert.ok(pending.preparationSender)
   assert.equal(reorgBroadcaster.rawTransactions.length, 1)
+})
+
+test("refuses honest-spend evidence that does not prove this challenge's own input", async () => {
+  const cases: Array<{
+    name: string
+    change: (
+      evidence: HonestSpendEvidenceWithoutHash
+    ) => HonestSpendEvidenceWithoutHash
+    error: RegExp
+  }> = [
+    {
+      name: "a spend of another UTXO",
+      change: (evidence) => ({
+        ...evidence,
+        conflictingOutpoint: { txid: `0x${"ee".repeat(32)}`, vout: 9 },
+      }),
+      error: /does not bind the challenged input's funding outpoint/,
+    },
+    {
+      name: "another output of the funding transaction",
+      change: (evidence) => ({
+        ...evidence,
+        conflictingOutpoint: {
+          ...evidence.conflictingOutpoint,
+          vout: evidence.conflictingOutpoint.vout + 1,
+        },
+      }),
+      error: /does not bind the challenged input's funding outpoint/,
+    },
+    {
+      name: "a canonical spend other than the candidate",
+      change: (evidence) => ({
+        ...evidence,
+        canonicalSpend: {
+          ...evidence.canonicalSpend,
+          txid: `0x${"ef".repeat(32)}`,
+          wtxid: `0x${"f0".repeat(32)}`,
+        },
+      }),
+      error: /does not bind the challenged input's funding outpoint/,
+    },
+    {
+      name: "the candidate at another input",
+      change: (evidence) => ({
+        ...evidence,
+        canonicalSpend: {
+          ...evidence.canonicalSpend,
+          inputIndex: evidence.canonicalSpend.inputIndex + 5,
+        },
+      }),
+      error: /does not bind the challenged input's funding outpoint/,
+    },
+    {
+      name: "a proof type the Bridge does not have",
+      change: (evidence) => ({
+        ...evidence,
+        bridgeProofReceipt: {
+          ...evidence.bridgeProofReceipt,
+          proofType: "not-a-bridge-proof",
+        },
+      }),
+      error: /does not name a Bridge proof kind/,
+    },
+    {
+      name: "a fail-closed wallet-closing spend",
+      change: (evidence) => ({
+        ...evidence,
+        bridgeProofReceipt: {
+          ...evidence.bridgeProofReceipt,
+          proofType: "wallet-closing",
+        },
+      }),
+      error: /does not name a Bridge proof kind/,
+    },
+  ]
+
+  for (const { name, change, error } of cases) {
+    const store = new InMemoryOutboxStore()
+    const record = await enqueue(store)
+    const rechecker = new FixedRechecker()
+    rechecker.resolution = {
+      status: "cancelled-honest-spend",
+      reason: "canonical proof now identifies an honest spend",
+      evidence: cancellationEvidence(record, "honest-spend", change),
+    }
+    const broadcaster = new RecordingBroadcaster()
+    const outbox = dispatcher(
+      store,
+      new FixedPreparer(),
+      broadcaster,
+      rechecker
+    )
+
+    const refused = await outbox.prepare(record.recordID, "worker-a")
+
+    assert.equal(refused.status, "queued", name)
+    assert.equal(refused.cancellationEvidence, undefined, name)
+    assert.equal(refused.lastPreBroadcastRecheckStatus, "unknown", name)
+    assert.match(refused.lastError ?? "", error, name)
+    assert.equal(refused.signerInvocationStartedAtUnixMs, undefined, name)
+    assert.equal(broadcaster.rawTransactions.length, 0, name)
+  }
 })
 
 test("rechecks the finalized Bridge deposit before signing and broadcasting", async () => {

@@ -16,6 +16,10 @@ import {
   P2TRWatchtowerChallengeRecord,
   P2TRWatchtowerChallengeRecordSource,
   P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL_ID,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_DEPOSIT_SWEEP,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_MOVED_FUNDS_SWEEP,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_MOVING_FUNDS,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
   buildP2TRCompleteV2SignatureFraudChallengeEvidence,
   buildP2TRSignatureFraudSubmissionIntent,
   computeP2TRSignatureFraudSubmissionIntentID,
@@ -562,6 +566,13 @@ export type P2TRSignatureFraudCanonicalCancellationEvidence =
     })
   | (P2TRSignatureFraudCancellationEvidenceBase & {
       kind: "honest-spend"
+      /**
+       * The challenged input's funding outpoint, with the txid in display
+       * order like the record's canonical provenance. The canonical spend is
+       * the candidate itself at the challenged input, and the proof type is a
+       * Bridge proof kind (deposit sweep, moving funds, moved-funds sweep or
+       * redemption).
+       */
       conflictingOutpoint: {
         txid: string
         vout: number
@@ -3723,6 +3734,22 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     // resolver (`resolveOrphanedSignerBoundary`) supplies that evidence.
     if (signerWasInvoked) return current
 
+    // Signed bytes can be durable after the marker is cleared: a completion
+    // that loses its swap journals them as an escaped artifact and leaves the
+    // preparation claim behind. Such a reservation is no longer pre-sign, so
+    // expiry keeps the lane and quarantines the record instead of voiding a
+    // nonce that a signed envelope already spends.
+    if (
+      resumeStatus === undefined &&
+      current.reservedNonce !== undefined &&
+      hasDurableSignedState(current)
+    ) {
+      return this.quarantineExpiredSignedPreparation(
+        current,
+        current.reservedNonce
+      )
+    }
+
     // A crash can occur after the non-signing allocator durably reserves a
     // nonce but before this record stores the returned binding. Reservation
     // calls are required to be idempotent for the record generation, so
@@ -3933,6 +3960,58 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         preparer
       )
     }
+    return this.requireRecord(current.recordID)
+  }
+
+  private async quarantineExpiredSignedPreparation(
+    current: P2TRSignatureFraudChallengeOutboxRecord,
+    reservation: P2TRSignatureFraudBoundNonceReservation
+  ): Promise<P2TRSignatureFraudChallengeOutboxRecord> {
+    const quarantinedAt = requireUnixMilliseconds(
+      this.now(),
+      "Signed preparation lease recovery time"
+    )
+    const reservationID = normalizeBytes32(
+      reservation.reservationID,
+      "Signed preparation reservation ID"
+    )
+    const awaitingReconciliation =
+      current.provenanceInvalidationEvidence !== undefined
+    // A lane carries at most one quarantine. Reuse the one a capture already
+    // bound to this reservation instead of appending a second.
+    const reservationQuarantined = (current.signerQuarantines ?? []).some(
+      (quarantine) =>
+        quarantine.reservationID !== undefined &&
+        normalizeBytes32(
+          quarantine.reservationID,
+          "Existing signer quarantine reservation ID"
+        ) === reservationID
+    )
+    const quarantined = nextRecord(current, {
+      status: awaitingReconciliation
+        ? "provenance-invalidated-awaiting-reconciliation"
+        : "quarantined",
+      preparationLease: undefined,
+      preparationResumeStatus: undefined,
+      signerQuarantines:
+        awaitingReconciliation || reservationQuarantined
+          ? current.signerQuarantines
+          : appendSignerQuarantine(
+              current.signerQuarantines,
+              reservation,
+              quarantinedAt,
+              "Preparation lease expired after signed bytes for the reserved nonce became durable",
+              "ambiguous-signer-invocation"
+            ),
+      updatedAtUnixMs: quarantinedAt,
+      lastError:
+        "Challenge outbox preparation lease expired after signed bytes became durable; nonce lane retained",
+    })
+    await this.store.compareAndSwap(
+      current.recordID,
+      current.version,
+      quarantined
+    )
     return this.requireRecord(current.recordID)
   }
 
@@ -5186,19 +5265,56 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     })
   }
 
+  /**
+   * Persists the signer's outcome against the exact boundary it was invoked
+   * under. `false` sends the returned bytes to escaped-artifact capture, so a
+   * transient store failure must not be reported as a lost race: it is read
+   * back and retried. A deterministic refusal, such as an envelope beyond the
+   * durable bound, cannot succeed on retry and still answers `false`, because
+   * capture is the path that keeps what the store can hold of the signed
+   * bytes and quarantines their lane.
+   */
   private async compareAndSwapSignerCompletion(
     signerBoundary: P2TRSignatureFraudChallengeOutboxRecord,
     next: P2TRSignatureFraudChallengeOutboxRecord
   ): Promise<boolean> {
-    try {
-      return await this.store.compareAndSwap(
-        signerBoundary.recordID,
-        signerBoundary.version,
-        next
-      )
-    } catch {
-      return false
+    let lastRetryableError: unknown
+    for (let retry = 0; retry < 8; retry++) {
+      try {
+        return await this.store.compareAndSwap(
+          signerBoundary.recordID,
+          signerBoundary.version,
+          next
+        )
+      } catch (error) {
+        if (
+          !this.store.isP2TRSignatureFraudWatchtowerPersistenceRetryable(error)
+        ) {
+          return false
+        }
+        lastRetryableError = error
+      }
+      let durable: P2TRSignatureFraudChallengeOutboxRecord
+      try {
+        durable = await this.requireRecord(signerBoundary.recordID)
+      } catch (error) {
+        if (
+          !this.store.isP2TRSignatureFraudWatchtowerPersistenceRetryable(error)
+        ) {
+          throw error
+        }
+        lastRetryableError = error
+        continue
+      }
+      // The predecessor version proves the swap did not commit. Any other
+      // version is either this completion, committed behind a lost response,
+      // or a concurrent transition that the caller must reconcile.
+      if (durable.version === signerBoundary.version) continue
+      return isSameSignerCompletion(durable, next)
     }
+    throw new Error("Signer completion persistence did not converge", {
+      cause: lastRetryableError,
+    })
   }
 
   /**
@@ -7159,6 +7275,15 @@ const normalizeCancellationEvidence = (
   }
 }
 
+// The Bridge proof kinds that can show a wallet spend was honest. Closing and
+// heartbeat spends stay fail-closed, as they do for challenge submission.
+const honestSpendBridgeProofTypes = new Set<string>([
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_DEPOSIT_SWEEP,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_MOVING_FUNDS,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_MOVED_FUNDS_SWEEP,
+  P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
+])
+
 const validateCancellationEvidence = (
   record: P2TRSignatureFraudChallengeOutboxRecord,
   status: "cancelled-honest-spend" | "cancelled-reorg",
@@ -7252,6 +7377,40 @@ const validateCancellationEvidence = (
     ) {
       throw new Error(
         "Honest-spend cancellation evidence is newer than its canonical cursors"
+      )
+    }
+    // An honest spend ends the series for good, so it must be the proof that
+    // would defeat this challenge on chain: the Bridge proved the candidate
+    // itself spending the challenged input's funding outpoint. A different
+    // spend of that outpoint means the candidate left the canonical chain,
+    // which is reorg evidence and keeps the series open for a successor.
+    if (
+      normalizeBytes32(
+        evidence.conflictingOutpoint.txid,
+        "Cancellation conflicting outpoint txid"
+      ) !==
+        normalizeBytes32(
+          record.canonicalProvenance.fundingTxid,
+          "Canonical provenance funding txid"
+        ) ||
+      evidence.conflictingOutpoint.vout !==
+        record.canonicalProvenance.fundingVout ||
+      normalizeBytes32(
+        evidence.canonicalSpend.txid,
+        "Cancellation canonical spend txid"
+      ) !== normalized.originalCandidate.txid ||
+      evidence.canonicalSpend.inputIndex !==
+        normalized.originalCandidate.inputIndex
+    ) {
+      throw new Error(
+        "Honest-spend cancellation evidence does not bind the challenged input's funding outpoint and candidate"
+      )
+    }
+    if (
+      !honestSpendBridgeProofTypes.has(evidence.bridgeProofReceipt.proofType)
+    ) {
+      throw new Error(
+        "Honest-spend cancellation evidence does not name a Bridge proof kind"
       )
     }
   }
@@ -9285,6 +9444,55 @@ const nextRecord = (
   ...updates,
   version: record.version + 1,
 })
+
+/**
+ * Recognizes a signer completion that committed although its response was
+ * lost. A concurrent writer can reach the same successor version, so the
+ * readback must also carry this completion's own outcome, not merely a
+ * cleared boundary marker.
+ */
+const isSameSignerCompletion = (
+  durable: P2TRSignatureFraudChallengeOutboxRecord,
+  completion: P2TRSignatureFraudChallengeOutboxRecord
+): boolean => {
+  const latestVariantHash = (
+    record: P2TRSignatureFraudChallengeOutboxRecord
+  ): string | undefined => {
+    const variants = record.preparedTransactionVariants ?? []
+    const latest = variants[variants.length - 1]
+    return latest === undefined
+      ? undefined
+      : normalizeBytes32(
+          latest.preparedTransaction.transactionHash,
+          "Signer completion variant hash"
+        )
+  }
+  return (
+    durable.version === completion.version &&
+    durable.status === completion.status &&
+    durable.activeSignerInvocationStartedAtUnixMs ===
+      completion.activeSignerInvocationStartedAtUnixMs &&
+    durable.signerInvocationStartedAtUnixMs ===
+      completion.signerInvocationStartedAtUnixMs &&
+    durable.updatedAtUnixMs === completion.updatedAtUnixMs &&
+    durable.lastError === completion.lastError &&
+    (durable.signerQuarantines?.length ?? 0) ===
+      (completion.signerQuarantines?.length ?? 0) &&
+    latestVariantHash(durable) === latestVariantHash(completion)
+  )
+}
+
+/**
+ * Any of these proves that bytes were signed for the record's reservation, so
+ * the nonce is no longer pre-sign and its guard may not be voided.
+ */
+const hasDurableSignedState = (
+  record: P2TRSignatureFraudChallengeOutboxRecord
+): boolean =>
+  record.signerInvocationStartedAtUnixMs !== undefined ||
+  (record.preparedTransactionVariants?.length ?? 0) > 0 ||
+  (record.unexpectedSignedArtifacts?.length ?? 0) > 0 ||
+  record.broadcastAttempts > 0
 
 const intentKey = (intent: P2TRSignatureFraudSubmissionIntent): string =>
   normalizeBytes32(intent.intentID, "Challenge outbox intent ID")

@@ -2230,9 +2230,16 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       !alreadyCaptured &&
       current.provenanceInvalidationEvidence !== undefined
     ) {
+      // Key the incident by the stored link, which a manifest rotation
+      // derives in SQL rather than from the hydrated evidence hash.
+      if (currentRow.provenance_invalidation_id === null) {
+        throw new Error(
+          "Escaped artifact capture lacks its stored provenance invalidation link"
+        )
+      }
       await this.insertProvenanceIncident(
         current,
-        current.provenanceInvalidationEvidence.evidenceHash,
+        prefixedHex(currentRow.provenance_invalidation_id),
         "signed-envelope-escaped",
         normalizedArtifact.reason,
         normalizedArtifact.capturedAtUnixMs
@@ -2981,7 +2988,16 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     const entries = Object.entries(columns)
     const values = entries.map(([, value]) => value)
     const assignments = entries
-      .map(([name], index) => `${quoteIdentifier(name)} = $${index + 3}`)
+      .map(([name], index) =>
+        // A stored invalidation link is immutable, and it is not always the
+        // hash the hydrated evidence carries: a manifest rotation links an ID
+        // derived in SQL. Only an absent link may be set from the record.
+        name === "provenance_invalidation_id"
+          ? `${quoteIdentifier(name)} = COALESCE(${quoteIdentifier(name)}, $${
+              index + 3
+            })`
+          : `${quoteIdentifier(name)} = $${index + 3}`
+      )
       .join(", ")
     const result = await this.options.session.query(
       `UPDATE p2tr_signature_fraud_challenge_outbox

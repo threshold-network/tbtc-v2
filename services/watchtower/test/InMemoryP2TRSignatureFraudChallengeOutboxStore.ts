@@ -749,6 +749,7 @@ export class InMemoryOutboxStore
         throw new Error("Signed Ethereum transaction exceeds the durable bound")
       }
     }
+    this.assertActiveReservationVoidIsPreSign(current, next)
     this.records.set(key, next)
     this.syncNonceReleaseRequests(current, next)
     const priorQuarantines = current.signerQuarantines ?? []
@@ -1292,6 +1293,40 @@ export class InMemoryOutboxStore
       throw new Error("authoritative eligibility snapshot is absent")
     }
     return operation(this.eligibilitySnapshot)
+  }
+
+  /**
+   * Mirrors the outbox-row predicate of the database nonce-guard void
+   * trigger. The adapter voids the active reservation's guard before it
+   * rewrites the outbox row, so the trigger judges the stored record rather
+   * than the swap's result, and a refusal aborts the whole swap. The trigger
+   * also refuses a guard that another record's escaped envelope references;
+   * that depends on the one-unvoided-guard-per-sender-and-nonce index, which
+   * this double does not enforce, so such a case must run against PostgreSQL.
+   * A record's own escaped envelope always leaves its signer marker behind,
+   * which the predicate below already refuses.
+   */
+  private assertActiveReservationVoidIsPreSign(
+    current: P2TRSignatureFraudChallengeOutboxRecord,
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): void {
+    const active = current.reservedNonce
+    if (active === undefined) return
+    const activeID = normalizeKey(active.reservationID)
+    const voids = (record: P2TRSignatureFraudChallengeOutboxRecord): boolean =>
+      (record.voidedNonceReservations ?? []).some(
+        (item) => normalizeKey(item.reservation.reservationID) === activeID
+      )
+    if (voids(current) || !voids(next)) return
+    if (
+      (current.status !== "queued" && current.status !== "preparing") ||
+      current.signerInvocationStartedAtUnixMs !== undefined ||
+      current.activeSignerInvocationStartedAtUnixMs !== undefined ||
+      (current.preparedTransactionVariants?.length ?? 0) > 0 ||
+      current.broadcastAttempts !== 0
+    ) {
+      throw new Error("only an unsigned selected reservation can be voided")
+    }
   }
 
   private syncNonceReleaseRequests(
