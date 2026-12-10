@@ -129,6 +129,99 @@ describe(
       })
     })
 
+    it("classifies a backend terminated mid-statement as a confirmed pre-COMMIT transport abort", async () => {
+      await withIntegrationStore(async ({ database }) => {
+        const require = createRequire(import.meta.url)
+        const { Pool } = require("pg") as {
+          Pool: new (options: Record<string, unknown>) => IntegrationPool & {
+            on(event: string, listener: (...args: unknown[]) => void): void
+          }
+        }
+        const schema = (
+          await database.query<{ schema: string }>(
+            "SELECT current_schema() AS schema"
+          )
+        ).rows[0].schema
+        const pool = new Pool({
+          connectionString: postgresURL,
+          options: `-c search_path=${schema}`,
+        })
+        // A terminated checked-out client emits 'error'; an embedder must
+        // listen for it, or the process exits.
+        pool.on("connect", (client) =>
+          (client as { on(event: string, listener: () => void): void }).on(
+            "error",
+            () => undefined
+          )
+        )
+        pool.on("error", () => undefined)
+        try {
+          const store = new PostgresP2TRCanonicalIndexStore(
+            pool,
+            integrationStoreOptions()
+          )
+          const adapter =
+            store.createP2TRSignatureFraudWatchtowerTransactionalAdapter(
+              (session) => ({
+                backendPID: async () =>
+                  (
+                    await session.query<{ pid: number }>(
+                      "SELECT pg_backend_pid() AS pid"
+                    )
+                  ).rows[0].pid,
+                sleep: () => session.query("SELECT pg_sleep(10)"),
+              })
+            )
+
+          const error = await store
+            .runInP2TRSignatureFraudWatchtowerTransaction(async () => {
+              const pid = await adapter.backendPID()
+              const terminated = (async () => {
+                for (let poll = 0; poll < 250; poll++) {
+                  const sleeping = await database.query<{ count: number }>(
+                    `SELECT count(*)::int AS count FROM pg_stat_activity
+                      WHERE pid = $1 AND state = 'active'
+                        AND query LIKE 'SELECT pg_sleep%'`,
+                    [pid]
+                  )
+                  if (sleeping.rows[0].count === 1) break
+                  await new Promise((resolve) => setTimeout(resolve, 20))
+                }
+                await database.query("SELECT pg_terminate_backend($1)", [pid])
+              })()
+              try {
+                await adapter.sleep()
+              } finally {
+                await terminated
+              }
+            })
+            .then(
+              () => undefined,
+              (failure: unknown) => failure
+            )
+
+          assert.equal(
+            isP2TRPostgresTransactionConfirmedAbortError(error),
+            true
+          )
+          if (!isP2TRPostgresTransactionConfirmedAbortError(error)) return
+          assert.equal(error.reason, "pre-commit-transport-abort")
+          assert.equal(
+            (error.postgresError as { code?: unknown }).code,
+            "57P01"
+          )
+          assert.equal(
+            store.isP2TRSignatureFraudWatchtowerTransactionConfirmedPreCommitTransportAbort(
+              error
+            ),
+            true
+          )
+        } finally {
+          await pool.end()
+        }
+      })
+    })
+
     it("atomically replaces a reorged chain and removes orphaned Ethereum evidence", async () => {
       const require = createRequire(import.meta.url)
       const { Pool } = require("pg") as {

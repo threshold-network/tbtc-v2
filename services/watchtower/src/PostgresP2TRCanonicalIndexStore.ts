@@ -9624,12 +9624,14 @@ const observeRetryablePostgresAborts = (
       if (
         command !== "COMMIT" &&
         command !== "ROLLBACK" &&
-        postgresSQLState(error) === undefined &&
-        postgresClientReportedTransportFailure(client) &&
-        attempt.preCommitTransportAbort === undefined
+        attempt.preCommitTransportAbort === undefined &&
+        (postgresSessionTerminationSQLState(error) ||
+          (postgresSQLState(error) === undefined &&
+            postgresClientReportedTransportFailure(client)))
       ) {
         // An ordinary statement that loses its transport before COMMIT cannot
-        // commit. Remember that provenance even if the callback catches or
+        // commit, and neither can one whose session the server reports it has
+        // terminated. Remember that provenance even if the callback catches or
         // wraps the raw client error; a successful ROLLBACK or destroyed
         // session then proves the whole attempt is safe to retry.
         attempt.preCommitTransportAbort = error
@@ -9667,10 +9669,30 @@ const postgresSQLState = (value: unknown): string | undefined => {
   if (typeof value !== "object" || value === null || !("code" in value)) {
     return undefined
   }
+  // Node.js socket and system errors carry a `code` too, and `EPIPE` has the
+  // SQLSTATE shape. They describe the local transport, never a server
+  // response, so they must reach the transport classification instead.
+  if ("syscall" in value || "errno" in value) return undefined
   const code = (value as { code?: unknown }).code
   return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)
     ? code
     : undefined
+}
+
+// The server sends these when it ends the session itself: connection
+// exceptions (class 08), and an administrator or crash shutdown, a refused
+// connection or an idle-session timeout (57P01, 57P02, 57P03, 57P05). A
+// session that ends this way before COMMIT cannot have committed.
+const postgresSessionTerminationSQLState = (value: unknown): boolean => {
+  const code = postgresSQLState(value)
+  return (
+    code !== undefined &&
+    (code.startsWith("08") ||
+      code === "57P01" ||
+      code === "57P02" ||
+      code === "57P03" ||
+      code === "57P05")
+  )
 }
 
 const postgresClientReportedTransportFailure = (
