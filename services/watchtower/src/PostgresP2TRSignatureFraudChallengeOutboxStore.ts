@@ -28,6 +28,7 @@ import {
   P2TRSignatureFraudLegacySubmissionQuarantine,
   P2TRSignatureFraudAmbiguousNonceReleaseInvocation,
   P2TRSignatureFraudIndependentNonceReleaseResolution,
+  P2TRSignatureFraudJournaledSignedTransaction,
   P2TRSignatureFraudOutboxCriticalAlert,
   P2TRSignatureFraudNonceReleaseAttempt,
   P2TRSignatureFraudNonceReleaseAttemptResult,
@@ -253,6 +254,15 @@ const STORED_ROW_COLUMNS = `
   provenance_invalidation_id`
 
 const MAX_DURABLE_OUTBOX_RECORD_BYTES = 262_144
+/**
+ * The share of a record's bound that copies of journaled signer responses
+ * never fill. A record holding burn state keeps such copies, and a burn
+ * response's reason as its last error, only below it, so they leave room for
+ * the evidence the record must still take, such as its first lane
+ * quarantine, a canonical rollback, a signed burn or its final nonce
+ * disposition.
+ */
+const DURABLE_OUTBOX_RECORD_EVIDENCE_RESERVE_BYTES = 65_536
 const MAX_SIGNED_ETHEREUM_TRANSACTION_BYTES = 4_096
 
 /**
@@ -2045,19 +2055,28 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         lastError:
           "Independent attestation proved the orphaned signer boundary never reached the signer",
       }
+      // A retained burn claim, or the signed burn that replaced it, is a
+      // signer boundary of its own that this evidence says nothing about, so
+      // the incidents raised over the record stay open.
       if (
-        !(await this.compareAndSwapRetiringUninvokedSignerBoundary(
-          normalized.recordID,
-          current.version,
-          cleared,
-          {
-            signerInvocationID: normalized.signerInvocationID,
-            startedAtUnixMs: normalized.boundaryStartedAtUnixMs,
-            preparationAttempts: normalized.preparationAttempts,
-            nonceReservationID: normalized.nonceReservationID,
-          },
-          normalized.resolvedAtUnixMs
-        ))
+        !(retainedBurnState
+          ? await this.compareAndSwapLocked(
+              normalized.recordID,
+              current.version,
+              cleared
+            )
+          : await this.compareAndSwapRetiringUninvokedSignerBoundary(
+              normalized.recordID,
+              current.version,
+              cleared,
+              {
+                signerInvocationID: normalized.signerInvocationID,
+                startedAtUnixMs: normalized.boundaryStartedAtUnixMs,
+                preparationAttempts: normalized.preparationAttempts,
+                nonceReservationID: normalized.nonceReservationID,
+              },
+              normalized.resolvedAtUnixMs
+            ))
       ) {
         throw new Error(
           "Orphaned signer boundary resolution lost its barrier-clearing swap"
@@ -2385,23 +2404,33 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     // which may advance again before the signer response arrives.
     const resolvedNonceConsumption =
       reservation === undefined
-        ? { rowCount: 0 }
-        : await this.options.session.query(
-            `SELECT 1
+        ? undefined
+        : await this.options.session.query<{ signer_invocation_id: Buffer }>(
+            `SELECT signer_invocation_id
                FROM p2tr_signature_fraud_challenge_signer_boundary_resolution
               WHERE record_id = decode($1, 'hex')
                 AND outcome = 'nonce-consumed'
                 AND nonce_reservation_id = decode($2, 'hex')
+              ORDER BY boundary_started_at_unix_ms DESC, signer_invocation_id
               LIMIT 1`,
             [
               stripHex(current.recordID),
               stripHex(reservation.reservationID.toPrefixedString()),
             ]
           )
+    const resolvedInvocationID =
+      resolvedNonceConsumption === undefined ||
+      resolvedNonceConsumption.rows.length === 0
+        ? undefined
+        : prefixedHex(resolvedNonceConsumption.rows[0].signer_invocation_id)
     const retainsResolvedBoundary =
       reservation !== undefined &&
       (current.status === "generation-required" ||
-        resolvedNonceConsumption.rowCount === 1)
+        resolvedInvocationID !== undefined)
+    // A challenge response answers the record's active boundary or, once that
+    // resolution cleared it, the invocation the resolution names.
+    const challengeInvocationID =
+      current.activeSignerInvocationID ?? resolvedInvocationID
     if (
       reservation === undefined ||
       bytes32(
@@ -2416,7 +2445,27 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     }
     let captureRecord = current
     let quarantineAdded = false
-    if (signerQuarantine !== undefined) {
+    // Taken before any lane lock: another capture of the same bytes holds the
+    // journal lock while it reads the lane that owns their sender, which may
+    // be this one.
+    await this.lockSignedTransactionJournal(
+      hexValue(
+        artifact.preparedTransaction.transactionHash,
+        "Captured transaction hash"
+      )
+    )
+    // A lane holds one quarantine on its chain, whichever record recorded it.
+    // Burn responses that arrive once it exists, after an earlier response or
+    // another record quarantined the lane, are journaled under that one, which
+    // only this read under the lane's lock can see. So is a challenge response
+    // that returns once the record's own burn may have quarantined the lane.
+    const burnLaneQuarantineID =
+      artifact.contestedNonceBurnInvocationID === undefined &&
+      current.contestedNonceBurnClaim === undefined &&
+      current.contestedNonceBurn === undefined
+        ? undefined
+        : await this.lockLaneSignerQuarantine(current, reservation)
+    if (signerQuarantine !== undefined && burnLaneQuarantineID === undefined) {
       const existingQuarantineIDs = new Set(
         (current.signerQuarantines ?? []).map(signerQuarantineID)
       )
@@ -2435,33 +2484,103 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     // wrong-lane quarantine evidence must all be valid before a hash match can
     // take the idempotent path. A caller-declared hash is never validation.
     const { transaction: recoveredTransaction } =
-      this.validateUnexpectedArtifact(captureRecord, artifact)
+      this.validateUnexpectedArtifact(
+        captureRecord,
+        artifact,
+        burnLaneQuarantineID,
+        signerQuarantine
+      )
     const normalizedArtifact: P2TRSignatureFraudUnexpectedSignedArtifact = {
       ...artifact,
       preparedTransaction: recoveredTransaction,
     }
-    const alreadyCapturedInState = hasSignedTransactionHash(
-      current,
+    const capturedTransactionHash =
       recoveredTransaction.transactionHash.toPrefixedString()
-    )
-    const persistedArtifact = alreadyCapturedInState
-      ? "complete"
-      : await this.findPersistedUnexpectedArtifact(
-          current.recordID,
-          recoveredTransaction.transactionHash.toPrefixedString()
+    // Bytes a contested nonce burn signer returned answer that burn's own
+    // request. The exact retained burn claim anchors them, whatever became of
+    // the original boundary, and the capture leaves that boundary, its lease,
+    // and the claim itself untouched. Another response to the same request
+    // may already have replaced the claim with a valid signed burn, which
+    // keeps the claim's invocation ID and stands as the anchor instead.
+    const burnInvocationID =
+      artifact.contestedNonceBurnInvocationID === undefined
+        ? undefined
+        : bytes32(
+            artifact.contestedNonceBurnInvocationID,
+            "Contested nonce burn artifact invocation ID"
+          )
+    if (burnInvocationID !== undefined) {
+      const claim = current.contestedNonceBurnClaim
+      const signedBurn = current.contestedNonceBurn
+      const claimAnchors =
+        claim !== undefined &&
+        bytes32(
+          claim.signerInvocationID,
+          "Contested nonce burn claim invocation ID"
+        ) === burnInvocationID &&
+        bytes32(
+          claim.reservationID,
+          "Contested nonce burn claim reservation ID"
+        ) ===
+          bytes32(
+            reservation.reservationID.toPrefixedString(),
+            "Stored signer-boundary reservation ID"
+          )
+      const signedBurnAnchors =
+        signedBurn !== undefined &&
+        bytes32(
+          signedBurn.signerInvocationID,
+          "Contested nonce burn invocation ID"
+        ) === burnInvocationID
+      if (!claimAnchors && !signedBurnAnchors) {
+        throw new Error(
+          "Contested nonce burn artifact lacks its exact retained burn claim or signed burn"
         )
+      }
+    }
+    // A burn invocation records once that its signer returned these bytes,
+    // while the bytes themselves are journaled once, by whichever capture saw
+    // them first. Another lane's burn signer, or this record's original
+    // challenge, may already have journaled them, and the journal lock taken
+    // above orders this capture after any capture journaling them now. A
+    // prepared challenge variant is not such an entry: it cannot say which
+    // burn invocation returned it.
+    if (
+      burnInvocationID !== undefined &&
+      (await this.hasSignerResponse(burnInvocationID, capturedTransactionHash))
+    ) {
+      return current
+    }
+    const persistedArtifact =
+      burnInvocationID !== undefined
+        ? await this.findJournaledSignedTransaction(capturedTransactionHash)
+        : hasSignedTransactionHash(current, capturedTransactionHash)
+        ? "complete"
+        : await this.findPersistedUnexpectedArtifact(
+            current.recordID,
+            capturedTransactionHash
+          )
     const alreadyCaptured = persistedArtifact !== undefined
     let payloadRetained = persistedArtifact !== "metadata-only"
+    // A resolved boundary whose invocation already recorded that it returned
+    // these bytes has nothing left to capture either.
     if (
+      burnInvocationID === undefined &&
       alreadyCaptured &&
       current.activeSignerInvocationStartedAtUnixMs === undefined &&
-      !retainsResolvedBoundary
+      (!retainsResolvedBoundary ||
+        (resolvedInvocationID !== undefined &&
+          (await this.hasSignerResponse(
+            resolvedInvocationID,
+            capturedTransactionHash
+          ))))
     ) {
       return current
     }
     const activeBoundaryStartedAtUnixMs =
       current.activeSignerInvocationStartedAtUnixMs
     if (
+      burnInvocationID === undefined &&
       activeBoundaryStartedAtUnixMs === undefined &&
       !retainsResolvedBoundary
     ) {
@@ -2469,7 +2588,10 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         "Late signed artifact has no retained durable signer boundary"
       )
     }
-    if (activeBoundaryStartedAtUnixMs !== undefined) {
+    if (
+      burnInvocationID === undefined &&
+      activeBoundaryStartedAtUnixMs !== undefined
+    ) {
       const signedResolution = await this.options.session.query<{
         signed_transaction_hash: Buffer
       }>(
@@ -2513,11 +2635,36 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     if (!alreadyCaptured) {
       payloadRetained = await this.insertUnexpectedArtifact(
         captureRecord,
-        normalizedArtifact
+        normalizedArtifact,
+        burnLaneQuarantineID,
+        challengeInvocationID,
+        signerQuarantine
+      )
+    } else if (
+      burnInvocationID === undefined &&
+      burnLaneQuarantineID !== undefined &&
+      challengeInvocationID !== undefined &&
+      (await this.answersOwnBurnResponse(
+        current.recordID,
+        challengeInvocationID,
+        capturedTransactionHash
+      ))
+    ) {
+      // The record's own burn signer already returned these bytes, which stay
+      // journaled once under that response. The challenge signer returning
+      // them as well is a signer event of its own, so its invocation records
+      // that it did, as for bytes another record journaled first.
+      await this.insertSignerResponse(
+        current,
+        challengeInvocationID,
+        capturedTransactionHash,
+        burnLaneQuarantineID,
+        normalizedArtifact.capturedAtUnixMs,
+        false
       )
     }
     const metadataOnlyCapture = !payloadRetained
-    if (metadataOnlyCapture) {
+    if (metadataOnlyCapture && burnLaneQuarantineID === undefined) {
       const reservationID = hexValue(
         reservation.reservationID,
         "Oversized signer reservation ID"
@@ -2564,8 +2711,35 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         await this.syncSignerQuarantines(current, captureRecord)
       }
     }
+    if (burnInvocationID !== undefined) {
+      const laneQuarantine = (captureRecord.signerQuarantines ?? []).find(
+        (quarantine) =>
+          quarantine.laneID === reservation.laneID &&
+          quarantine.signerIdentity === reservation.signerIdentity
+      )
+      const responseQuarantineID =
+        burnLaneQuarantineID ??
+        (laneQuarantine === undefined
+          ? undefined
+          : signerQuarantineID(laneQuarantine))
+      if (responseQuarantineID === undefined) {
+        throw new Error(
+          "Contested nonce burn response lacks its lane quarantine"
+        )
+      }
+      await this.insertSignerResponse(
+        current,
+        burnInvocationID,
+        capturedTransactionHash,
+        responseQuarantineID,
+        normalizedArtifact.capturedAtUnixMs,
+        true
+      )
+    }
+    // Each burn response is a signer escape of its own, even when another
+    // capture already journaled the same bytes.
     if (
-      !alreadyCaptured &&
+      (!alreadyCaptured || burnInvocationID !== undefined) &&
       current.provenanceInvalidationEvidence !== undefined
     ) {
       await this.insertProvenanceIncident(
@@ -2586,51 +2760,114 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       })
     }
     const artifacts = current.unexpectedSignedArtifacts ?? []
-    const next: P2TRSignatureFraudChallengeOutboxRecord = {
-      ...captureRecord,
-      version: current.version + 1,
-      status:
-        current.provenanceInvalidationEvidence !== undefined
-          ? "provenance-invalidated-awaiting-reconciliation"
-          : metadataOnlyCapture && current.preparationResumeStatus === undefined
-          ? "quarantined"
-          : metadataOnlyCapture
-          ? current.preparationResumeStatus ?? current.status
-          : current.status,
-      preparationLease:
-        current.provenanceInvalidationEvidence === undefined &&
-        !metadataOnlyCapture
-          ? current.preparationLease
-          : undefined,
-      preparationResumeStatus:
-        current.provenanceInvalidationEvidence === undefined &&
-        !metadataOnlyCapture
-          ? current.preparationResumeStatus
-          : undefined,
-      updatedAtUnixMs: Math.max(
-        current.updatedAtUnixMs,
-        normalizedArtifact.capturedAtUnixMs
-      ),
-      activeSignerInvocationStartedAtUnixMs: undefined,
-      activeSignerInvocationID: undefined,
-      signerInvocationStartedAtUnixMs:
-        current.signerInvocationStartedAtUnixMs ??
-        current.activeSignerInvocationStartedAtUnixMs,
-      signerInvocationID:
-        current.signerInvocationID ?? current.activeSignerInvocationID,
-      unexpectedSignedArtifacts: alreadyCaptured
-        ? artifacts
-        : payloadRetained
-        ? [...artifacts, normalizedArtifact]
-        : artifacts,
-      lastError: metadataOnlyCapture
-        ? "Signer returned an oversized signed envelope; authenticated metadata was retained and the signer lane was quarantined"
-        : current.lastError,
+    const appendsArtifact = !alreadyCaptured && payloadRetained
+    const unexpectedSignedArtifacts = appendsArtifact
+      ? [...artifacts, normalizedArtifact]
+      : artifacts
+    const updatedAtUnixMs = Math.max(
+      current.updatedAtUnixMs,
+      normalizedArtifact.capturedAtUnixMs
+    )
+    const lastError = metadataOnlyCapture
+      ? "Signer returned an oversized signed envelope; authenticated metadata was retained and the signer lane was quarantined"
+      : burnInvocationID === undefined
+      ? current.lastError
+      : normalizedArtifact.reason
+    let next: P2TRSignatureFraudChallengeOutboxRecord =
+      burnInvocationID !== undefined
+        ? {
+            ...captureRecord,
+            version: current.version + 1,
+            updatedAtUnixMs,
+            unexpectedSignedArtifacts,
+            lastError,
+          }
+        : {
+            ...captureRecord,
+            version: current.version + 1,
+            status:
+              current.provenanceInvalidationEvidence !== undefined
+                ? "provenance-invalidated-awaiting-reconciliation"
+                : metadataOnlyCapture &&
+                  current.preparationResumeStatus === undefined
+                ? "quarantined"
+                : metadataOnlyCapture
+                ? current.preparationResumeStatus ?? current.status
+                : current.status,
+            preparationLease:
+              current.provenanceInvalidationEvidence === undefined &&
+              !metadataOnlyCapture
+                ? current.preparationLease
+                : undefined,
+            preparationResumeStatus:
+              current.provenanceInvalidationEvidence === undefined &&
+              !metadataOnlyCapture
+                ? current.preparationResumeStatus
+                : undefined,
+            updatedAtUnixMs,
+            activeSignerInvocationStartedAtUnixMs: undefined,
+            activeSignerInvocationID: undefined,
+            signerInvocationStartedAtUnixMs:
+              current.signerInvocationStartedAtUnixMs ??
+              current.activeSignerInvocationStartedAtUnixMs,
+            signerInvocationID:
+              current.signerInvocationID ?? current.activeSignerInvocationID,
+            unexpectedSignedArtifacts,
+            lastError,
+          }
+    // The forensic journal above holds every response, and a burn response's
+    // receipt names it. While a record holds burn state, it keeps its own
+    // copy of a response, and then the response's reason as its last error,
+    // only while each leaves the record's evidence reserve free. So a burn
+    // signer that answers one claim again and again can stop neither a later
+    // response from being journaled, nor the original challenge from
+    // completing, nor the record from taking the evidence it must still hold.
+    if (
+      (current.contestedNonceBurnClaim !== undefined ||
+        current.contestedNonceBurn !== undefined) &&
+      !fitsCompactDurableOutboxRecordBound(
+        next,
+        DURABLE_OUTBOX_RECORD_EVIDENCE_RESERVE_BYTES
+      )
+    ) {
+      next = { ...next, unexpectedSignedArtifacts: artifacts }
+      if (
+        !fitsCompactDurableOutboxRecordBound(
+          next,
+          DURABLE_OUTBOX_RECORD_EVIDENCE_RESERVE_BYTES
+        )
+      ) {
+        next = { ...next, lastError: current.lastError }
+      }
     }
-    const nextSerialized = assertCompactDurableOutboxRecord(next)
-    const updated = await this.updateMutableState(current, next, nextSerialized)
-    if (!updated) throw new Error("Escaped artifact CAS unexpectedly failed")
-    await this.persistDerivedCriticalAlerts(current, next)
+    // A burn response that would still reach into that reserve while changing
+    // only the record's version and time leaves the record as it is: its
+    // journal row and receipt are its evidence. So does a first lane
+    // quarantine that a record other evidence filled cannot hold. The lane's
+    // quarantine row, which every signer call and lane selection checks, and
+    // the receipt naming it are durable already, as for a lane another record
+    // quarantined.
+    if (
+      burnInvocationID !== undefined &&
+      (captureRecord === current
+        ? !fitsCompactDurableOutboxRecordBound(
+            next,
+            DURABLE_OUTBOX_RECORD_EVIDENCE_RESERVE_BYTES
+          )
+        : !fitsCompactDurableOutboxRecordBound(next))
+    ) {
+      await this.persistDerivedCriticalAlerts(current, captureRecord)
+      next = current
+    } else {
+      const nextSerialized = assertCompactDurableOutboxRecord(next)
+      const updated = await this.updateMutableState(
+        current,
+        next,
+        nextSerialized
+      )
+      if (!updated) throw new Error("Escaped artifact CAS unexpectedly failed")
+      await this.persistDerivedCriticalAlerts(current, next)
+    }
     const expectedLaneArtifact =
       address(
         recoveredTransaction.sender,
@@ -2653,6 +2890,214 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     }
     await this.resolveEligibleCriticalAlerts(next)
     return (await this.get(recordID))!
+  }
+
+  async quarantineUnparseableContestedNonceBurn(
+    recordID: string,
+    expectedProvenanceFingerprint: string,
+    contestedNonceBurnInvocationID: string,
+    signerQuarantine: P2TRSignatureFraudSignerQuarantine
+  ): Promise<P2TRSignatureFraudChallengeOutboxRecord> {
+    if (!this.inTransaction()) {
+      return this.runInTransaction(() =>
+        this.quarantineUnparseableContestedNonceBurn(
+          recordID,
+          expectedProvenanceFingerprint,
+          contestedNonceBurnInvocationID,
+          signerQuarantine
+        )
+      )
+    }
+    this.assertSession()
+    const currentRow = await this.lockRecord(recordID)
+    if (currentRow === undefined)
+      throw new Error("Outbox record does not exist")
+    const current = await this.hydrateRow(currentRow)
+    if (
+      bytes32(
+        current.canonicalProvenance.provenanceFingerprint,
+        "Stored provenance fingerprint"
+      ) !==
+      bytes32(expectedProvenanceFingerprint, "Expected provenance fingerprint")
+    ) {
+      throw new Error("Unparseable contested nonce burn provenance mismatch")
+    }
+    const reservation = current.reservedNonce
+    const burnInvocationID = bytes32(
+      contestedNonceBurnInvocationID,
+      "Unparseable contested nonce burn invocation ID"
+    )
+    const claim = current.contestedNonceBurnClaim
+    const signedBurn = current.contestedNonceBurn
+    if (
+      reservation === undefined ||
+      !(
+        (claim !== undefined &&
+          bytes32(
+            claim.signerInvocationID,
+            "Contested nonce burn claim invocation ID"
+          ) === burnInvocationID &&
+          bytes32(
+            claim.reservationID,
+            "Contested nonce burn claim reservation ID"
+          ) ===
+            bytes32(
+              reservation.reservationID.toPrefixedString(),
+              "Stored signer-boundary reservation ID"
+            )) ||
+        (signedBurn !== undefined &&
+          bytes32(
+            signedBurn.signerInvocationID,
+            "Contested nonce burn invocation ID"
+          ) === burnInvocationID)
+      )
+    ) {
+      throw new Error(
+        "Contested nonce burn artifact lacks its exact retained burn claim or signed burn"
+      )
+    }
+    if (!quarantinesReservation(signerQuarantine, reservation)) {
+      throw new Error(
+        "Unparseable contested nonce burn quarantine does not name its reservation"
+      )
+    }
+    // A lane holds one quarantine on its chain, whichever record recorded
+    // it, and one already recorded stands for these bytes too.
+    const laneQuarantineID = await this.lockLaneSignerQuarantine(
+      current,
+      reservation
+    )
+    if (
+      laneQuarantineID !== undefined &&
+      current.lastError === signerQuarantine.reason
+    ) {
+      return current
+    }
+    const quarantined: P2TRSignatureFraudChallengeOutboxRecord =
+      laneQuarantineID === undefined
+        ? {
+            ...current,
+            signerQuarantines: [
+              ...(current.signerQuarantines ?? []),
+              signerQuarantine,
+            ],
+          }
+        : current
+    if (quarantined !== current) {
+      await this.syncSignerQuarantines(current, quarantined)
+    }
+    let next: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...quarantined,
+      version: current.version + 1,
+      updatedAtUnixMs: Math.max(
+        current.updatedAtUnixMs,
+        signerQuarantine.quarantinedAtUnixMs
+      ),
+      lastError: signerQuarantine.reason,
+    }
+    if (!fitsCompactDurableOutboxRecordBound(next)) {
+      next = { ...next, lastError: current.lastError }
+    }
+    // A record other evidence filled may hold neither. The lane's quarantine
+    // row, which every signer call and lane selection checks, is durable
+    // already, as for a lane another record quarantined, and a record that
+    // cannot take the error has nothing else to record.
+    if (
+      !fitsCompactDurableOutboxRecordBound(next) ||
+      (quarantined === current && next.lastError === current.lastError)
+    ) {
+      await this.persistDerivedCriticalAlerts(current, quarantined)
+      return current
+    }
+    const nextSerialized = assertCompactDurableOutboxRecord(next)
+    if (!(await this.updateMutableState(current, next, nextSerialized))) {
+      throw new Error(
+        "Unparseable contested nonce burn CAS unexpectedly failed"
+      )
+    }
+    await this.persistDerivedCriticalAlerts(current, next)
+    await this.resolveEligibleCriticalAlerts(next)
+    return (await this.get(recordID))!
+  }
+
+  async listJournaledSignedTransactions(
+    recordID: string
+  ): Promise<readonly P2TRSignatureFraudJournaledSignedTransaction[]> {
+    if (!this.inTransaction()) {
+      return this.runInTransaction(() =>
+        this.listJournaledSignedTransactions(recordID)
+      )
+    }
+    this.assertSession()
+    return this.queryJournaledSignedTransactions(recordID)
+  }
+
+  async compareAndSwapWithJournaledSignedTransactions(
+    recordID: string,
+    expectedVersion: number,
+    journaledSignedTransactions: readonly P2TRSignatureFraudJournaledSignedTransaction[],
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<boolean> {
+    if (!this.inTransaction()) {
+      return this.runInTransaction(() =>
+        this.compareAndSwapWithJournaledSignedTransactions(
+          recordID,
+          expectedVersion,
+          journaledSignedTransactions,
+          next
+        )
+      )
+    }
+    this.assertSession()
+    return this.compareAndSwapLocked(
+      recordID,
+      expectedVersion,
+      next,
+      undefined,
+      journaledSignedTransactions
+    )
+  }
+
+  private async queryJournaledSignedTransactions(
+    recordID: string
+  ): Promise<readonly P2TRSignatureFraudJournaledSignedTransaction[]> {
+    // The journal keeps each signed transaction once, under whichever record
+    // captured it first, and every other record whose signer returned it
+    // holds a response naming it.
+    const result = await this.options.session.query<{
+      transaction_hash: Buffer
+      chain_id: string | number
+      sender: Buffer
+      transaction_nonce: string | number
+    }>(
+      `WITH journal AS (
+           SELECT transaction_hash, record_id, chain_id, sender,
+                  transaction_nonce
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+           UNION ALL
+           SELECT transaction_hash, record_id, actual_chain_id, actual_sender,
+                  actual_nonce
+             FROM p2tr_signature_fraud_challenge_escaped_envelope
+       )
+       SELECT DISTINCT journal.transaction_hash, journal.chain_id,
+              journal.sender, journal.transaction_nonce
+         FROM journal
+        WHERE journal.record_id = decode($1, 'hex')
+           OR EXISTS (
+               SELECT 1
+                 FROM p2tr_signature_fraud_challenge_signer_response response
+                WHERE response.record_id = decode($1, 'hex')
+                  AND response.transaction_hash = journal.transaction_hash
+           )
+        ORDER BY journal.transaction_hash`,
+      [stripHex(bytes32(recordID, "Journaled transaction record ID"))]
+    )
+    return result.rows.map((row) => ({
+      transactionHash: prefixedHex(row.transaction_hash),
+      chainID: databaseSafeInteger(row.chain_id, "Journaled chain ID"),
+      sender: prefixedHex(row.sender),
+      nonce: databaseSafeInteger(row.transaction_nonce, "Journaled nonce"),
+    }))
   }
 
   async invalidateCanonicalProvenance(
@@ -2718,11 +3163,16 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         current.activeSignerInvocationStartedAtUnixMs !== undefined
       const preservePreparationClaim =
         unsignedPreparationInFlight || activePreparationInFlight
+      // A contested nonce burn signer may have returned bytes the record does
+      // not hold: an envelope too large for it, or bytes another record had
+      // already journaled. Its retained claim or signed burn stands for them.
       const escaped =
         current.signerInvocationStartedAtUnixMs !== undefined ||
         (current.preparedTransactionVariants?.length ?? 0) > 0 ||
         (current.unexpectedSignedArtifacts?.length ?? 0) > 0 ||
-        current.broadcastAttempts > 0
+        current.broadcastAttempts > 0 ||
+        current.contestedNonceBurnClaim !== undefined ||
+        current.contestedNonceBurn !== undefined
       const terminal = [
         "accepted-own",
         "satisfied-external",
@@ -2755,7 +3205,7 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           evidence.invalidatedAtUnixMs
         )
       }
-      const next: P2TRSignatureFraudChallengeOutboxRecord = {
+      const next = await this.shedJournaledResponseCopies({
         ...current,
         status: preservePreparationClaim
           ? "preparing"
@@ -2783,7 +3233,7 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           evidence.invalidatedAtUnixMs
         ),
         lastError: evidence.reason,
-      }
+      })
       const nextSerialized = assertCompactDurableOutboxRecord(next)
       if (!(await this.updateMutableState(current, next, nextSerialized))) {
         throw new Error("Canonical provenance invalidation CAS failed")
@@ -2802,6 +3252,117 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       transitioned.push(next)
     }
     return transitioned
+  }
+
+  /**
+   * A record's copy of a burn response repeats what the journal holds once
+   * the response's receipt names its bytes. A transition the record must
+   * take, which such copies left no room for, sheds them, newest first, until
+   * it fits; the journal and the claim or signed burn still stand for them.
+   * Copies of challenge responses go next, newest first, each only once the
+   * journal holds its exact bytes for the record. That pass leaves the record
+   * at least one copy, which the escape checks of migration 003 count as
+   * evidence that its signer escaped.
+   */
+  private async shedJournaledResponseCopies(
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<P2TRSignatureFraudChallengeOutboxRecord> {
+    let fitted = next
+    const copies = [...(next.unexpectedSignedArtifacts ?? [])]
+    for (
+      let index = copies.length - 1;
+      index >= 0 && !fitsCompactDurableOutboxRecordBound(fitted);
+      index--
+    ) {
+      const copy = copies[index]
+      if (
+        copy.contestedNonceBurnInvocationID === undefined ||
+        !(await this.hasSignerResponse(
+          bytes32(
+            copy.contestedNonceBurnInvocationID,
+            "Copied burn response invocation ID"
+          ),
+          hexValue(
+            copy.preparedTransaction.transactionHash,
+            "Copied burn response hash"
+          )
+        ))
+      ) {
+        continue
+      }
+      copies.splice(index, 1)
+      fitted = { ...fitted, unexpectedSignedArtifacts: [...copies] }
+    }
+    for (
+      let index = copies.length - 1;
+      index >= 0 &&
+      copies.length > 1 &&
+      !fitsCompactDurableOutboxRecordBound(fitted);
+      index--
+    ) {
+      const copy = copies[index]
+      if (
+        copy.contestedNonceBurnInvocationID !== undefined ||
+        !(await this.journalsChallengeResponseCopy(next.recordID, copy))
+      ) {
+        continue
+      }
+      copies.splice(index, 1)
+      fitted = { ...fitted, unexpectedSignedArtifacts: [...copies] }
+    }
+    return fitted
+  }
+
+  /**
+   * Whether the journal holds the exact bytes of a record's copy of a
+   * challenge response, under the record itself or under the capture that
+   * journaled them first, which the record's challenge signer response then
+   * names.
+   */
+  private async journalsChallengeResponseCopy(
+    recordID: string,
+    copy: P2TRSignatureFraudUnexpectedSignedArtifact
+  ): Promise<boolean> {
+    const result = await this.options.session.query(
+      `SELECT 1
+         FROM (
+             SELECT record_id, raw_transaction
+               FROM p2tr_signature_fraud_challenge_late_signed_artifact
+              WHERE transaction_hash = decode($2, 'hex')
+             UNION ALL
+             SELECT record_id, raw_transaction
+               FROM p2tr_signature_fraud_challenge_escaped_envelope
+              WHERE transaction_hash = decode($2, 'hex')
+         ) journal
+        WHERE journal.raw_transaction = decode($3, 'hex')
+          AND (
+              journal.record_id = decode($1, 'hex')
+              OR EXISTS (
+                  SELECT 1
+                    FROM p2tr_signature_fraud_challenge_signer_response response
+                   WHERE response.record_id = decode($1, 'hex')
+                     AND response.transaction_hash = decode($2, 'hex')
+                     AND NOT response.contested_nonce_burn
+              )
+          )
+        LIMIT 1`,
+      [
+        stripHex(bytes32(recordID, "Copied challenge response record ID")),
+        stripHex(
+          hexValue(
+            copy.preparedTransaction.transactionHash,
+            "Copied challenge response hash"
+          )
+        ),
+        stripHex(
+          hexValue(
+            copy.preparedTransaction.rawTransaction,
+            "Copied challenge response bytes"
+          )
+        ),
+      ]
+    )
+    return result.rows.length === 1
   }
 
   async listPage(
@@ -3103,7 +3664,8 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     recordID: string,
     expectedVersion: number,
     next: P2TRSignatureFraudChallengeOutboxRecord,
-    expectedProvenance?: P2TRSignatureFraudCanonicalProvenanceBinding
+    expectedProvenance?: P2TRSignatureFraudCanonicalProvenanceBinding,
+    checkedJournal?: readonly P2TRSignatureFraudJournaledSignedTransaction[]
   ): Promise<boolean> {
     const nextSerialized = assertCompactDurableOutboxRecord(next)
     const row = await this.lockRecord(recordID)
@@ -3121,6 +3683,27 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     ) {
       return false
     }
+    // Every capture that journals evidence for a record holds its lock, so
+    // the journal read under that lock is the one this swap commits against.
+    if (checkedJournal !== undefined) {
+      const checked = new Set(
+        checkedJournal.map(({ transactionHash }) =>
+          bytes32(transactionHash, "Checked journaled transaction hash")
+        )
+      )
+      const journaled = await this.queryJournaledSignedTransactions(recordID)
+      if (
+        journaled.some(
+          ({ transactionHash }) =>
+            !checked.has(bytes32(transactionHash, "Journaled transaction hash"))
+        )
+      ) {
+        return false
+      }
+    }
+    // Journal locks come before any lane lock, as in a capture of the same
+    // bytes.
+    await this.lockAddedSignedTransactionJournals(current, next)
     if (
       ((current.selectedLaneID === undefined &&
         next.selectedLaneID !== undefined) ||
@@ -4360,7 +4943,16 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       nonceConsumed?.consumingTransaction.blockNumber ??
       accepted?.transaction.blockNumber ??
       external!.transaction.blockNumber
-    const submittedArtifact = findSubmittedArtifact(record, transactionHash)
+    // The transaction that consumed the nonce is never one the record
+    // submitted, even when one of its signers returned it.
+    const submittedArtifact =
+      resolution.status === "terminal-nonce-consumed"
+        ? {
+            variantSequence: null,
+            lateArtifactID: null,
+            signerInvocationID: null,
+          }
+        : await this.findSubmittedArtifact(record, transactionHash)
     const kind =
       resolution.status === "terminal-reverted"
         ? "finalized-reverted"
@@ -4381,13 +4973,14 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           sender_account_nonce_at_finality, router_challenge_present,
           external_challenge_transaction_hash, external_challenge_block_hash,
           external_challenge_block_number, external_challenge_log_index,
-          evidence_digest, verified_at_unix_ms
+          evidence_digest, verified_at_unix_ms, submitted_signer_invocation_id
        ) VALUES (
           decode($1, 'hex'), decode($2, 'hex'), $3, decode($4, 'hex'), $5,
           $6, $7, decode($8, 'hex'), $9, $10, decode($11, 'hex'), $12,
           decode($13, 'hex'), $14, decode($15, 'hex'), $16, NULL,
           decode($17, 'hex'), $18, $19, $20, decode($21, 'hex'),
-          decode($22, 'hex'), $23, $24, decode($25, 'hex'), $26
+          decode($22, 'hex'), $23, $24, decode($25, 'hex'), $26,
+          decode($27, 'hex')
        )`,
       [
         stripHex(dispositionID),
@@ -4443,6 +5036,9 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         external?.submittedEvent.logIndex ?? null,
         stripHex(evidenceDigest),
         record.updatedAtUnixMs,
+        submittedArtifact.signerInvocationID === null
+          ? null
+          : stripHex(submittedArtifact.signerInvocationID),
       ]
     )
     for (const attestation of resolution.canonicalAttestations) {
@@ -4471,6 +5067,112 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           attestation.attestedAtUnixMs,
         ]
       )
+    }
+  }
+
+  /**
+   * The signed transaction of the record a disposition settles: a prepared
+   * variant, a late artifact journaled under the record, whether or not the
+   * record holds a copy of it, or bytes another record journaled first, which
+   * the record's own signer response at its reservation names. Such bytes
+   * settle the reservation only when the journal shows them signed by its
+   * sender at its nonce on its chain: a signer of another lane may have
+   * returned the same bytes, and its response names them as well.
+   */
+  private async findSubmittedArtifact(
+    record: P2TRSignatureFraudChallengeOutboxRecord,
+    transactionHash: string
+  ): Promise<{
+    variantSequence: number | null
+    lateArtifactID: string | null
+    signerInvocationID: string | null
+  }> {
+    const normalized = bytes32(transactionHash, "Disposition transaction hash")
+    const variant = record.preparedTransactionVariants?.find(
+      (variant) =>
+        hexValue(
+          variant.preparedTransaction.transactionHash,
+          "Prepared transaction hash"
+        ) === normalized
+    )
+    if (variant !== undefined) {
+      return {
+        variantSequence: variant.sequence,
+        lateArtifactID: null,
+        signerInvocationID: null,
+      }
+    }
+    const late = await this.options.session.query<{ artifact_id: Buffer }>(
+      `SELECT artifact_id
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact
+        WHERE record_id = decode($1, 'hex')
+          AND generation = $2
+          AND transaction_hash = decode($3, 'hex')`,
+      [
+        stripHex(bytes32(record.recordID, "Disposition record ID")),
+        record.generation,
+        stripHex(normalized),
+      ]
+    )
+    if (late.rows.length === 1) {
+      return {
+        variantSequence: null,
+        lateArtifactID: prefixedHex(late.rows[0].artifact_id),
+        signerInvocationID: null,
+      }
+    }
+    const reservation = record.reservedNonce
+    const response =
+      reservation === undefined
+        ? undefined
+        : await this.options.session.query<{ signer_invocation_id: Buffer }>(
+            `SELECT response.signer_invocation_id
+               FROM p2tr_signature_fraud_challenge_signer_response response
+              WHERE response.record_id = decode($1, 'hex')
+                AND response.transaction_hash = decode($2, 'hex')
+                AND response.expected_reservation_id = decode($3, 'hex')
+                AND (
+                    EXISTS (
+                        SELECT 1
+                          FROM p2tr_signature_fraud_challenge_late_signed_artifact artifact
+                         WHERE artifact.transaction_hash = response.transaction_hash
+                           AND artifact.chain_id = $4
+                           AND artifact.sender = decode($5, 'hex')
+                           AND artifact.transaction_nonce = $6
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                          FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+                         WHERE envelope.transaction_hash = response.transaction_hash
+                           AND envelope.actual_chain_id = $4
+                           AND envelope.actual_sender = decode($5, 'hex')
+                           AND envelope.actual_nonce = $6
+                    )
+                )
+              ORDER BY response.captured_at_unix_ms,
+                       response.signer_invocation_id
+              LIMIT 1`,
+            [
+              stripHex(bytes32(record.recordID, "Disposition record ID")),
+              stripHex(normalized),
+              stripHex(
+                hexValue(
+                  reservation.reservationID,
+                  "Disposition reservation ID"
+                )
+              ),
+              record.intent.chainID,
+              stripHex(address(reservation.sender, "Disposition sender")),
+              reservation.nonce,
+            ]
+          )
+    return {
+      variantSequence: null,
+      lateArtifactID: null,
+      signerInvocationID:
+        response === undefined || response.rows.length === 0
+          ? null
+          : prefixedHex(response.rows[0].signer_invocation_id),
     }
   }
 
@@ -4509,7 +5211,14 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       if (laneLock.rows.length !== 1) {
         throw new Error("Signer quarantine lacks its manifest-bound lane")
       }
-      await this.options.session.query(
+      // A lane holds one quarantine on its chain. A SERIALIZABLE transaction
+      // keeps the snapshot it took before the lane lock, so a quarantine
+      // another record committed since then is invisible to its read of the
+      // lane. PostgreSQL reports that conflict as a retryable serialization
+      // failure rather than skipping the row, and a repeated transaction sees
+      // the quarantine: a burn capture then records its response under it. A
+      // conflicting quarantine the transaction can see is an error of its own.
+      const inserted = await this.options.session.query(
         `INSERT INTO p2tr_signature_fraud_challenge_signer_quarantine (
             signer_quarantine_id, record_id, nonce_reservation_id, chain_id,
             signer_lane_id, signer_identity, expected_sender, expected_nonce,
@@ -4517,7 +5226,8 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
          ) VALUES (
             decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex'), $4,
             $5, $6, decode($7, 'hex'), $8, $9, decode($10, 'hex'), $11
-         )`,
+         )
+         ON CONFLICT DO NOTHING`,
         [
           stripHex(id),
           stripHex(bytes32(next.recordID, "Signer quarantine record ID")),
@@ -4539,6 +5249,9 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           quarantine.quarantinedAtUnixMs,
         ]
       )
+      if (inserted.rowCount !== 1) {
+        throw new Error("Signer lane already holds a quarantine on its chain")
+      }
     }
   }
 
@@ -4546,27 +5259,45 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
     current: P2TRSignatureFraudChallengeOutboxRecord,
     next: P2TRSignatureFraudChallengeOutboxRecord
   ): Promise<void> {
-    const currentHashes = new Set(
-      (current.unexpectedSignedArtifacts ?? []).map((artifact) =>
+    for (const artifact of addedUnexpectedArtifacts(current, next)) {
+      // The boundary this swap completes is the one whose signer returned the
+      // artifact.
+      await this.insertUnexpectedArtifact(
+        next,
+        artifact,
+        undefined,
+        current.activeSignerInvocationID
+      )
+    }
+  }
+
+  /**
+   * Takes the journal lock of every signed transaction a swap adds, in hash
+   * order, so that writers adding the same bytes queue on the journal before
+   * any of them locks a signer lane.
+   */
+  private async lockAddedSignedTransactionJournals(
+    current: P2TRSignatureFraudChallengeOutboxRecord,
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<void> {
+    const hashes = new Set(
+      addedUnexpectedArtifacts(current, next).map((artifact) =>
         hexValue(
           artifact.preparedTransaction.transactionHash,
           "Unexpected transaction hash"
         )
       )
     )
-    for (const artifact of next.unexpectedSignedArtifacts ?? []) {
-      const hash = hexValue(
-        artifact.preparedTransaction.transactionHash,
-        "Unexpected transaction hash"
-      )
-      if (!currentHashes.has(hash))
-        await this.insertUnexpectedArtifact(next, artifact)
+    for (const hash of [...hashes].sort()) {
+      await this.lockSignedTransactionJournal(hash)
     }
   }
 
   private validateUnexpectedArtifact(
     record: P2TRSignatureFraudChallengeOutboxRecord,
-    artifact: P2TRSignatureFraudUnexpectedSignedArtifact
+    artifact: P2TRSignatureFraudUnexpectedSignedArtifact,
+    laneQuarantineID?: string,
+    challengeQuarantine?: P2TRSignatureFraudSignerQuarantine
   ) {
     const reservation = record.reservedNonce
     if (reservation === undefined) {
@@ -4611,18 +5342,67 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       address(transaction.sender, "Unexpected signed sender") ===
         address(reservation.sender, "Reserved sender") &&
       transaction.nonce === reservation.nonce
-    const quarantine = sameLane
+    // A burn response may follow another, in flight at the same time, that
+    // already quarantined the lane for a different fault, or arrive once
+    // another record has quarantined it. The lane keeps that one quarantine,
+    // which backs every later burn envelope, and any challenge envelope of a
+    // record whose own burn may have quarantined the lane first.
+    const burnResponse = artifact.contestedNonceBurnInvocationID !== undefined
+    // That quarantine may describe the burn's fault, so it never classifies
+    // a challenge envelope it keeps: the quarantine the challenge's caller
+    // derived for this reservation must say how the bytes left the lane, as
+    // the record's own latest wrong-lane quarantine must for an envelope it
+    // keeps itself. Bytes a burn returned thus never complete the challenge.
+    const recordQuarantine = sameLane
       ? undefined
-      : [...(record.signerQuarantines ?? [])]
+      : burnResponse
+      ? [...(record.signerQuarantines ?? [])]
           .reverse()
           .find(
             (candidate) =>
-              candidate.reasonCode === "wrong-chain" ||
-              candidate.reasonCode === "wrong-sender" ||
-              candidate.reasonCode === "wrong-nonce" ||
-              candidate.reasonCode === "ambiguous-signer-invocation"
+              candidate.laneID === reservation.laneID &&
+              candidate.signerIdentity === reservation.signerIdentity
           )
-    if (!sameLane && quarantine === undefined) {
+      : laneQuarantineID !== undefined
+      ? challengeQuarantine !== undefined &&
+        WRONG_LANE_SIGNER_QUARANTINE_REASONS.includes(
+          challengeQuarantine.reasonCode
+        ) &&
+        quarantinesReservation(challengeQuarantine, reservation)
+        ? challengeQuarantine
+        : undefined
+      : [...(record.signerQuarantines ?? [])]
+          .reverse()
+          .find((candidate) =>
+            WRONG_LANE_SIGNER_QUARANTINE_REASONS.includes(candidate.reasonCode)
+          )
+    if (!sameLane && !burnResponse) {
+      if (recordQuarantine === undefined) {
+        throw new Error(
+          "Escaped wrong-lane envelope lacks signer quarantine evidence"
+        )
+      }
+      if (
+        !classifiesWrongLaneEnvelope(
+          recordQuarantine.reasonCode,
+          record.intent.chainID,
+          reservation,
+          transaction
+        )
+      ) {
+        throw new Error(
+          "Escaped wrong-lane envelope does not match its signer quarantine reason"
+        )
+      }
+    }
+    const quarantineID = sameLane
+      ? undefined
+      : laneQuarantineID !== undefined
+      ? laneQuarantineID
+      : recordQuarantine === undefined
+      ? undefined
+      : signerQuarantineID(recordQuarantine)
+    if (!sameLane && quarantineID === undefined) {
       throw new Error(
         "Escaped wrong-lane envelope lacks signer quarantine evidence"
       )
@@ -4634,8 +5414,54 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       transactionType,
       reason,
       sameLane,
-      quarantine,
+      quarantineID,
     }
+  }
+
+  /**
+   * Takes the lock every signer quarantine insert for the reserved lane takes
+   * first, then returns that lane's quarantine on the record's chain, if any,
+   * whichever record holds it.
+   */
+  private async lockLaneSignerQuarantine(
+    record: P2TRSignatureFraudChallengeOutboxRecord,
+    reservation: P2TRSignatureFraudBoundNonceReservation
+  ): Promise<string | undefined> {
+    await this.options.session.query(
+      `SELECT 1
+         FROM p2tr_signature_fraud_signer_lane_configuration
+        WHERE activation_manifest_hash = decode($1, 'hex')
+          AND chain_id = $2
+          AND signer_lane_id = $3
+          AND signer_identity = $4
+          AND sender = decode($5, 'hex')
+          FOR UPDATE`,
+      [
+        stripHex(
+          bytes32(
+            record.feePolicyManifest.activationManifestHash,
+            "Quarantined lane manifest hash"
+          )
+        ),
+        record.intent.chainID,
+        reservation.laneID,
+        reservation.signerIdentity,
+        stripHex(address(reservation.sender, "Quarantine sender")),
+      ]
+    )
+    const quarantine = await this.options.session.query<{
+      signer_quarantine_id: Buffer
+    }>(
+      `SELECT signer_quarantine_id
+         FROM p2tr_signature_fraud_challenge_signer_quarantine
+        WHERE chain_id = $1
+          AND signer_lane_id = $2
+          AND signer_identity = $3`,
+      [record.intent.chainID, reservation.laneID, reservation.signerIdentity]
+    )
+    return quarantine.rows.length === 0
+      ? undefined
+      : prefixedHex(quarantine.rows[0].signer_quarantine_id)
   }
 
   private async findPersistedUnexpectedArtifact(
@@ -4660,15 +5486,195 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
         stripHex(bytes32(transactionHash, "Unexpected transaction hash")),
       ]
     )
+    if (result.rows.length === 0) {
+      // Bytes another capture journaled first stay under that capture's
+      // record. This record's challenge signer response to them, recorded
+      // when it captured them, stands for them instead.
+      return (await this.hasChallengeSignerResponse(recordID, transactionHash))
+        ? this.findJournaledSignedTransaction(transactionHash)
+        : undefined
+    }
+    return result.rows[0].payload_omitted_for_size
+      ? "metadata-only"
+      : "complete"
+  }
+
+  private async hasChallengeSignerResponse(
+    recordID: string,
+    transactionHash: string
+  ): Promise<boolean> {
+    const result = await this.options.session.query(
+      `SELECT 1
+         FROM p2tr_signature_fraud_challenge_signer_response
+        WHERE record_id = decode($1, 'hex')
+          AND transaction_hash = decode($2, 'hex')
+          AND NOT contested_nonce_burn
+        LIMIT 1`,
+      [
+        stripHex(bytes32(recordID, "Signer response record ID")),
+        stripHex(bytes32(transactionHash, "Signer response transaction hash")),
+      ]
+    )
+    return result.rows.length === 1
+  }
+
+  /**
+   * Each signed transaction is journaled once across both forensic tables,
+   * under whichever record captured it first.
+   */
+  private async findJournaledSignedTransaction(
+    transactionHash: string
+  ): Promise<"complete" | "metadata-only" | undefined> {
+    const result = await this.options.session.query<{
+      payload_omitted_for_size: boolean
+    }>(
+      `SELECT payload_omitted_for_size
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact
+        WHERE transaction_hash = decode($1, 'hex')
+       UNION ALL
+       SELECT payload_omitted_for_size
+         FROM p2tr_signature_fraud_challenge_escaped_envelope
+        WHERE transaction_hash = decode($1, 'hex')
+       LIMIT 1`,
+      [stripHex(bytes32(transactionHash, "Journaled transaction hash"))]
+    )
     if (result.rows.length === 0) return undefined
     return result.rows[0].payload_omitted_for_size
       ? "metadata-only"
       : "complete"
   }
 
+  /**
+   * Serializes every capture of one signed transaction, whichever record and
+   * lane it came back to, so the first journals the bytes and each later one
+   * finds them journaled. Every writer takes it after its record lock and
+   * before any signer lane lock. At READ COMMITTED the statements after the
+   * wait see the earlier capture's commit. A SERIALIZABLE transaction keeps
+   * the snapshot it took before the wait, so its own journal write then fails
+   * as a retryable serialization error and the caller repeats the capture.
+   */
+  private async lockSignedTransactionJournal(
+    transactionHash: string
+  ): Promise<void> {
+    await this.options.session.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [
+        `p2tr-signed-transaction-journal:${stripHex(
+          bytes32(transactionHash, "Journaled transaction hash")
+        )}`,
+      ]
+    )
+  }
+
+  private async hasSignerResponse(
+    signerInvocationID: string,
+    transactionHash: string
+  ): Promise<boolean> {
+    const result = await this.options.session.query(
+      `SELECT 1
+         FROM p2tr_signature_fraud_challenge_signer_response
+        WHERE signer_invocation_id = decode($1, 'hex')
+          AND transaction_hash = decode($2, 'hex')`,
+      [
+        stripHex(bytes32(signerInvocationID, "Signer response invocation ID")),
+        stripHex(bytes32(transactionHash, "Signer response transaction hash")),
+      ]
+    )
+    return result.rows.length === 1
+  }
+
+  /**
+   * Whether the record's own burn signer returned these bytes, while neither
+   * a challenge envelope the record journaled itself nor this challenge
+   * invocation's own response records them yet.
+   */
+  private async answersOwnBurnResponse(
+    recordID: string,
+    challengeInvocationID: string,
+    transactionHash: string
+  ): Promise<boolean> {
+    const result = await this.options.session.query(
+      `SELECT 1
+         FROM p2tr_signature_fraud_challenge_signer_response burn
+        WHERE burn.record_id = decode($1, 'hex')
+          AND burn.transaction_hash = decode($2, 'hex')
+          AND burn.contested_nonce_burn
+          AND NOT EXISTS (
+              SELECT 1
+                FROM p2tr_signature_fraud_challenge_late_signed_artifact artifact
+               WHERE artifact.record_id = burn.record_id
+                 AND artifact.transaction_hash = burn.transaction_hash
+                 AND artifact.contested_nonce_burn_invocation_id IS NULL
+          )
+          AND NOT EXISTS (
+              SELECT 1
+                FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+               WHERE envelope.record_id = burn.record_id
+                 AND envelope.transaction_hash = burn.transaction_hash
+                 AND envelope.contested_nonce_burn_invocation_id IS NULL
+          )
+          AND NOT EXISTS (
+              SELECT 1
+                FROM p2tr_signature_fraud_challenge_signer_response challenge
+               WHERE challenge.signer_invocation_id = decode($3, 'hex')
+                 AND challenge.transaction_hash = burn.transaction_hash
+          )
+        LIMIT 1`,
+      [
+        stripHex(bytes32(recordID, "Burn response record ID")),
+        stripHex(bytes32(transactionHash, "Burn response transaction hash")),
+        stripHex(
+          bytes32(challengeInvocationID, "Challenge response invocation ID")
+        ),
+      ]
+    )
+    return result.rows.length === 1
+  }
+
+  private async insertSignerResponse(
+    record: P2TRSignatureFraudChallengeOutboxRecord,
+    signerInvocationID: string,
+    transactionHash: string,
+    laneQuarantineID: string,
+    capturedAtUnixMs: number,
+    contestedNonceBurn: boolean
+  ): Promise<void> {
+    const reservation = record.reservedNonce
+    if (reservation === undefined) {
+      throw new Error("Signer response lacks its reservation")
+    }
+    await this.options.session.query(
+      `INSERT INTO p2tr_signature_fraud_challenge_signer_response (
+          signer_invocation_id, transaction_hash, record_id,
+          contested_nonce_burn, expected_reservation_id, signer_quarantine_id,
+          captured_at_unix_ms
+       ) VALUES (
+          decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex'), $4,
+          decode($5, 'hex'), decode($6, 'hex'), $7
+       )`,
+      [
+        stripHex(bytes32(signerInvocationID, "Signer response invocation ID")),
+        stripHex(bytes32(transactionHash, "Signer response transaction hash")),
+        stripHex(bytes32(record.recordID, "Signer response record ID")),
+        contestedNonceBurn,
+        stripHex(
+          bytes32(
+            reservation.reservationID.toPrefixedString(),
+            "Signer response reservation ID"
+          )
+        ),
+        stripHex(bytes32(laneQuarantineID, "Signer response quarantine ID")),
+        unixMilliseconds(capturedAtUnixMs, "Signer response capture time"),
+      ]
+    )
+  }
+
   private async insertUnexpectedArtifact(
     record: P2TRSignatureFraudChallengeOutboxRecord,
-    artifact: P2TRSignatureFraudUnexpectedSignedArtifact
+    artifact: P2TRSignatureFraudUnexpectedSignedArtifact,
+    laneQuarantineID?: string,
+    activeSignerInvocationID?: string,
+    challengeQuarantine?: P2TRSignatureFraudSignerQuarantine
   ): Promise<boolean> {
     const {
       reservation,
@@ -4677,8 +5683,16 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
       transactionType,
       reason,
       sameLane,
-      quarantine,
-    } = this.validateUnexpectedArtifact(record, artifact)
+      quarantineID,
+    } = this.validateUnexpectedArtifact(
+      record,
+      artifact,
+      laneQuarantineID,
+      challengeQuarantine
+    )
+    await this.lockSignedTransactionJournal(
+      hexValue(transaction.transactionHash, "Unexpected transaction hash")
+    )
     const calldata = hexData(transaction.calldata, "Unexpected calldata")
     const rawTransaction = hexData(
       transaction.rawTransaction,
@@ -4706,14 +5720,14 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
             transaction_hash, sender, transaction_nonce,
             transaction_type, gas_limit, max_fee_per_gas,
             max_priority_fee_per_gas, captured_at_unix_ms, reason,
-            reason_digest
+            reason_digest, contested_nonce_burn_invocation_id
          ) VALUES (
             decode($1, 'hex'), decode($2, 'hex'), $3, decode($4, 'hex'),
             decode($5, 'hex'), $6, $7, $8, decode($9, 'hex'),
             decode($10, 'hex'), decode($11, 'hex'), $12,
             decode($13, 'hex'), $14, $15, $16, decode($17, 'hex'),
             decode($18, 'hex'), $19, $20, $21, $22, $23, $24, $25,
-            decode($26, 'hex')
+            decode($26, 'hex'), decode($27, 'hex')
          )`,
         [
           stripHex(hexValue(transaction.transactionHash, "Late artifact ID")),
@@ -4771,14 +5785,40 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           artifact.capturedAtUnixMs,
           reason,
           stripHex(hashText(reason)),
+          optionalStripHex(
+            artifact.contestedNonceBurnInvocationID,
+            "Late artifact burn invocation ID"
+          ),
         ]
       )
       return !payloadOmittedForSize
     }
-    if (quarantine === undefined) {
+    if (quarantineID === undefined) {
       throw new Error(
         "Escaped wrong-lane envelope lacks signer quarantine evidence"
       )
+    }
+    // Another capture, such as a contested nonce burn on another record, may
+    // already have journaled these wrong-lane bytes under its own quarantine.
+    // The challenge signer of this record's active or nonce-consumed boundary
+    // returned them as well, so this record journals that response instead of
+    // a second copy.
+    if (
+      artifact.contestedNonceBurnInvocationID === undefined &&
+      activeSignerInvocationID !== undefined &&
+      (await this.findJournaledSignedTransaction(
+        hexValue(transaction.transactionHash, "Escaped transaction hash")
+      )) !== undefined
+    ) {
+      await this.insertSignerResponse(
+        record,
+        activeSignerInvocationID,
+        hexValue(transaction.transactionHash, "Escaped transaction hash"),
+        quarantineID,
+        artifact.capturedAtUnixMs,
+        false
+      )
+      return !payloadOmittedForSize
     }
     let actualGuardID = hashStructured({
       domain: "tbtc-p2tr-signature-fraud-escaped-nonce-guard-v1",
@@ -4916,18 +5956,19 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           transaction_type, to_address, calldata, transaction_value,
           raw_transaction, payload_omitted_for_size, calldata_byte_length,
           raw_transaction_byte_length, transaction_hash,
-          captured_at_unix_ms
+          captured_at_unix_ms, contested_nonce_burn_invocation_id
        ) VALUES (
           decode($1, 'hex'), decode($2, 'hex'), decode($3, 'hex'),
           decode($4, 'hex'), decode($5, 'hex'), decode($6, 'hex'), $7, $8,
           $9, $10, decode($11, 'hex'), $12, decode($13, 'hex'), $14,
           $15, $16, $17, decode($18, 'hex'), decode($19, 'hex'), $20,
-          decode($21, 'hex'), $22, $23, $24, decode($25, 'hex'), $26
+          decode($21, 'hex'), $22, $23, $24, decode($25, 'hex'), $26,
+          decode($27, 'hex')
        )`,
       [
         stripHex(hexValue(transaction.transactionHash, "Escaped envelope ID")),
         stripHex(bytes32(record.recordID, "Escaped envelope record ID")),
-        stripHex(signerQuarantineID(quarantine)),
+        stripHex(quarantineID),
         stripHex(
           bytes32(artifact.expectedReservationID, "Expected reservation ID")
         ),
@@ -4957,6 +5998,10 @@ export class PostgresP2TRSignatureFraudChallengeOutboxStore
           hexValue(transaction.transactionHash, "Escaped transaction hash")
         ),
         artifact.capturedAtUnixMs,
+        optionalStripHex(
+          artifact.contestedNonceBurnInvocationID,
+          "Escaped envelope burn invocation ID"
+        ),
       ]
     )
     if (transaction.chainID === 0) {
@@ -5508,6 +6553,7 @@ const DURABLE_UNEXPECTED_ARTIFACT_KEYS = new Set([
   "expectedReservationID",
   "capturedAtUnixMs",
   "reason",
+  "contestedNonceBurnInvocationID",
 ])
 
 const DURABLE_PREPARATION_LEASE_KEYS = new Set(["owner", "expiresAtUnixMs"])
@@ -5756,6 +6802,16 @@ function assertCompactDurableOutboxRecord(
     throw new Error("Durable outbox record exceeds the compact evidence bound")
   }
   return serialized
+}
+
+function fitsCompactDurableOutboxRecordBound(
+  record: P2TRSignatureFraudChallengeOutboxRecord,
+  reservedBytes = 0
+): boolean {
+  return (
+    Buffer.byteLength(JSON.stringify(serializeJSON(record)), "utf8") <=
+    MAX_DURABLE_OUTBOX_RECORD_BYTES - reservedBytes
+  )
 }
 
 function assertContestedNonceBurnClaim(
@@ -6741,32 +7797,76 @@ function signerQuarantineID(
   })
 }
 
-function findSubmittedArtifact(
-  record: P2TRSignatureFraudChallengeOutboxRecord,
-  transactionHash: string
-): { variantSequence: number | null; lateArtifactID: string | null } {
-  const normalized = bytes32(transactionHash, "Disposition transaction hash")
-  const variant = record.preparedTransactionVariants?.find(
-    (variant) =>
-      hexValue(
-        variant.preparedTransaction.transactionHash,
-        "Prepared transaction hash"
-      ) === normalized
+const WRONG_LANE_SIGNER_QUARANTINE_REASONS: readonly P2TRSignatureFraudSignerQuarantine["reasonCode"][] =
+  ["wrong-chain", "wrong-sender", "wrong-nonce", "ambiguous-signer-invocation"]
+
+/** Whether a quarantine was derived for exactly this nonce reservation. */
+function quarantinesReservation(
+  quarantine: P2TRSignatureFraudSignerQuarantine,
+  reservation: P2TRSignatureFraudBoundNonceReservation
+): boolean {
+  return (
+    quarantine.laneID === reservation.laneID &&
+    quarantine.signerIdentity === reservation.signerIdentity &&
+    address(quarantine.expectedSender, "Quarantine expected sender") ===
+      address(reservation.sender, "Reserved sender") &&
+    quarantine.expectedNonce === reservation.nonce &&
+    quarantine.reservationID !== undefined &&
+    hexValue(quarantine.reservationID, "Quarantine reservation ID") ===
+      hexValue(reservation.reservationID, "Reservation ID")
   )
-  if (variant !== undefined) {
-    return { variantSequence: variant.sequence, lateArtifactID: null }
+}
+
+/**
+ * Whether a wrong-lane reason says how signed bytes left the reserved lane,
+ * by the rule the escaped-envelope trigger applies to the quarantine a
+ * record's own envelope cites.
+ */
+function classifiesWrongLaneEnvelope(
+  reasonCode: P2TRSignatureFraudSignerQuarantine["reasonCode"],
+  expectedChainID: number,
+  reservation: P2TRSignatureFraudBoundNonceReservation,
+  transaction: { chainID: number; sender: string; nonce: number }
+): boolean {
+  const sameChain = transaction.chainID === expectedChainID
+  const sameSender =
+    address(transaction.sender, "Escaped sender") ===
+    address(reservation.sender, "Reserved sender")
+  switch (reasonCode) {
+    case "wrong-chain":
+      return !sameChain
+    case "wrong-sender":
+      return sameChain && !sameSender
+    case "wrong-nonce":
+      return sameChain && sameSender && transaction.nonce !== reservation.nonce
+    case "ambiguous-signer-invocation":
+      return true
+    default:
+      return false
   }
-  const late = record.unexpectedSignedArtifacts?.find(
-    (artifact) =>
+}
+
+function addedUnexpectedArtifacts(
+  current: P2TRSignatureFraudChallengeOutboxRecord,
+  next: P2TRSignatureFraudChallengeOutboxRecord
+): P2TRSignatureFraudUnexpectedSignedArtifact[] {
+  const currentHashes = new Set(
+    (current.unexpectedSignedArtifacts ?? []).map((artifact) =>
       hexValue(
         artifact.preparedTransaction.transactionHash,
-        "Late transaction hash"
-      ) === normalized
+        "Unexpected transaction hash"
+      )
+    )
   )
-  return {
-    variantSequence: null,
-    lateArtifactID: late === undefined ? null : normalized,
-  }
+  return (next.unexpectedSignedArtifacts ?? []).filter(
+    (artifact) =>
+      !currentHashes.has(
+        hexValue(
+          artifact.preparedTransaction.transactionHash,
+          "Unexpected transaction hash"
+        )
+      )
+  )
 }
 
 function hasSignedTransactionHash(

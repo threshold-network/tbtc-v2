@@ -23,7 +23,11 @@ const postgresURL = process.env.P2TR_WATCHTOWER_TEST_POSTGRES_URL
 // accidental edits remain visible, while allowing intentional schema resets
 // before the first deployment.
 const CURRENT_PREPRODUCTION_OUTBOX_MIGRATION_CHECKSUM =
-  "a9c34cd4e6fce6caaa715089bbf0edbd71fa201e10226901f98bc93a365a07d0"
+  "a892720035409aa5506f50f40b727e584e5263ba5f6af1ba6d4af54ad71b9585"
+// Migration 017 is pre-production as well and is reset in place like 003, so
+// its body is pinned the same way.
+const CURRENT_PREPRODUCTION_SIGNER_BOUNDARY_FINALITY_MIGRATION_CHECKSUM =
+  "df6de9f8d0ce29c0945b080ce2ffe9706475473bbff28ce8e419b318e3206ba6"
 
 describe("P2TR watchtower migration bodies", () => {
   it("pins the current pre-production migration 003 checksum", async () => {
@@ -37,6 +41,20 @@ describe("P2TR watchtower migration bodies", () => {
     assert.equal(
       createHash("sha256").update(migration).digest("hex"),
       CURRENT_PREPRODUCTION_OUTBOX_MIGRATION_CHECKSUM
+    )
+  })
+
+  it("pins the current pre-production migration 017 checksum", async () => {
+    const migration = await readFile(
+      new URL(
+        "../migrations/017_p2tr_signer_boundary_nonce_finality.sql",
+        import.meta.url
+      )
+    )
+
+    assert.equal(
+      createHash("sha256").update(migration).digest("hex"),
+      CURRENT_PREPRODUCTION_SIGNER_BOUNDARY_FINALITY_MIGRATION_CHECKSUM
     )
   })
 

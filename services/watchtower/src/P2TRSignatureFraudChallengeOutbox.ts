@@ -640,6 +640,12 @@ export type P2TRSignatureFraudUnexpectedSignedArtifact = {
   expectedReservationID: string
   capturedAtUnixMs: number
   reason: string
+  /**
+   * Set only for bytes a contested nonce burn signer returned: the invocation
+   * ID of the burn claim they answer. That retained claim, not the original
+   * signer boundary, anchors their capture.
+   */
+  contestedNonceBurnInvocationID?: string
 }
 
 export type P2TRSignatureFraudVoidedNonceReservation = {
@@ -858,11 +864,11 @@ export type P2TRSignatureFraudNonceConsumptionEvidence = {
  * tombstones should not be trusted for `never-invoked`.
  */
 export type P2TRSignatureFraudSignerInvocationTombstone = {
-  /** Must name the same invocation the resolution speaks for. */
-  signerInvocationID: string
   /**
    * The invocation ID the provider tombstoned: the request-binding ID it was
-   * handed, so the same value as `signerInvocationID` for version 5 evidence.
+   * handed, so the resolution's own `signerInvocationID` for version 5
+   * evidence. The provider's receipt fields are carried as-is, hex-encoded,
+   * and name the invocation exactly once.
    */
   invocationID: string
   /**
@@ -874,6 +880,13 @@ export type P2TRSignatureFraudSignerInvocationTombstone = {
   /** SHA-256 digest of the exact authenticated receipt bytes. */
   receiptDigest: string
   tombstonedAtUnixMs: number
+  /**
+   * Read only for version 4 evidence, whose callers repeated the resolution's
+   * `signerInvocationID` inside the tombstone and whose digest bound that copy.
+   * An exact version 4 replay must carry it unchanged; version 5 evidence
+   * neither needs nor reads it.
+   */
+  signerInvocationID?: string
 }
 
 export type P2TRSignatureFraudIndependentSignerBoundaryResolution = {
@@ -910,8 +923,11 @@ export type P2TRSignatureFraudIndependentSignerBoundaryResolution = {
 }
 
 /**
- * Derives the legacy boundary-tuple identity retained as an independent
- * tombstone binding alongside PR 1048's full request-binding invocation ID.
+ * Derives the deterministic boundary-tuple invocation ID. The signer is handed
+ * the request-binding invocation ID instead, so a version 5 provider tombstone
+ * never names this one. It remains the provider invocation ID recorded for a
+ * resolution without a tombstone, and the tombstone identity that replayed
+ * version 4 evidence was accepted under.
  */
 export const computeP2TRSignatureFraudLegacySignerInvocationID = (binding: {
   recordID: string
@@ -1087,9 +1103,16 @@ const computeVersionedSignerBoundaryResolutionEvidenceDigest = (
         "hex"
       )
     )
+    // As in the PostgreSQL trigger, a version 5 tombstone binds the
+    // resolution's own invocation ID: the receipt names the invocation it
+    // closed, and validation requires that to be the boundary this resolution
+    // speaks for. Version 4 bound the copy its caller repeated inside the
+    // tombstone instead.
     .update(
       tombstone === undefined
         ? Buffer.alloc(32)
+        : evidenceVersion === 5
+        ? Buffer.from(signerInvocationID.slice(2), "hex")
         : Buffer.from(
             normalizeBytes32(
               tombstone.signerInvocationID,
@@ -1294,10 +1317,6 @@ const validateVersionedIndependentSignerBoundaryResolution = (
             )
           }
           return {
-            signerInvocationID: normalizeBytes32(
-              resolution.providerTombstone.signerInvocationID,
-              "Orphaned signer boundary tombstone invocation ID"
-            ),
             invocationID: normalizeBytes32(
               resolution.providerTombstone.invocationID,
               "Orphaned signer boundary provider invocation ID"
@@ -1311,18 +1330,35 @@ const validateVersionedIndependentSignerBoundaryResolution = (
               resolution.providerTombstone.tombstonedAtUnixMs,
               "Orphaned signer boundary tombstone time"
             ),
+            ...(evidenceVersion === 5
+              ? {}
+              : {
+                  signerInvocationID: normalizeBytes32(
+                    resolution.providerTombstone.signerInvocationID,
+                    "Orphaned signer boundary tombstone invocation ID"
+                  ),
+                }),
           }
         })()
   if (
     providerTombstone !== undefined &&
-    (providerTombstone.signerInvocationID !== signerInvocationID ||
-      providerTombstone.receiptDigest !==
-        `0x${createHash("sha256")
-          .update(Buffer.from(providerTombstone.receipt.slice(2), "hex"))
-          .digest("hex")}`)
+    providerTombstone.receiptDigest !==
+      `0x${createHash("sha256")
+        .update(Buffer.from(providerTombstone.receipt.slice(2), "hex"))
+        .digest("hex")}`
   ) {
     throw new Error(
-      "Orphaned signer boundary tombstone does not authenticate the exact invocation and receipt"
+      "Orphaned signer boundary tombstone does not authenticate its exact receipt"
+    )
+  }
+  // The copy a version 4 caller repeated inside its tombstone had to name this
+  // same invocation, and an exact replay must still do so.
+  if (
+    providerTombstone?.signerInvocationID !== undefined &&
+    providerTombstone.signerInvocationID !== signerInvocationID
+  ) {
+    throw new Error(
+      "Orphaned signer boundary tombstone does not name the exact invocation"
     )
   }
   const boundaryStartedAtUnixMs = requireUnixMilliseconds(
@@ -1370,10 +1406,10 @@ const validateVersionedIndependentSignerBoundaryResolution = (
           resolution.signedTransactionHash,
           "Orphaned signer boundary signed transaction hash"
         )
-  // A provider can only tombstone the invocation ID it was handed. Version 5
-  // hands the signer the request-binding invocation ID. Version 4 evidence
-  // predates that request binding, when the signer was handed the
-  // deterministic boundary tuple instead.
+  // A provider can only tombstone the invocation ID it was handed, which is
+  // the request-binding signer invocation ID. Version 4 evidence was accepted
+  // under the earlier rule that a tombstone names the deterministic boundary
+  // tuple instead, and an exact replay of it must still match that rule.
   const expectedTombstoneInvocationID =
     evidenceVersion === 5
       ? signerInvocationID
@@ -1392,7 +1428,6 @@ const validateVersionedIndependentSignerBoundaryResolution = (
     }
     if (
       providerTombstone.invocationID !== expectedTombstoneInvocationID ||
-      providerTombstone.signerInvocationID !== signerInvocationID ||
       providerTombstone.tombstonedAtUnixMs < invokedAtUnixMs ||
       providerTombstone.tombstonedAtUnixMs > resolvedAtUnixMs
     ) {
@@ -2331,6 +2366,42 @@ export interface P2TRSignatureFraudChallengeOutboxStore
     signerQuarantine?: P2TRSignatureFraudSignerQuarantine
   ): Promise<P2TRSignatureFraudChallengeOutboxRecord>
   /**
+   * Records that a contested nonce burn signer returned bytes no signed
+   * transaction can be recovered from. The exact retained burn claim, or the
+   * signed burn that replaced it under the same invocation ID, must anchor
+   * the response. The lane takes `signerQuarantine`, whose reason becomes the
+   * record's last error, unless it already holds a quarantine on the chain,
+   * and the quarantine stands even when the record has no room to copy it.
+   */
+  quarantineUnparseableContestedNonceBurn(
+    recordID: string,
+    expectedProvenanceFingerprint: string,
+    contestedNonceBurnInvocationID: string,
+    signerQuarantine: P2TRSignatureFraudSignerQuarantine
+  ): Promise<P2TRSignatureFraudChallengeOutboxRecord>
+  /**
+   * Every signed transaction the forensic journal keeps for the record: bytes
+   * journaled under it, and bytes another record journaled that its signers
+   * returned as well. A record may hold no copy of them, so reconciliation
+   * reads their authenticated hash and lane here.
+   */
+  listJournaledSignedTransactions(
+    recordID: string
+  ): Promise<readonly P2TRSignatureFraudJournaledSignedTransaction[]>
+  /**
+   * Compare-and-swap for a reconciliation verdict checked against
+   * `journaledSignedTransactions`, an earlier read of the journal. A capture
+   * may journal a signed transaction without changing the record, so the swap
+   * also fails while the journal holds one the verdict was not checked
+   * against.
+   */
+  compareAndSwapWithJournaledSignedTransactions(
+    recordID: string,
+    expectedVersion: number,
+    journaledSignedTransactions: readonly P2TRSignatureFraudJournaledSignedTransaction[],
+    next: P2TRSignatureFraudChallengeOutboxRecord
+  ): Promise<boolean>
+  /**
    * Atomically appends the canonical rollback tombstone linkage and transitions
    * every matching generation. Implementations must persist an activation-
    * blocking incident for any escaped signed or broadcast artifact.
@@ -2378,9 +2449,22 @@ export type P2TRSignatureFraudChallengeOutboxReconciliationContext = {
   preparedTransactions: readonly P2TRSignatureFraudPreparedChallengeTransaction[]
   reservedNonce?: P2TRSignatureFraudBoundNonceReservation
   unexpectedSignedArtifacts: readonly P2TRSignatureFraudUnexpectedSignedArtifact[]
+  /** Includes signed transactions the record holds no copy of. */
+  journaledSignedTransactions: readonly P2TRSignatureFraudJournaledSignedTransaction[]
   broadcastAttempts: number
   reconciliationAttempts: number
   lastBroadcastAtUnixMs?: number
+}
+
+/**
+ * The authenticated hash of a journaled signed transaction, and the chain,
+ * sender and nonce it spends.
+ */
+export type P2TRSignatureFraudJournaledSignedTransaction = {
+  transactionHash: string
+  chainID: number
+  sender: string
+  nonce: number
 }
 
 export interface P2TRSignatureFraudChallengeOutboxReconciler {
@@ -4222,7 +4306,12 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     }
 
     let resolution: P2TRSignatureFraudChallengeOutboxResolution
+    let journaledSignedTransactions:
+      | readonly P2TRSignatureFraudJournaledSignedTransaction[]
+      | undefined
     try {
+      journaledSignedTransactions =
+        await this.store.listJournaledSignedTransactions(current.recordID)
       const context: P2TRSignatureFraudChallengeOutboxReconciliationContext = {
         recordID: current.recordID,
         generation: current.generation,
@@ -4235,6 +4324,7 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         ),
         reservedNonce: current.reservedNonce,
         unexpectedSignedArtifacts: current.unexpectedSignedArtifacts ?? [],
+        journaledSignedTransactions,
         broadcastAttempts: current.broadcastAttempts,
         reconciliationAttempts: current.reconciliationAttempts,
         lastBroadcastAtUnixMs: current.lastBroadcastAtUnixMs,
@@ -4246,7 +4336,8 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         current,
         resolution,
         this.reconciler.finalityConfirmationBlocks,
-        this.reconciler.canonicalSubmissionSelectors
+        this.reconciler.canonicalSubmissionSelectors,
+        journaledSignedTransactions
       )
       if (resolution.status !== "pending" && resolution.status !== "unknown") {
         const verification =
@@ -4326,7 +4417,18 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         break
     }
 
-    await this.store.compareAndSwap(key, current.version, next)
+    // The journal can take a signed transaction without the record changing,
+    // so the verdict commits only against the journal it was checked against.
+    if (journaledSignedTransactions === undefined) {
+      await this.store.compareAndSwap(key, current.version, next)
+    } else {
+      await this.store.compareAndSwapWithJournaledSignedTransactions(
+        key,
+        current.version,
+        journaledSignedTransactions,
+        next
+      )
+    }
     return this.requireRecord(key)
   }
 
@@ -5759,6 +5861,7 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
     // lane. PostgreSQL requires that lane mismatch classification before it
     // will append the wrong-lane bytes and their quarantine evidence.
     const reasonCode =
+      reservationMismatch === "wrong-chain" ||
       reservationMismatch === "wrong-sender" ||
       reservationMismatch === "wrong-nonce"
         ? reservationMismatch
@@ -5839,10 +5942,15 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         (quarantine) =>
           quarantine.laneID === reservation.laneID &&
           quarantine.signerIdentity === reservation.signerIdentity
-      )
+      ) ||
+      (await this.store.isSignerQuarantined(
+        current.intent.chainID,
+        reservation.signerIdentity
+      ))
     ) {
       // A quarantined signer, for example one that already returned an invalid
       // burn under this claim, is never asked to sign for this nonce again.
+      // The authoritative quarantine may be held by any record on the chain.
       throw new Error("Contested nonce burn signer lane is quarantined")
     }
 
@@ -5917,6 +6025,18 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         return this.requireRecord(key)
       }
     }
+    // Authorization and the claim CAS both yield. A quarantine committed
+    // meanwhile, by this or any other record, must still stop the signer call;
+    // a claim left behind without signer I/O is the same durable state a crash
+    // here would leave.
+    if (
+      await this.store.isSignerQuarantined(
+        current.intent.chainID,
+        reservation.signerIdentity
+      )
+    ) {
+      throw new Error("Contested nonce burn signer lane is quarantined")
+    }
     this.irreversibleBoundaryAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
       authorization,
       binding,
@@ -5944,6 +6064,7 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
         key,
         claimed,
         reservation,
+        invocation.invocationID,
         preparedBurn,
         errorMessage(error)
       )
@@ -6012,11 +6133,22 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
    * accept. The burn claim and any active signer marker stay in place: the
    * claim still guards the reservation, and only independent evidence may
    * resolve the original boundary.
+   *
+   * Recoverable bytes go through the store's bounded capture boundary,
+   * anchored by the exact burn claim they answer, or by the signed burn
+   * another response to the same request already made durable. The original
+   * boundary may already be resolved by then, the lane may already be
+   * quarantined by another record, and an envelope too large for the record
+   * still keeps its authenticated metadata and the lane quarantine. Bytes
+   * that do not parse leave only the error, which the store records under the
+   * same anchor and the lane's quarantine, even on a record too full to copy
+   * that quarantine.
    */
   private async quarantineInvalidContestedNonceBurn(
     recordID: string,
     claimed: P2TRSignatureFraudChallengeOutboxRecord,
     reservation: P2TRSignatureFraudBoundNonceReservation,
+    burnInvocationID: string,
     preparedBurn: P2TRSignatureFraudPreparedNonceBurnTransaction,
     reason: string
   ): Promise<void> {
@@ -6043,43 +6175,74 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
       `Contested nonce burn signer returned an invalid burn: ${reason}`,
       "Invalid contested nonce burn reason"
     )
-    let durable = claimed
-    for (let retry = 0; retry < 8; retry++) {
-      const capturedAtUnixMs = requireUnixMilliseconds(
+    // A resumed claim may come from a worker whose clock runs ahead of this
+    // one. Bytes answering it cannot have been observed before it became
+    // durable, so their capture never predates the claim.
+    const capturedAtUnixMs = Math.max(
+      requireUnixMilliseconds(
         this.now(),
         "Invalid contested nonce burn capture time"
-      )
-      const quarantined = nextRecord(durable, {
-        signerQuarantines: appendSignerQuarantine(
-          durable.signerQuarantines,
-          reservation,
-          capturedAtUnixMs,
-          normalizedReason,
-          reasonCode
-        ),
-        unexpectedSignedArtifacts:
-          escaped === undefined
-            ? durable.unexpectedSignedArtifacts
-            : appendUnexpectedSignedArtifact(
-                durable.unexpectedSignedArtifacts,
-                escaped,
-                reservation.reservationID.toPrefixedString(),
-                capturedAtUnixMs,
-                normalizedReason
-              ),
-        updatedAtUnixMs: Math.max(durable.updatedAtUnixMs, capturedAtUnixMs),
-        lastError: normalizedReason,
-      })
-      if (
-        await this.store.compareAndSwap(recordID, durable.version, quarantined)
-      ) {
-        return
-      }
-      durable = await this.requireRecord(recordID)
-    }
-    throw new Error(
-      "Invalid contested nonce burn could not be journaled after repeated concurrent transitions"
+      ),
+      claimed.contestedNonceBurnClaim?.claimedAtUnixMs ?? 0
     )
+    // If the lane is already quarantined, by another response or by another
+    // record, the store records the response under that quarantine instead.
+    const [quarantine] = appendSignerQuarantine(
+      undefined,
+      reservation,
+      capturedAtUnixMs,
+      normalizedReason,
+      reasonCode
+    )
+    // Unparseable bytes leave nothing to journal but the error, which the
+    // store records with the lane's quarantine.
+    const capture =
+      escaped === undefined
+        ? () =>
+            this.store.quarantineUnparseableContestedNonceBurn(
+              recordID,
+              claimed.canonicalProvenance.provenanceFingerprint,
+              burnInvocationID,
+              quarantine
+            )
+        : () =>
+            this.store.captureEscapedSignedArtifact(
+              recordID,
+              claimed.canonicalProvenance.provenanceFingerprint,
+              {
+                ...appendUnexpectedSignedArtifact(
+                  undefined,
+                  escaped,
+                  reservation.reservationID.toPrefixedString(),
+                  capturedAtUnixMs,
+                  normalizedReason
+                )[0],
+                contestedNonceBurnInvocationID: burnInvocationID,
+              },
+              quarantine
+            )
+    // Another lane's burn signer may return the same bytes at the same time.
+    // A capture whose transaction lost to the one that journaled them first
+    // is aborted as retryable, and once repeated finds them journaled. The
+    // capture is idempotent for this exact response, so an unknown commit
+    // outcome is repeated the same way.
+    let lastRetryableError: unknown
+    for (let retry = 0; retry < 8; retry++) {
+      try {
+        await capture()
+        return
+      } catch (error) {
+        if (
+          !this.store.isP2TRSignatureFraudWatchtowerPersistenceRetryable(error)
+        ) {
+          throw error
+        }
+        lastRetryableError = error
+      }
+    }
+    throw new Error("Invalid contested nonce burn capture did not converge", {
+      cause: lastRetryableError,
+    })
   }
 
   private async captureContestedNonceBurnAfterLostCas(
@@ -6512,10 +6675,13 @@ export class P2TRSignatureFraudChallengeOutboxDispatcher {
       // because the boundary marker is durable before authorization, so at
       // that instant "stuck in authorization" and "signer call outstanding"
       // are indistinguishable. This path is the only witness that resolves the
-      // ambiguity, and it is already trusted to clear the signer barrier.
+      // ambiguity, and it is already trusted to clear the signer barrier. It
+      // witnesses nothing about a retained burn claim or signed burn, a signer
+      // boundary of its own, so their incident stays open.
       const retirableBoundary =
         provenanceWasInvalidated &&
         !hasPriorSignedState &&
+        !retainedBurnState &&
         durable.reservedNonce !== undefined &&
         durable.activeSignerInvocationStartedAtUnixMs !== undefined &&
         durable.activeSignerInvocationID !== undefined
@@ -9231,7 +9397,8 @@ const validateStructuredResolution = (
   record: P2TRSignatureFraudChallengeOutboxRecord,
   resolution: P2TRSignatureFraudChallengeOutboxResolution,
   finalityConfirmationBlocks: number,
-  canonicalSubmissionSelectors: P2TRSignatureFraudChallengeOutboxReconciler["canonicalSubmissionSelectors"]
+  canonicalSubmissionSelectors: P2TRSignatureFraudChallengeOutboxReconciler["canonicalSubmissionSelectors"],
+  journaledSignedTransactions: readonly P2TRSignatureFraudJournaledSignedTransaction[]
 ): void => {
   if (resolution === undefined || typeof resolution !== "object") {
     throw new Error("Challenge reconciler returned an invalid result")
@@ -9244,11 +9411,13 @@ const validateStructuredResolution = (
     record.preparedTransactionVariants === undefined
       ? []
       : validatePreparedTransactionVariantLedger(record)
+  // The journal may keep signed transactions the record holds no copy of.
   const signedTransactions = [
     ...variants.map(({ preparedTransaction }) => preparedTransaction),
     ...(record.unexpectedSignedArtifacts ?? []).map(
       ({ preparedTransaction }) => preparedTransaction
     ),
+    ...journaledSignedTransactions,
   ]
   const expectedPreparedHashes = new Set(
     variants.map(({ preparedTransaction }) =>
@@ -9580,7 +9749,12 @@ const validateStructuredResolution = (
       "Canonical own transaction sender or nonce does not match the prepared transaction"
     )
   }
-  validateExternalOwnTransactionDisposition(record, resolution, isOwn)
+  validateExternalOwnTransactionDisposition(
+    record,
+    resolution,
+    isOwn,
+    journaledSignedTransactions
+  )
 }
 
 const validateCanonicalEvidenceAttestations = (
@@ -9878,7 +10052,8 @@ const validateExternalOwnTransactionDisposition = (
         | "external-satisfied-awaiting-own-transaction"
     }
   >,
-  isOwn: boolean
+  isOwn: boolean,
+  journaledSignedTransactions: readonly P2TRSignatureFraudJournaledSignedTransaction[]
 ): void => {
   const disposition = resolution.ownTransactionDisposition
   if (isOwn) {
@@ -9919,6 +10094,7 @@ const validateExternalOwnTransactionDisposition = (
     ...(record.unexpectedSignedArtifacts ?? []).map(
       ({ preparedTransaction }) => preparedTransaction
     ),
+    ...journaledSignedTransactions,
   ]
   const protectedLane = record.reservedNonce ?? signedTransactions[0]
   if (protectedLane === undefined) {

@@ -762,6 +762,17 @@ test("requires exact independently attested disposition before lane release", ()
     migration,
     /FOREIGN KEY \( record_id, generation, submitted_late_artifact_id, transaction_hash \) REFERENCES p2tr_signature_fraud_challenge_late_signed_artifact \( record_id, generation, artifact_id, transaction_hash \) DEFERRABLE INITIALLY DEFERRED/
   )
+  // Bytes another record journaled first are named by the settled record's
+  // own signer response at its reservation, never by another record's.
+  assert.match(migration, /submitted_signer_invocation_id bytea CHECK/)
+  assert.match(
+    migration,
+    /FOREIGN KEY \( submitted_signer_invocation_id, transaction_hash, record_id, nonce_reservation_id \) REFERENCES p2tr_signature_fraud_challenge_signer_response \( signer_invocation_id, transaction_hash, record_id, expected_reservation_id \)/
+  )
+  assert.match(
+    migration,
+    /disposition_kind = 'finalized-nonce-consumed' AND submitted_variant_sequence IS NULL AND submitted_late_artifact_id IS NULL AND submitted_signer_invocation_id IS NULL/
+  )
   assert.match(
     migration,
     /BEFORE UPDATE OR DELETE ON p2tr_signature_fraud_challenge_nonce_disposition/

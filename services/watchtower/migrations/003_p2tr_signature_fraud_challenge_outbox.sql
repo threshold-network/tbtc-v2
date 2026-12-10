@@ -1742,7 +1742,10 @@ CREATE TABLE p2tr_signature_fraud_challenge_provenance_incident_resolution (
 -- Defence in depth: even a buggy or malicious caller must not be able to retire
 -- an incident for a record that carries ANY escape evidence. This mirrors the
 -- `hasPriorSignedState` predicate in the TypeScript uninvoked-completion path,
--- and is enforced against the durable row rather than the caller's claim.
+-- and is enforced against the durable row rather than the caller's claim. A
+-- retained contested nonce burn claim, or the signed burn that replaced it, is
+-- a signer boundary of its own that evidence about the original boundary does
+-- not resolve.
 CREATE FUNCTION p2tr_signature_fraud_guard_provenance_incident_resolution()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1760,6 +1763,8 @@ BEGIN
                ),
                0
            ) > 0
+        OR outbox.record_state ? 'contestedNonceBurnClaim'
+        OR outbox.record_state ? 'contestedNonceBurn'
       INTO escaped
       FROM p2tr_signature_fraud_challenge_outbox outbox
      WHERE outbox.record_id = NEW.record_id
@@ -2214,6 +2219,12 @@ CREATE TABLE p2tr_signature_fraud_challenge_nonce_disposition (
         submitted_late_artifact_id IS NULL
         OR octet_length(submitted_late_artifact_id) = 32
     ),
+    -- Bytes another record journaled first stay under that record, so the
+    -- settled record's own signer response to them names what it submitted.
+    submitted_signer_invocation_id bytea CHECK (
+        submitted_signer_invocation_id IS NULL
+        OR octet_length(submitted_signer_invocation_id) = 32
+    ),
     transaction_receipt_status boolean,
     transaction_block_hash bytea NOT NULL CHECK (octet_length(transaction_block_hash) = 32),
     transaction_block_number bigint NOT NULL CHECK (transaction_block_number >= 0),
@@ -2283,7 +2294,8 @@ CREATE TABLE p2tr_signature_fraud_challenge_nonce_disposition (
         (disposition_kind = 'finalized-reverted'
             AND num_nonnulls(
                 submitted_variant_sequence,
-                submitted_late_artifact_id
+                submitted_late_artifact_id,
+                submitted_signer_invocation_id
             ) = 1
             AND transaction_receipt_status IS FALSE
             AND sender_account_nonce_at_finality IS NULL
@@ -2298,6 +2310,7 @@ CREATE TABLE p2tr_signature_fraud_challenge_nonce_disposition (
         (disposition_kind = 'finalized-nonce-consumed'
             AND submitted_variant_sequence IS NULL
             AND submitted_late_artifact_id IS NULL
+            AND submitted_signer_invocation_id IS NULL
             AND transaction_receipt_status IS NULL
             AND sender_account_nonce_at_finality IS NOT NULL
             AND NOT router_challenge_present
@@ -2311,7 +2324,8 @@ CREATE TABLE p2tr_signature_fraud_challenge_nonce_disposition (
         (disposition_kind = 'finalized-accepted-own'
             AND num_nonnulls(
                 submitted_variant_sequence,
-                submitted_late_artifact_id
+                submitted_late_artifact_id,
+                submitted_signer_invocation_id
             ) = 1
             AND transaction_receipt_status IS TRUE
             AND sender_account_nonce_at_finality IS NULL
@@ -2545,8 +2559,19 @@ CREATE TABLE p2tr_signature_fraud_challenge_escaped_envelope (
     captured_at_unix_ms bigint NOT NULL CHECK (
         captured_at_unix_ms BETWEEN 0 AND 9007199254740991
     ),
-    FOREIGN KEY (record_id, signer_quarantine_id)
-        REFERENCES p2tr_signature_fraud_challenge_signer_quarantine(record_id, signer_quarantine_id)
+    -- Set only for bytes a contested nonce burn signer returned. They answer
+    -- that burn's own request rather than the challenge invocation, so the
+    -- exact retained burn claim, or the signed burn that replaced it, is what
+    -- anchors them.
+    contested_nonce_burn_invocation_id bytea CHECK (
+        contested_nonce_burn_invocation_id IS NULL
+        OR octet_length(contested_nonce_burn_invocation_id) = 32
+    ),
+    -- The insert trigger requires the record's own quarantine, except that
+    -- burn signer bytes may cite their lane's one quarantine on the chain
+    -- when another record recorded it.
+    FOREIGN KEY (signer_quarantine_id)
+        REFERENCES p2tr_signature_fraud_challenge_signer_quarantine(signer_quarantine_id)
         ON DELETE RESTRICT,
     FOREIGN KEY (
         record_id,
@@ -2691,6 +2716,12 @@ CREATE TABLE p2tr_signature_fraud_challenge_late_signed_artifact (
     ),
     reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1024),
     reason_digest bytea NOT NULL CHECK (octet_length(reason_digest) = 32),
+    -- As for escaped envelopes: set only for bytes a contested nonce burn
+    -- signer returned, which its exact retained burn claim anchors.
+    contested_nonce_burn_invocation_id bytea CHECK (
+        contested_nonce_burn_invocation_id IS NULL
+        OR octet_length(contested_nonce_burn_invocation_id) = 32
+    ),
     UNIQUE (record_id, generation, transaction_hash),
     UNIQUE (record_id, generation, artifact_id, transaction_hash),
     FOREIGN KEY (record_id, generation)
@@ -2885,15 +2916,26 @@ DECLARE
     expected_status text;
     expected_active_signer_invocation_started_at_unix_ms bigint;
     expected_latest_variant_sequence smallint;
+    expected_contested_nonce_burn boolean;
 BEGIN
     SELECT series_id,
            status,
            active_signer_invocation_started_at_unix_ms,
-           latest_variant_sequence
+           latest_variant_sequence,
+           coalesce(
+               lower(
+                   record_state -> 'contestedNonceBurnClaim' ->> 'reservationID'
+               ) = '0x' || encode(nonce_reservation_id, 'hex'),
+               false
+           ) OR (
+               record_state ? 'contestedNonceBurn'
+               AND nonce_reservation_id IS NOT NULL
+           )
     INTO expected_series_id,
          expected_status,
          expected_active_signer_invocation_started_at_unix_ms,
-         expected_latest_variant_sequence
+         expected_latest_variant_sequence,
+         expected_contested_nonce_burn
     FROM p2tr_signature_fraud_challenge_outbox
     WHERE record_id = NEW.record_id
       AND generation = NEW.generation
@@ -2916,12 +2958,19 @@ BEGIN
        AND expected_latest_variant_sequence IS DISTINCT FROM 15 THEN
         RAISE EXCEPTION 'signed-variant cap alert requires the final immutable variant';
     END IF;
+    -- A retained contested nonce burn claim, or the signed burn that replaced
+    -- it, is a signer boundary of its own. It outlives the original marker,
+    -- whatever status a canonical rollback has since given the record, so a
+    -- quarantine of its signer still raises this alert.
     IF NEW.code = 'signed-state-quarantined'
        AND expected_latest_variant_sequence IS NULL
        AND expected_status <> 'quarantined'
        AND NOT (
-           expected_status = 'preparing'
-           AND expected_active_signer_invocation_started_at_unix_ms IS NOT NULL
+           (
+               (expected_status = 'preparing'
+                AND expected_active_signer_invocation_started_at_unix_ms IS NOT NULL)
+               OR expected_contested_nonce_burn
+           )
            AND EXISTS (
                SELECT 1
                  FROM p2tr_signature_fraud_challenge_signer_quarantine q
@@ -2939,11 +2988,43 @@ BEGIN
        ) THEN
         RAISE EXCEPTION 'late signer alert requires an immutable signed artifact';
     END IF;
+    -- A challenge response whose bytes another capture journaled first stays
+    -- under that capture's record, as an escaped envelope or as the late
+    -- artifact of the lane that signed it. This record's signer response,
+    -- under its own reservation, to bytes that left that reservation's lane
+    -- is its immutable evidence instead.
     IF NEW.code = 'escaped-signed-envelope-captured'
        AND NOT EXISTS (
            SELECT 1
              FROM p2tr_signature_fraud_challenge_escaped_envelope ee
             WHERE ee.record_id = NEW.record_id
+       )
+       AND NOT EXISTS (
+           SELECT 1
+             FROM p2tr_signature_fraud_challenge_signer_response sr
+             JOIN p2tr_signature_fraud_challenge_outbox o
+               ON o.record_id = sr.record_id
+              AND o.nonce_reservation_id = sr.expected_reservation_id
+            WHERE sr.record_id = NEW.record_id
+              AND NOT sr.contested_nonce_burn
+              AND (
+                  EXISTS (
+                      SELECT 1
+                        FROM p2tr_signature_fraud_challenge_escaped_envelope ee
+                       WHERE ee.transaction_hash = sr.transaction_hash
+                         AND NOT (ee.actual_chain_id = o.chain_id
+                                  AND ee.actual_sender = o.reserved_sender
+                                  AND ee.actual_nonce = o.reserved_nonce)
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                        FROM p2tr_signature_fraud_challenge_late_signed_artifact la
+                       WHERE la.transaction_hash = sr.transaction_hash
+                         AND NOT (la.chain_id = o.chain_id
+                                  AND la.sender = o.reserved_sender
+                                  AND la.transaction_nonce = o.reserved_nonce)
+                  )
+              )
        ) THEN
         RAISE EXCEPTION 'escaped signer alert requires an immutable wrong-lane envelope';
     END IF;
@@ -3098,19 +3179,41 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     actual_guard p2tr_signature_fraud_challenge_nonce_guard%ROWTYPE;
+    recorded_record_id bytea;
     recorded_reason text;
+    recorded_chain_id numeric;
+    recorded_lane_id text;
+    recorded_signer_identity text;
+    holds_contested_nonce_burn boolean;
 BEGIN
+    holds_contested_nonce_burn := EXISTS (
+        SELECT 1
+          FROM p2tr_signature_fraud_challenge_outbox outbox_record
+         WHERE outbox_record.record_id = NEW.record_id
+           AND (outbox_record.record_state ? 'contestedNonceBurnClaim'
+                OR outbox_record.record_state ? 'contestedNonceBurn')
+    );
+
     SELECT * INTO actual_guard
     FROM p2tr_signature_fraud_challenge_nonce_guard
     WHERE record_id = NEW.actual_guard_record_id
       AND nonce_guard_id = NEW.actual_nonce_guard_id
     FOR SHARE;
 
-    SELECT quarantine_reason INTO recorded_reason
+    SELECT record_id, quarantine_reason, chain_id, signer_lane_id,
+           signer_identity
+      INTO recorded_record_id, recorded_reason, recorded_chain_id,
+           recorded_lane_id, recorded_signer_identity
     FROM p2tr_signature_fraud_challenge_signer_quarantine
-    WHERE record_id = NEW.record_id
-      AND signer_quarantine_id = NEW.signer_quarantine_id;
+    WHERE signer_quarantine_id = NEW.signer_quarantine_id;
 
+    -- A lane holds one quarantine on its chain, whose reason names its first
+    -- fault and whose record is whichever recorded it. Burn responses that
+    -- arrive once it exists may each fail differently; every one is still
+    -- retained with its actual nonce guard, backed by that lane's quarantine
+    -- whatever its reason or record. So is a challenge response of a record
+    -- whose burn may have quarantined the lane first. Any other envelope cites
+    -- a quarantine of its own record whose reason it matches.
     IF actual_guard.nonce_guard_id IS NULL
        OR NOT FOUND
        OR actual_guard.voided_before_sign_at_unix_ms IS NOT NULL
@@ -3119,28 +3222,72 @@ BEGIN
        OR actual_guard.transaction_nonce <> NEW.actual_nonce
        OR actual_guard.signer_lane_id <> NEW.actual_guard_signer_lane_id
        OR actual_guard.signer_identity <> NEW.actual_guard_signer_identity
-       OR recorded_reason NOT IN (
-           'wrong-chain',
-           'wrong-sender',
-           'wrong-nonce',
-           'ambiguous-signer-invocation'
-       )
        OR (NEW.actual_chain_id = NEW.expected_chain_id
            AND NEW.actual_sender = NEW.expected_sender
            AND NEW.actual_nonce = NEW.expected_nonce)
-       OR (recorded_reason = 'wrong-sender'
-           AND (NEW.actual_chain_id <> NEW.expected_chain_id
-                OR NEW.actual_sender = NEW.expected_sender))
-       OR (recorded_reason = 'wrong-chain'
-           AND NEW.actual_chain_id = NEW.expected_chain_id)
-       OR (recorded_reason = 'wrong-nonce'
-           AND (NEW.actual_chain_id <> NEW.expected_chain_id
-                OR NEW.actual_sender <> NEW.expected_sender
-                OR NEW.actual_nonce = NEW.expected_nonce)) THEN
+       OR ((NEW.contested_nonce_burn_invocation_id IS NOT NULL
+            OR holds_contested_nonce_burn)
+           AND (recorded_chain_id <> NEW.expected_chain_id
+                OR recorded_lane_id <> NEW.signer_lane_id
+                OR recorded_signer_identity <> NEW.signer_identity))
+       OR (NEW.contested_nonce_burn_invocation_id IS NULL
+           AND NOT holds_contested_nonce_burn
+           AND (
+               recorded_record_id <> NEW.record_id
+               OR recorded_reason NOT IN (
+                   'wrong-chain',
+                   'wrong-sender',
+                   'wrong-nonce',
+                   'ambiguous-signer-invocation'
+               )
+               OR (recorded_reason = 'wrong-sender'
+                   AND (NEW.actual_chain_id <> NEW.expected_chain_id
+                        OR NEW.actual_sender = NEW.expected_sender))
+               OR (recorded_reason = 'wrong-chain'
+                   AND NEW.actual_chain_id = NEW.expected_chain_id)
+               OR (recorded_reason = 'wrong-nonce'
+                   AND (NEW.actual_chain_id <> NEW.expected_chain_id
+                        OR NEW.actual_sender <> NEW.expected_sender
+                        OR NEW.actual_nonce = NEW.expected_nonce))
+           )) THEN
         RAISE EXCEPTION 'escaped signed envelope does not match its quarantine reason';
     END IF;
 
-    IF EXISTS (
+    -- Burn signer bytes are anchored by the exact burn claim they answer, or
+    -- by the signed burn that replaced it under the same invocation ID while
+    -- the record still holds that reservation. The original challenge's signed
+    -- resolution names that challenge's bytes, so it constrains only envelopes
+    -- captured as that challenge's evidence.
+    IF NEW.contested_nonce_burn_invocation_id IS NOT NULL THEN
+        PERFORM 1
+          FROM p2tr_signature_fraud_challenge_outbox outbox_record
+         WHERE outbox_record.record_id = NEW.record_id
+           AND (
+                (
+                    lower(
+                        outbox_record.record_state -> 'contestedNonceBurnClaim'
+                            ->> 'signerInvocationID'
+                    ) = '0x' || encode(NEW.contested_nonce_burn_invocation_id, 'hex')
+                    AND lower(
+                        outbox_record.record_state -> 'contestedNonceBurnClaim'
+                            ->> 'reservationID'
+                    ) = '0x' || encode(NEW.expected_reservation_id, 'hex')
+                )
+                OR (
+                    lower(
+                        outbox_record.record_state -> 'contestedNonceBurn'
+                            ->> 'signerInvocationID'
+                    ) = '0x' || encode(NEW.contested_nonce_burn_invocation_id, 'hex')
+                    AND outbox_record.nonce_reservation_id =
+                        NEW.expected_reservation_id
+                )
+           )
+         FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION
+                'contested nonce burn artifact lacks its exact retained burn claim or signed burn';
+        END IF;
+    ELSIF EXISTS (
         SELECT 1
           FROM p2tr_signature_fraud_challenge_outbox outbox_record
           JOIN p2tr_signature_fraud_challenge_signer_boundary_resolution
@@ -3255,6 +3402,235 @@ $$;
 CREATE TRIGGER p2tr_signature_fraud_validate_late_signed_artifact_insert_trigger
 BEFORE INSERT ON p2tr_signature_fraud_challenge_late_signed_artifact
 FOR EACH ROW EXECUTE FUNCTION p2tr_signature_fraud_validate_late_signed_artifact_insert();
+
+-- Signed bytes are journaled once, as a late signed artifact or an escaped
+-- envelope, by whichever capture saw them first, yet more than one signer
+-- invocation can return them: another lane's burn signer, a burn repeating a
+-- challenge variant the record already prepared, or a challenge signer
+-- returning bytes a burn on another record journaled. Every contested nonce
+-- burn invocation records here that it returned its bytes. A challenge
+-- invocation does so only when another capture had already journaled them,
+-- since otherwise its own forensic row says so. Each response cites the
+-- quarantine of the lane that was asked.
+CREATE TABLE p2tr_signature_fraud_challenge_signer_response (
+    signer_invocation_id bytea NOT NULL CHECK (
+        octet_length(signer_invocation_id) = 32
+    ),
+    transaction_hash bytea NOT NULL CHECK (octet_length(transaction_hash) = 32),
+    record_id bytea NOT NULL
+        REFERENCES p2tr_signature_fraud_challenge_outbox(record_id)
+        ON DELETE RESTRICT,
+    -- A contested nonce burn's own invocation, rather than the challenge
+    -- invocation of the record's active signer boundary.
+    contested_nonce_burn boolean NOT NULL,
+    expected_reservation_id bytea NOT NULL CHECK (
+        octet_length(expected_reservation_id) = 32
+    ),
+    signer_quarantine_id bytea NOT NULL
+        REFERENCES p2tr_signature_fraud_challenge_signer_quarantine(signer_quarantine_id)
+        ON DELETE RESTRICT,
+    captured_at_unix_ms bigint NOT NULL CHECK (
+        captured_at_unix_ms BETWEEN 0 AND 9007199254740991
+    ),
+    PRIMARY KEY (signer_invocation_id, transaction_hash),
+    UNIQUE (
+        signer_invocation_id,
+        transaction_hash,
+        record_id,
+        expected_reservation_id
+    )
+);
+
+ALTER TABLE p2tr_signature_fraud_challenge_nonce_disposition
+ADD CONSTRAINT p2tr_signature_fraud_disposition_signer_response_fk
+FOREIGN KEY (
+    submitted_signer_invocation_id,
+    transaction_hash,
+    record_id,
+    nonce_reservation_id
+) REFERENCES p2tr_signature_fraud_challenge_signer_response (
+    signer_invocation_id,
+    transaction_hash,
+    record_id,
+    expected_reservation_id
+);
+
+-- A signer of another lane may return the same bytes, and its response names
+-- them under its own record and reservation too. So a disposition settles its
+-- reservation through such a response only when the journal shows the bytes
+-- signed by the reserved sender at the reserved nonce on the record's chain.
+CREATE FUNCTION p2tr_signature_fraud_validate_disposition_signer_response()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.submitted_signer_invocation_id IS NOT NULL
+       AND NOT EXISTS (
+           SELECT 1
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact la
+            WHERE la.transaction_hash = NEW.transaction_hash
+              AND la.chain_id = NEW.chain_id
+              AND la.sender = NEW.sender
+              AND la.transaction_nonce = NEW.transaction_nonce
+       )
+       AND NOT EXISTS (
+           SELECT 1
+             FROM p2tr_signature_fraud_challenge_escaped_envelope ee
+            WHERE ee.transaction_hash = NEW.transaction_hash
+              AND ee.actual_chain_id = NEW.chain_id
+              AND ee.actual_sender = NEW.sender
+              AND ee.actual_nonce = NEW.transaction_nonce
+       ) THEN
+        RAISE EXCEPTION 'signer response disposition requires journaled bytes from its reserved sender and nonce';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER p2tr_signature_fraud_validate_disposition_signer_response_trigger
+BEFORE INSERT ON p2tr_signature_fraud_challenge_nonce_disposition
+FOR EACH ROW EXECUTE FUNCTION p2tr_signature_fraud_validate_disposition_signer_response();
+
+CREATE FUNCTION p2tr_signature_fraud_validate_signer_response_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    outbox_record p2tr_signature_fraud_challenge_outbox%ROWTYPE;
+BEGIN
+    SELECT * INTO outbox_record
+      FROM p2tr_signature_fraud_challenge_outbox
+     WHERE record_id = NEW.record_id
+     FOR SHARE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'signer response names an absent outbox record';
+    END IF;
+
+    IF NEW.contested_nonce_burn THEN
+        -- The same anchor as for the burn's own forensic rows: the exact
+        -- retained claim, or the signed burn that replaced it while the
+        -- record still holds the reservation.
+        IF NOT (
+            coalesce(
+                lower(
+                    outbox_record.record_state -> 'contestedNonceBurnClaim'
+                        ->> 'signerInvocationID'
+                ) = '0x' || encode(NEW.signer_invocation_id, 'hex')
+                AND lower(
+                    outbox_record.record_state -> 'contestedNonceBurnClaim'
+                        ->> 'reservationID'
+                ) = '0x' || encode(NEW.expected_reservation_id, 'hex')
+                AND (
+                    outbox_record.record_state -> 'contestedNonceBurnClaim'
+                        ->> 'claimedAtUnixMs'
+                )::bigint <= NEW.captured_at_unix_ms,
+                false
+            )
+            OR coalesce(
+                lower(
+                    outbox_record.record_state -> 'contestedNonceBurn'
+                        ->> 'signerInvocationID'
+                ) = '0x' || encode(NEW.signer_invocation_id, 'hex')
+                AND outbox_record.nonce_reservation_id =
+                    NEW.expected_reservation_id,
+                false
+            )
+        ) THEN
+            RAISE EXCEPTION
+                'contested nonce burn response lacks its exact retained burn claim or signed burn';
+        END IF;
+    ELSE
+        -- A challenge response completes the record's active signer boundary,
+        -- and an authenticated signed resolution of that boundary names the
+        -- only bytes it may complete with, wherever those bytes are journaled.
+        -- A boundary resolved as nonce-consumed has cleared its marker but
+        -- keeps its reservation, so a response arriving later answers the
+        -- invocation that resolution names.
+        IF NOT (
+            coalesce(
+                outbox_record.active_signer_invocation_id =
+                    NEW.signer_invocation_id
+                AND outbox_record.nonce_reservation_id =
+                    NEW.expected_reservation_id
+                AND NEW.captured_at_unix_ms >=
+                    outbox_record.active_signer_invocation_started_at_unix_ms,
+                false
+            )
+            OR (
+                outbox_record.active_signer_invocation_id IS NULL
+                AND EXISTS (
+                    SELECT 1
+                      FROM p2tr_signature_fraud_challenge_signer_boundary_resolution
+                           resolution
+                     WHERE resolution.record_id = outbox_record.record_id
+                       AND resolution.signer_invocation_id =
+                           NEW.signer_invocation_id
+                       AND resolution.nonce_reservation_id =
+                           outbox_record.nonce_reservation_id
+                       AND resolution.nonce_reservation_id =
+                           NEW.expected_reservation_id
+                       AND resolution.outcome = 'nonce-consumed'
+                       AND resolution.boundary_started_at_unix_ms <=
+                           NEW.captured_at_unix_ms
+                )
+            )
+        ) THEN
+            RAISE EXCEPTION
+                'challenge signer response does not match its active signer boundary';
+        END IF;
+        IF EXISTS (
+            SELECT 1
+              FROM p2tr_signature_fraud_challenge_signer_boundary_resolution
+                   resolution
+             WHERE resolution.record_id = outbox_record.record_id
+               AND resolution.boundary_started_at_unix_ms =
+                   outbox_record.active_signer_invocation_started_at_unix_ms
+               AND resolution.preparation_attempts =
+                   outbox_record.preparation_attempts
+               AND resolution.nonce_reservation_id =
+                   outbox_record.nonce_reservation_id
+               AND resolution.outcome = 'signed'
+               AND resolution.signed_transaction_hash <> NEW.transaction_hash
+        ) THEN
+            RAISE EXCEPTION
+                'escaped signed artifact does not match the authenticated orphan resolution';
+        END IF;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+          FROM p2tr_signature_fraud_challenge_signer_quarantine quarantine
+         WHERE quarantine.signer_quarantine_id = NEW.signer_quarantine_id
+           AND quarantine.chain_id = outbox_record.chain_id
+           AND quarantine.signer_lane_id = outbox_record.signer_lane_id
+           AND quarantine.signer_identity = outbox_record.signer_identity
+    ) THEN
+        RAISE EXCEPTION 'signer response lacks its lane quarantine';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+          FROM p2tr_signature_fraud_challenge_late_signed_artifact artifact
+         WHERE artifact.transaction_hash = NEW.transaction_hash
+    ) AND NOT EXISTS (
+        SELECT 1
+          FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+         WHERE envelope.transaction_hash = NEW.transaction_hash
+    ) THEN
+        RAISE EXCEPTION 'signer response lacks its journaled signed bytes';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER p2tr_signature_fraud_validate_signer_response_trigger
+BEFORE INSERT ON p2tr_signature_fraud_challenge_signer_response
+FOR EACH ROW EXECUTE FUNCTION p2tr_signature_fraud_validate_signer_response_insert();
+
+CREATE TRIGGER p2tr_signature_fraud_reject_signer_response_mutation_trigger
+BEFORE UPDATE OR DELETE ON p2tr_signature_fraud_challenge_signer_response
+FOR EACH ROW EXECUTE FUNCTION p2tr_signature_fraud_reject_append_only_mutation();
 
 CREATE FUNCTION p2tr_signature_fraud_validate_nonce_guard_insert()
 RETURNS trigger
@@ -4629,7 +5005,11 @@ BEGIN
     -- original boundary, so it must retain the exact reservation until signed
     -- burn bytes replace the claim in the same CAS. Only an orphan may be
     -- burned: a claim made before the preparation lease expires would race the
-    -- lease owner's own signed bytes for the same nonce.
+    -- lease owner's own signed bytes for the same nonce. The lease must have
+    -- expired both at the claimant's recorded time and on this server's clock,
+    -- so a claimant whose clock runs fast cannot cut a live lease short. The
+    -- server's clock is compared at its full precision: rounded to whole
+    -- milliseconds, a fraction of one before expiry would already pass.
     IF NOT (OLD.record_state ? 'contestedNonceBurnClaim')
        AND NEW.record_state ? 'contestedNonceBurnClaim' THEN
         IF OLD.active_signer_invocation_started_at_unix_ms IS NULL
@@ -4649,6 +5029,8 @@ BEGIN
                 AND (
                     NEW.record_state -> 'contestedNonceBurnClaim' ->> 'claimedAtUnixMs' IS NULL
                     OR (NEW.record_state -> 'contestedNonceBurnClaim' ->> 'claimedAtUnixMs')::bigint
+                         < OLD.preparation_lease_expires_at_unix_ms
+                    OR extract(epoch FROM clock_timestamp()) * 1000
                          < OLD.preparation_lease_expires_at_unix_ms
                 )
               ) THEN
@@ -5111,6 +5493,9 @@ BEGIN
           AND sq.signer_quarantine_id = NEW.signer_quarantine_id
           AND sq.nonce_reservation_id = NEW.nonce_reservation_id;
 
+        -- Wrong-lane bytes another capture journaled first stay under that
+        -- capture's record; this record's signer response to them is the
+        -- immutable evidence instead.
         IF quarantine_reason IS NULL
            OR NEW.status <> 'quarantined'
            OR (quarantine_reason IN ('wrong-chain', 'wrong-sender', 'wrong-nonce')
@@ -5119,6 +5504,12 @@ BEGIN
                    FROM p2tr_signature_fraud_challenge_escaped_envelope ee
                    WHERE ee.record_id = NEW.record_id
                      AND ee.signer_quarantine_id = NEW.signer_quarantine_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM p2tr_signature_fraud_challenge_signer_response sr
+                   WHERE sr.record_id = NEW.record_id
+                     AND sr.signer_quarantine_id = NEW.signer_quarantine_id
                )) THEN
             RAISE EXCEPTION 'quarantined signer outcome lacks immutable evidence';
         END IF;
@@ -5441,6 +5832,8 @@ BEGIN
                 THEN 'manifest-rotation-signed-state'
             WHEN o.signer_invocation_started_at_unix_ms IS NOT NULL
               OR o.active_signer_invocation_started_at_unix_ms IS NOT NULL
+              OR o.record_state ? 'contestedNonceBurnClaim'
+              OR o.record_state ? 'contestedNonceBurn'
                 THEN 'signer-boundary-active'
             ELSE 'reservation-intent-in-flight'
         END,
@@ -5481,6 +5874,10 @@ BEGIN
                   ),
                   0
               ) > 0
+           -- a contested nonce burn signer may have returned bytes the
+           -- record does not hold
+           OR o.record_state ? 'contestedNonceBurnClaim'
+           OR o.record_state ? 'contestedNonceBurn'
            -- active preparation in flight
            OR (
                o.status = 'preparing'
@@ -5612,6 +6009,11 @@ BEGIN
                    THEN NULL
                ELSE o.selected_sender
            END,
+           -- Only a quarantined record names its signer quarantine, and no
+           -- status above is quarantined. Canonical rollback derives the same
+           -- column from the status it sets. The quarantine rows themselves
+           -- stay in force for their lanes.
+           signer_quarantine_id = NULL,
            version = o.version + 1,
            updated_at_unix_ms = greatest(
                o.updated_at_unix_ms,

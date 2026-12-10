@@ -10,6 +10,8 @@ import type { Client as PostgreSQLClient } from "pg"
 
 import {
   Hex,
+  P2TRSignatureFraudNonceBurnEnvelope,
+  P2TRSignatureFraudSignerInvocationRequest,
   P2TR_SIGNATURE_FRAUD_COMPLETE_V2_CHALLENGE_EVIDENCE_ABI_TYPE,
   P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL,
   P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL_ID,
@@ -21,8 +23,10 @@ import {
 
 import {
   P2TRSignatureFraudCanonicalProvenanceInvalidationEvidence,
+  P2TRSignatureFraudChallengeOutboxDispatcher,
   P2TRSignatureFraudChallengeOutboxEligibilitySnapshot,
   P2TRSignatureFraudChallengeOutboxRecord,
+  P2TRSignatureFraudChallengeOutboxResolution,
   P2TRSignatureFraudIndependentSignerBoundaryResolution,
   P2TRSignatureFraudNonceReleaseRequest,
   P2TRSignatureFraudSignerQuarantine,
@@ -40,6 +44,7 @@ import {
   computeP2TRSignatureFraudOutboxSeriesID,
   computeP2TRSignatureFraudSignerBoundaryResolutionEvidenceDigest,
   computeP2TRSignatureFraudLegacySignerInvocationID,
+  computeP2TRSignatureFraudResolutionEvidenceDigest,
 } from "../src/P2TRSignatureFraudChallengeOutbox.js"
 import {
   P2TR_PRODUCTION_ACTIVATION_HANDSHAKE_SCHEMA,
@@ -388,17 +393,35 @@ function createStore(
 function createManagedStore(
   client: PostgreSQLClient,
   snapshot: P2TRSignatureFraudChallengeOutboxEligibilitySnapshot,
-  assertIndependentSignerBoundaryResolution?: PostgresP2TRSignatureFraudChallengeOutboxStoreOptions["assertIndependentSignerBoundaryResolution"]
+  assertIndependentSignerBoundaryResolution?: PostgresP2TRSignatureFraudChallengeOutboxStoreOptions["assertIndependentSignerBoundaryResolution"],
+  // `serializable` runs each transaction at the production coordinator's
+  // isolation level, which reports a rolled-back serialization failure or
+  // deadlock as retryable. `beforeCommit` runs once each transaction's work is
+  // done, while it still holds every lock it took.
+  transactionOptions: {
+    serializable?: boolean
+    beforeCommit?: () => Promise<void>
+  } = {}
 ) {
   const transaction = new AsyncLocalStorage<boolean>()
+  const rolledBack = new WeakSet<object>()
   const coordinator = {
     isP2TRSignatureFraudWatchtowerTransactionActive(): boolean {
       return transaction.getStore() === true
     },
-    readP2TRSignatureFraudWatchtowerRetryableTransactionSQLState():
-      | string
-      | undefined {
-      return undefined
+    readP2TRSignatureFraudWatchtowerRetryableTransactionSQLState(
+      error: unknown
+    ): string | undefined {
+      if (
+        transactionOptions.serializable !== true ||
+        typeof error !== "object" ||
+        error === null ||
+        !rolledBack.has(error)
+      ) {
+        return undefined
+      }
+      const { code } = error as { code?: unknown }
+      return code === "40001" || code === "40P01" ? code : undefined
     },
     isP2TRSignatureFraudWatchtowerTransactionOutcomeUnknown(): boolean {
       return false
@@ -407,13 +430,19 @@ function createManagedStore(
       operation: () => Promise<T>
     ): Promise<T> {
       if (transaction.getStore() === true) return operation()
-      await client.query("BEGIN")
+      await client.query(
+        transactionOptions.serializable === true
+          ? "BEGIN ISOLATION LEVEL SERIALIZABLE"
+          : "BEGIN"
+      )
       try {
         const result = await transaction.run(true, operation)
+        await transactionOptions.beforeCommit?.()
         await client.query("COMMIT")
         return result
       } catch (error) {
         await client.query("ROLLBACK")
+        if (typeof error === "object" && error !== null) rolledBack.add(error)
         throw error
       }
     },
@@ -6408,7 +6437,6 @@ function boundaryResolution(
         : outcome === "never-invoked" &&
           overrides.omitProviderTombstone !== true
         ? {
-            signerInvocationID,
             invocationID: signerInvocationID,
             receipt: BOUNDARY_TOMBSTONE_RECEIPT,
             tombstonedAtUnixMs: 1_900,
@@ -6492,7 +6520,9 @@ async function insertLegacyV4BoundaryResolution(
         nonce_consumption_transaction_hash,
         nonce_consumption_finalized_block_number,
         nonce_consumption_finalized_block_hash,
-        provider_invocation_id
+        provider_invocation_id,
+        provider_tombstoned_at_unix_ms,
+        provider_tombstone_receipt_digest
      ) VALUES (
         decode($1, 'hex'), decode($2, 'hex'), $3, $4,
         decode($5, 'hex'), $6, $7, $8,
@@ -6505,7 +6535,9 @@ async function insertLegacyV4BoundaryResolution(
         CASE WHEN $27::text IS NULL THEN NULL ELSE decode($27, 'hex') END,
         $28,
         CASE WHEN $29::text IS NULL THEN NULL ELSE decode($29, 'hex') END,
-        decode($30, 'hex')
+        decode($30, 'hex'),
+        $22,
+        CASE WHEN $31::text IS NULL THEN NULL ELSE decode($31, 'hex') END
      )`,
     [
       resolution.recordID.slice(2),
@@ -6540,6 +6572,7 @@ async function insertLegacyV4BoundaryResolution(
       resolution.nonceConsumption?.finalizedThrough.blockNumber ?? null,
       resolution.nonceConsumption?.finalizedThrough.blockHash.slice(2) ?? null,
       computeP2TRSignatureFraudLegacySignerInvocationID(resolution).slice(2),
+      resolution.providerTombstone?.receiptDigest.slice(2) ?? null,
     ]
   )
 }
@@ -6807,6 +6840,139 @@ postgresTest(
 )
 
 postgresTest(
+  "refuses a burn claim while the lease is live on the database clock",
+  async () => {
+    const database = await createTestDatabase()
+    const initial = outboxRecord(219)
+    await insertRecord(database, initial)
+    // The lease is still live on this server's clock, while the claimant's
+    // own clock already reads past its expiry.
+    const leaseExpiresAtUnixMs = Date.now() + 3_600_000
+    await begin(database.client)
+    const queued = (await database.store.get(initial.recordID))!
+    const selected: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...selectedRecord(queued),
+      preparationLease: {
+        owner: "worker.integration",
+        expiresAtUnixMs: leaseExpiresAtUnixMs,
+      },
+    }
+    assert.equal(
+      await database.store.compareAndSwap(
+        queued.recordID,
+        queued.version,
+        selected
+      ),
+      true
+    )
+    const reserved = reservedRecord(selected)
+    assert.equal(
+      await database.store.compareAndSwap(
+        selected.recordID,
+        selected.version,
+        reserved
+      ),
+      true
+    )
+    const boundary = activeInitialSignerBoundary(reserved)
+    assert.equal(
+      await database.store.compareAndSwap(
+        reserved.recordID,
+        reserved.version,
+        boundary
+      ),
+      true
+    )
+    await commit(database.client)
+
+    const claimedAtUnixMs = leaseExpiresAtUnixMs + 1
+    await begin(database.client)
+    await assert.rejects(
+      database.store.compareAndSwap(boundary.recordID, boundary.version, {
+        ...boundary,
+        version: boundary.version + 1,
+        updatedAtUnixMs: claimedAtUnixMs,
+        contestedNonceBurnClaim: {
+          signerInvocationID: `0x${"e1".repeat(32)}`,
+          signerRequestDigest: `0x${"e2".repeat(32)}`,
+          reservationID:
+            boundary.reservedNonce!.reservationID.toPrefixedString(),
+          recordVersion: boundary.version,
+          preparationAttempts: boundary.preparationAttempts,
+          claimedAtUnixMs,
+        },
+      }),
+      /contested nonce burn claim lacks its exact pre-I\/O boundary/
+    )
+    await database.client.query("ROLLBACK")
+    const durable = (await database.store.get(boundary.recordID))!
+    assert.equal(durable.version, boundary.version)
+    assert.equal(durable.contestedNonceBurnClaim, undefined)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "compares the database clock with a burn claim's lease expiry at full precision",
+  async () => {
+    const database = await createTestDatabase()
+    // The boundary's preparation lease expires at 10_000.
+    const { boundary } = await orphanedSignerBoundary(database, 234)
+    // The guard reads the server clock unqualified, so a function earlier on
+    // the search path stands in for it with a settable instant.
+    await database.client.query(
+      `CREATE FUNCTION ${database.schema}.clock_timestamp()
+       RETURNS timestamptz
+       LANGUAGE sql
+       AS $$ SELECT current_setting('p2tr_test.server_clock')::timestamptz $$`
+    )
+    await database.client.query(
+      `SET search_path TO ${database.schema}, pg_catalog`
+    )
+    const claimAtServerClock = async (serverClock: string) => {
+      await database.client.query(
+        "SELECT set_config('p2tr_test.server_clock', $1, false)",
+        [serverClock]
+      )
+      await begin(database.client)
+      return database.store.compareAndSwap(
+        boundary.recordID,
+        boundary.version,
+        {
+          ...boundary,
+          version: boundary.version + 1,
+          updatedAtUnixMs: 10_000,
+          contestedNonceBurnClaim: {
+            signerInvocationID: `0x${"e1".repeat(32)}`,
+            signerRequestDigest: `0x${"e2".repeat(32)}`,
+            reservationID:
+              boundary.reservedNonce!.reservationID.toPrefixedString(),
+            recordVersion: boundary.version,
+            preparationAttempts: boundary.preparationAttempts,
+            claimedAtUnixMs: 10_000,
+          },
+        }
+      )
+    }
+
+    // Four tenths of a millisecond before expiry the lease is still live,
+    // even though the server's instant rounds to the expiry millisecond.
+    await assert.rejects(
+      claimAtServerClock("1970-01-01 00:00:09.9996+00"),
+      /contested nonce burn claim lacks its exact pre-I\/O boundary/
+    )
+    await database.client.query("ROLLBACK")
+    // At the expiry instant itself the lease has lapsed.
+    assert.equal(await claimAtServerClock("1970-01-01 00:00:10+00"), true)
+    await commit(database.client)
+    assert.ok(
+      (await database.store.get(boundary.recordID))?.contestedNonceBurnClaim
+    )
+    await database.client.end()
+  }
+)
+
+postgresTest(
   "journals an invalid burn and quarantines its lane under a retained claim",
   async () => {
     for (const [seed, nonceOffset, to, reasonCode] of [
@@ -6815,7 +6981,7 @@ postgresTest(
     ] as const) {
       // One orphan holds its sender's lane, so each case gets its own schema.
       const database = await createTestDatabase()
-      const { boundary } = await orphanedSignerBoundary(database, seed)
+      const { initial, boundary } = await orphanedSignerBoundary(database, seed)
       const reservation = boundary.reservedNonce!
       const claimed: P2TRSignatureFraudChallengeOutboxRecord = {
         ...boundary,
@@ -6843,7 +7009,8 @@ postgresTest(
 
       // What the outbox journals when the burn signer returns a signed
       // transaction that is not a self-transfer of nothing at the reserved
-      // nonce.
+      // nonce: the bytes go through the store's capture boundary, tagged with
+      // the claim they answer, beside the lane quarantine the outbox derives.
       const rawTransaction = await WALLET.signTransaction({
         type: 2,
         chainId: CHAIN_ID,
@@ -6856,40 +7023,41 @@ postgresTest(
         maxPriorityFeePerGas: 20,
       })
       const reason = `Contested nonce burn signer returned an invalid burn (${reasonCode})`
-      const artifact: P2TRSignatureFraudUnexpectedSignedArtifact = {
-        preparedTransaction: {
-          intentID: claimed.intent.intentID,
-          ...recoverP2TRSignatureFraudSignedTransactionEnvelope(rawTransaction),
-        },
-        expectedReservationID: reservation.reservationID.toPrefixedString(),
-        capturedAtUnixMs: 10_100,
-        reason,
-      }
-      const journaled: P2TRSignatureFraudChallengeOutboxRecord = {
-        ...claimed,
-        version: claimed.version + 1,
-        updatedAtUnixMs: 10_100,
-        signerQuarantines: appendSignerQuarantine(
-          claimed.signerQuarantines,
-          reservation,
-          10_100,
-          reason,
-          reasonCode
-        ),
-        unexpectedSignedArtifacts: [artifact],
-        lastError: reason,
-      }
-      await begin(database.client)
-      assert.equal(
-        await database.store.compareAndSwap(
-          claimed.recordID,
-          claimed.version,
-          journaled
-        ),
-        true,
-        reasonCode
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
       )
-      await commit(database.client)
+      const capture = (capturedAtUnixMs: number) =>
+        managed.captureEscapedSignedArtifact(
+          claimed.recordID,
+          claimed.canonicalProvenance.provenanceFingerprint,
+          {
+            ...invalidBurnArtifact(
+              claimed,
+              rawTransaction,
+              claimed.contestedNonceBurnClaim!.signerInvocationID
+            ),
+            capturedAtUnixMs,
+            reason,
+          },
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            capturedAtUnixMs,
+            reason,
+            reasonCode
+          )[0]
+        )
+      if (nonceOffset === 0) {
+        // Bytes at the reserved nonce answer the claim, so they are never
+        // dated before it, even by a responder whose clock runs behind.
+        await assert.rejects(
+          capture(9_999),
+          /late signed artifact does not match its durable signer boundary/,
+          reasonCode
+        )
+      }
+      await capture(nonceOffset === 0 ? 10_000 : 10_100)
 
       const durable = (await database.store.get(boundary.recordID))!
       assert.ok(durable.contestedNonceBurnClaim, reasonCode)
@@ -6910,6 +7078,6323 @@ postgresTest(
         utils.keccak256(rawTransaction).toLowerCase(),
         reasonCode
       )
+      // The forensic row names the burn claim it answers, and bytes at another
+      // nonce also hold that actual nonce under its own guard.
+      const forensic = await database.client.query<{
+        hash: string
+        burn: string
+        actualNonce: string
+      }>(
+        `SELECT encode(transaction_hash, 'hex') AS hash,
+                encode(contested_nonce_burn_invocation_id, 'hex') AS burn,
+                transaction_nonce::text AS "actualNonce"
+           FROM p2tr_signature_fraud_challenge_late_signed_artifact
+         UNION ALL
+         SELECT encode(envelope.transaction_hash, 'hex'),
+                encode(envelope.contested_nonce_burn_invocation_id, 'hex'),
+                guard.transaction_nonce::text
+           FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+           JOIN p2tr_signature_fraud_challenge_nonce_guard guard
+             ON guard.record_id = envelope.actual_guard_record_id
+            AND guard.nonce_guard_id = envelope.actual_nonce_guard_id`
+      )
+      assert.deepEqual(
+        forensic.rows,
+        [
+          {
+            hash: utils.keccak256(rawTransaction).slice(2),
+            burn: claimed.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+            actualNonce: String(reservation.nonce + nonceOffset),
+          },
+        ],
+        reasonCode
+      )
+      await database.client.end()
+    }
+  }
+)
+
+/** The claim an outbox commits before it asks the burn signer to sign. */
+async function claimContestedNonceBurn(
+  database: TestDatabase,
+  boundary: P2TRSignatureFraudChallengeOutboxRecord,
+  signerInvocationID = `0x${"e1".repeat(32)}`
+): Promise<P2TRSignatureFraudChallengeOutboxRecord> {
+  const claimed: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...boundary,
+    version: boundary.version + 1,
+    updatedAtUnixMs: 10_000,
+    contestedNonceBurnClaim: {
+      signerInvocationID,
+      signerRequestDigest: `0x${"e2".repeat(32)}`,
+      reservationID: boundary.reservedNonce!.reservationID.toPrefixedString(),
+      recordVersion: boundary.version,
+      preparationAttempts: boundary.preparationAttempts,
+      claimedAtUnixMs: 10_000,
+    },
+  }
+  await begin(database.client)
+  assert.equal(
+    await database.store.compareAndSwap(
+      boundary.recordID,
+      boundary.version,
+      claimed
+    ),
+    true
+  )
+  await commit(database.client)
+  return claimed
+}
+
+/** How the outbox journals bytes its burn signer returned. */
+const invalidBurnArtifact = (
+  record: P2TRSignatureFraudChallengeOutboxRecord,
+  rawTransaction: string,
+  contestedNonceBurnInvocationID?: string
+): P2TRSignatureFraudUnexpectedSignedArtifact => ({
+  preparedTransaction: {
+    intentID: record.intent.intentID,
+    ...recoverP2TRSignatureFraudSignedTransactionEnvelope(rawTransaction),
+  },
+  expectedReservationID: record.reservedNonce!.reservationID.toPrefixedString(),
+  capturedAtUnixMs: 10_100,
+  reason: "Contested nonce burn signer returned an invalid burn",
+  ...(contestedNonceBurnInvocationID === undefined
+    ? {}
+    : { contestedNonceBurnInvocationID }),
+})
+
+/** The store's fixed bound on a record's serialized state. */
+const MAX_DURABLE_RECORD_BYTES = 262_144
+
+/**
+ * The share of that bound which copies of journaled responses, and a burn
+ * response's reason, may fill; the rest stays free for evidence the record
+ * must still take.
+ */
+const COPYABLE_DURABLE_RECORD_BYTES = MAX_DURABLE_RECORD_BYTES - 65_536
+
+/** A record's serialized state, as the store writes it. */
+const durableRecordState = (
+  record: P2TRSignatureFraudChallengeOutboxRecord
+): string => {
+  const serialize = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value
+    if (Buffer.isBuffer(value)) return `0x${value.toString("hex")}`
+    if (value instanceof Hex) return value.toPrefixedString()
+    if (Array.isArray(value)) return value.map(serialize)
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([, entry]) => entry !== undefined)
+        .map(([key, entry]) => [key, serialize(entry)])
+    )
+  }
+  return JSON.stringify(serialize(record))
+}
+
+/** A record's serialized size, measured as the store bounds it. */
+const durableRecordBytes = (
+  record: P2TRSignatureFraudChallengeOutboxRecord
+): number => Buffer.byteLength(durableRecordState(record), "utf8")
+
+/** A direct writer's late-artifact row for a type-2 burn response. */
+const insertLateBurnArtifact = (
+  database: TestDatabase,
+  record: P2TRSignatureFraudChallengeOutboxRecord,
+  rawTransaction: string,
+  burnInvocationID: string | null
+) => {
+  const parsed = utils.parseTransaction(rawTransaction)
+  const reservation = record.reservedNonce!
+  return database.client.query(
+    `INSERT INTO p2tr_signature_fraud_challenge_late_signed_artifact (
+          artifact_id, record_id, generation,
+          expected_provenance_fingerprint, expected_reservation_id,
+          chain_id, signer_lane_id, signer_identity, intent_id,
+          to_address, calldata, transaction_value, raw_transaction,
+          payload_omitted_for_size, calldata_byte_length,
+          raw_transaction_byte_length,
+          transaction_hash, sender, transaction_nonce,
+          transaction_type, gas_limit, max_fee_per_gas,
+          max_priority_fee_per_gas, captured_at_unix_ms, reason,
+          reason_digest, contested_nonce_burn_invocation_id
+       ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+          $11, $12, $13, false, $14, $15, $16, $17, $18,
+          2, $19, $20, $21, 10100, 'direct burn artifact', $22, $23
+       )`,
+    [
+      hexBuffer(parsed.hash!),
+      hexBuffer(record.recordID),
+      record.generation,
+      hexBuffer(record.canonicalProvenance.provenanceFingerprint),
+      hexBuffer(reservation.reservationID.toPrefixedString()),
+      CHAIN_ID,
+      reservation.laneID,
+      reservation.signerIdentity,
+      hexBuffer(record.intent.intentID.toPrefixedString()),
+      hexBuffer(parsed.to!),
+      hexBuffer(parsed.data),
+      parsed.value.toString(),
+      hexBuffer(rawTransaction),
+      utils.arrayify(parsed.data).length,
+      utils.arrayify(rawTransaction).length,
+      hexBuffer(parsed.hash!),
+      hexBuffer(parsed.from!),
+      parsed.nonce,
+      parsed.gasLimit.toString(),
+      parsed.maxFeePerGas!.toString(),
+      parsed.maxPriorityFeePerGas!.toString(),
+      hexBuffer(`0x${"f2".repeat(32)}`),
+      burnInvocationID === null ? null : hexBuffer(burnInvocationID),
+    ]
+  )
+}
+
+postgresTest(
+  "anchors an invalid burn on its exact retained claim after the original boundary resolves",
+  async () => {
+    for (const rolledBack of [false, true]) {
+      const name = rolledBack ? "after a canonical rollback" : "canonical"
+      const database = await createTestDatabase()
+      const { initial, boundary } = await orphanedSignerBoundary(database, 224)
+      const claimed = await claimContestedNonceBurn(database, boundary)
+      const claim = claimed.contestedNonceBurnClaim!
+      if (rolledBack) {
+        // The canonical occurrence is rolled back while the claim waits on
+        // the burn signer, before the original boundary is resolved.
+        await begin(database.client)
+        await database.store.invalidateCanonicalProvenance(
+          invalidationEvidence(initial)
+        )
+        await commit(database.client)
+      }
+      await begin(database.client)
+      assert.equal(
+        await database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(boundary)
+        ),
+        "acknowledged",
+        name
+      )
+      await commit(database.client)
+      const resolved = (await database.store.get(boundary.recordID))!
+      assert.equal(
+        resolved.activeSignerInvocationStartedAtUnixMs,
+        undefined,
+        name
+      )
+      // The tombstone speaks only for the original boundary. The retained
+      // claim is a signer boundary of its own, so the incident the rollback
+      // raised stays open, and the database refuses to retire it directly.
+      assert.equal(
+        await blockingProvenanceIncidents(database),
+        rolledBack ? 1 : 0,
+        name
+      )
+      if (rolledBack) {
+        await begin(database.client)
+        await assert.rejects(
+          retireProvenanceIncidentsDirectly(database, boundary),
+          /provenance incident resolution requires a boundary with no signer escape evidence/,
+          name
+        )
+        await database.client.query("ROLLBACK")
+      }
+
+      // The burn signer answers at the reserved nonce but pays the router
+      // rather than spending the nonce on nothing.
+      const reservation = boundary.reservedNonce!
+      const rawTransaction = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: "0x",
+        value: 0,
+        nonce: reservation.nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      )
+      const capture = (burnInvocationID?: string) =>
+        managed.captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          invalidBurnArtifact(claimed, rawTransaction, burnInvocationID),
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            10_100,
+            "Contested nonce burn signer returned an invalid burn",
+            "malformed-signed-envelope"
+          )[0]
+        )
+
+      // The resolved boundary no longer anchors any capture, and a burn claim
+      // the record does not hold never does.
+      await assert.rejects(
+        capture(),
+        /Late signed artifact has no retained durable signer boundary/,
+        name
+      )
+      await assert.rejects(
+        capture(`0x${"e3".repeat(32)}`),
+        /Contested nonce burn artifact lacks its exact retained burn claim/,
+        name
+      )
+      // The database holds a direct writer to the same anchor.
+      for (const burnInvocationID of [null, `0x${"e3".repeat(32)}`]) {
+        await begin(database.client)
+        await assert.rejects(
+          insertLateBurnArtifact(
+            database,
+            claimed,
+            rawTransaction,
+            burnInvocationID
+          ),
+          /late signed artifact does not match its durable signer boundary/,
+          name
+        )
+        await database.client.query("ROLLBACK")
+      }
+
+      // The retained claim carries the capture and its lane quarantine, and
+      // the record stays where the rollback and resolution left it.
+      const captured = await capture(claim.signerInvocationID)
+      assert.deepEqual(captured.contestedNonceBurnClaim, claim, name)
+      assert.equal(captured.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(captured.status, resolved.status, name)
+      if (rolledBack) {
+        assert.equal(
+          captured.status,
+          "provenance-invalidated-awaiting-reconciliation",
+          name
+        )
+      }
+      assert.deepEqual(
+        captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+        ["malformed-signed-envelope"],
+        name
+      )
+      assert.equal(
+        captured.unexpectedSignedArtifacts?.[0].preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase(),
+        utils.keccak256(rawTransaction).toLowerCase(),
+        name
+      )
+      const durable = await database.client.query<{
+        hash: string
+        burn: string
+      }>(
+        `SELECT encode(transaction_hash, 'hex') AS hash,
+                encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+           FROM p2tr_signature_fraud_challenge_late_signed_artifact`
+      )
+      assert.deepEqual(
+        durable.rows,
+        [
+          {
+            hash: utils.keccak256(rawTransaction).slice(2),
+            burn: claim.signerInvocationID.slice(2),
+          },
+        ],
+        name
+      )
+      const quarantineAlerts = await database.client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM p2tr_signature_fraud_challenge_critical_alert
+          WHERE code = 'signed-state-quarantined'`
+      )
+      assert.equal(quarantineAlerts.rows[0].count, "1", name)
+      // The escaped burn response adds its own incident to the open one.
+      assert.equal(
+        await blockingProvenanceIncidents(database),
+        rolledBack ? 2 : 0,
+        name
+      )
+      await database.client.end()
+    }
+  }
+)
+
+/** A direct writer's retirement of every incident raised over the record. */
+const retireProvenanceIncidentsDirectly = (
+  database: TestDatabase,
+  boundary: P2TRSignatureFraudChallengeOutboxRecord
+) =>
+  database.client.query(
+    `INSERT INTO p2tr_signature_fraud_challenge_provenance_incident_resolution (
+        incident_id, record_id, provenance_invalidation_id,
+        signer_invocation_id, boundary_started_at_unix_ms,
+        preparation_attempts, nonce_reservation_id, resolution_digest,
+        resolved_at_unix_ms
+     )
+     SELECT incident_id, record_id, provenance_invalidation_id,
+            decode($2, 'hex'), $3, $4, decode($5, 'hex'),
+            decode(repeat('cc', 32), 'hex'), 20000
+       FROM p2tr_signature_fraud_challenge_provenance_incident
+      WHERE record_id = decode($1, 'hex')`,
+    [
+      boundary.recordID.slice(2),
+      boundary.activeSignerInvocationID!.slice(2),
+      boundary.activeSignerInvocationStartedAtUnixMs,
+      boundary.preparationAttempts,
+      boundary.reservedNonce!.reservationID.toPrefixedString().slice(2),
+    ]
+  )
+
+postgresTest(
+  "keeps an oversized invalid burn as bounded metadata under its claim",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 225)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    // A same-nonce response whose calldata alone exceeds the durable bound.
+    const rawTransaction = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: `0x${"ab".repeat(5_000)}`,
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 200_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    const captured = await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, rawTransaction, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "malformed-signed-envelope"
+      )[0]
+    )
+
+    // The claim and the original boundary are untouched by the capture.
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+    assert.equal(
+      captured.activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+    assert.equal(captured.status, boundary.status)
+    assert.deepEqual(captured.preparationLease, boundary.preparationLease)
+    assert.equal(captured.unexpectedSignedArtifacts?.length ?? 0, 0)
+    const durable = await database.client.query<{
+      hash: string
+      omitted: boolean
+      payloadAbsent: boolean
+      rawLength: string
+      calldataLength: string
+      burn: string
+      quarantine: string
+    }>(
+      `SELECT encode(artifact.transaction_hash, 'hex') AS hash,
+              artifact.payload_omitted_for_size AS omitted,
+              artifact.raw_transaction IS NULL
+                AND artifact.calldata IS NULL AS "payloadAbsent",
+              artifact.raw_transaction_byte_length::text AS "rawLength",
+              artifact.calldata_byte_length::text AS "calldataLength",
+              encode(artifact.contested_nonce_burn_invocation_id, 'hex')
+                AS burn,
+              quarantine.quarantine_reason AS quarantine
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact artifact
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.record_id = artifact.record_id
+          AND quarantine.signer_lane_id = artifact.signer_lane_id`
+    )
+    assert.deepEqual(durable.rows, [
+      {
+        hash: utils.keccak256(rawTransaction).slice(2),
+        omitted: true,
+        payloadAbsent: true,
+        rawLength: String(utils.arrayify(rawTransaction).length),
+        calldataLength: "5000",
+        burn: claim.signerInvocationID.slice(2),
+        quarantine: "malformed-signed-envelope",
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals every burn response once the record cannot copy another",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 270)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // Distinct responses to one claim, each paying value at the reserved
+    // nonce with calldata just inside the forensic bound. Every one fits its
+    // journal row, but the record can copy only so many of them.
+    const responses: string[] = []
+    for (let index = 0; index < 18; index++) {
+      responses.push(
+        await WALLET.signTransaction({
+          type: 2,
+          chainId: CHAIN_ID,
+          to: ROUTER_ADDRESS,
+          data: `0x${"ab".repeat(3_850)}`,
+          value: index + 1,
+          nonce: reservation.nonce,
+          gasLimit: 200_000,
+          maxFeePerGas: 200,
+          maxPriorityFeePerGas: 20,
+        })
+      )
+    }
+    const capture = (rawTransaction: string) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(claimed, rawTransaction, claim.signerInvocationID),
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+    let captured = claimed
+    for (const rawTransaction of responses) {
+      captured = await capture(rawTransaction)
+    }
+
+    // The record stopped copying responses at its fixed bound, and kept its
+    // claim and its lane's one quarantine.
+    const copied = captured.unexpectedSignedArtifacts?.length ?? 0
+    assert.ok(copied > 0 && copied < responses.length, String(copied))
+    assert.deepEqual(
+      captured.unexpectedSignedArtifacts!.map((artifact) =>
+        artifact.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      ),
+      responses.slice(0, copied).map((raw) => utils.keccak256(raw))
+    )
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+    assert.deepEqual(
+      captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    // Every response is journaled with its full bytes, and its receipt names
+    // the lane's quarantine.
+    const journaled = async () =>
+      (
+        await database.client.query<{ hash: string; raw: string }>(
+          `SELECT encode(transaction_hash, 'hex') AS hash,
+                  encode(raw_transaction, 'hex') AS raw
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+            WHERE contested_nonce_burn_invocation_id = decode($1, 'hex')
+            ORDER BY hash`,
+          [claim.signerInvocationID.slice(2)]
+        )
+      ).rows
+    const expectedJournal = responses
+      .map((raw) => ({
+        hash: utils.keccak256(raw).slice(2),
+        raw: raw.slice(2).toLowerCase(),
+      }))
+      .sort((left, right) => left.hash.localeCompare(right.hash))
+    assert.deepEqual(await journaled(), expectedJournal)
+    for (const rawTransaction of responses) {
+      assert.deepEqual(await signerResponses(database.client, rawTransaction), [
+        {
+          invocation: claim.signerInvocationID.slice(2),
+          record: initial.recordID.slice(2),
+          burn: true,
+          lane: LANE_ID,
+          reason: "malformed-signed-envelope",
+        },
+      ])
+    }
+
+    // Repeating the last capture changes nothing.
+    const repeated = await capture(responses[responses.length - 1])
+    assert.equal(repeated.version, captured.version)
+    assert.deepEqual(await journaled(), expectedJournal)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals a burn response whose reason a nearly full record cannot hold",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 274)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // Distinct responses to one claim, each paying value at the reserved
+    // nonce with calldata of the given length.
+    let paid = 0
+    const response = (calldataBytes: number) => {
+      paid += 1
+      return WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: `0x${"ab".repeat(calldataBytes)}`,
+        value: paid,
+        nonce: reservation.nonce,
+        gasLimit: 200_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+    }
+    const capture = (rawTransaction: string, reason: string) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(
+            claimed,
+            rawTransaction,
+            claim.signerInvocationID
+          ),
+          reason,
+        },
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+    // Responses with a one-character reason fill the record: as many large
+    // ones as it copies, then ever smaller ones, until less room is left than
+    // even an empty call's copy needs.
+    let filled = claimed
+    for (const calldataBytes of [
+      ...Array<number>(18).fill(3_850),
+      2_048,
+      1_024,
+      512,
+      256,
+      128,
+      64,
+      32,
+      16,
+      8,
+      4,
+      2,
+      1,
+      0,
+    ]) {
+      filled = await capture(await response(calldataBytes), "x")
+    }
+    assert.equal(filled.lastError, "x")
+
+    // The next response fails validation with a reason of the full length,
+    // which no longer fits either. It is still journaled with its receipt,
+    // while the record keeps its earlier copies, last error, claim and lane
+    // quarantine.
+    const reason =
+      "Contested nonce burn signer returned an invalid burn: ".padEnd(
+        1_024,
+        "x"
+      )
+    const lastResponse = await response(0)
+    const captured = await capture(lastResponse, reason)
+    assert.equal(captured.version, filled.version + 1)
+    assert.equal(captured.lastError, "x")
+    assert.deepEqual(
+      captured.unexpectedSignedArtifacts,
+      filled.unexpectedSignedArtifacts
+    )
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+    assert.deepEqual(captured.signerQuarantines, filled.signerQuarantines)
+    assert.deepEqual(
+      captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    const journaled = async () =>
+      (
+        await database.client.query<{
+          raw: string
+          reason: string
+          burn: string
+        }>(
+          `SELECT encode(raw_transaction, 'hex') AS raw,
+                  reason,
+                  encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(lastResponse).slice(2)]
+        )
+      ).rows
+    const expectedJournal = [
+      {
+        raw: lastResponse.slice(2).toLowerCase(),
+        reason,
+        burn: claim.signerInvocationID.slice(2),
+      },
+    ]
+    assert.deepEqual(await journaled(), expectedJournal)
+    const expectedResponses = [
+      {
+        invocation: claim.signerInvocationID.slice(2),
+        record: initial.recordID.slice(2),
+        burn: true,
+        lane: LANE_ID,
+        reason: "malformed-signed-envelope",
+      },
+    ]
+    assert.deepEqual(
+      await signerResponses(database.client, lastResponse),
+      expectedResponses
+    )
+    const counts = async () =>
+      (
+        await database.client.query<{ artifacts: string; responses: string }>(
+          `SELECT (SELECT count(*)
+                     FROM p2tr_signature_fraud_challenge_late_signed_artifact
+                  )::text AS artifacts,
+                  (SELECT count(*)
+                     FROM p2tr_signature_fraud_challenge_signer_response
+                  )::text AS responses`
+        )
+      ).rows[0]
+    const committed = await counts()
+    assert.deepEqual(committed, { artifacts: "32", responses: "32" })
+
+    // Repeating the capture changes nothing.
+    const repeated = await capture(lastResponse, reason)
+    assert.equal(repeated.version, captured.version)
+    assert.deepEqual(await journaled(), expectedJournal)
+    assert.deepEqual(
+      await signerResponses(database.client, lastResponse),
+      expectedResponses
+    )
+    assert.deepEqual(await counts(), committed)
+
+    // More responses carry the record to version 99, the last one with a
+    // reason that leaves it exactly at the share of its bound that responses
+    // may fill. Version 100 then needs one more byte than that share holds,
+    // even with its earlier last error.
+    let atBound = repeated
+    while (atBound.version < 98) {
+      atBound = await capture(await response(0), "x")
+    }
+    const roomAt98 = COPYABLE_DURABLE_RECORD_BYTES - durableRecordBytes(atBound)
+    assert.ok(roomAt98 >= 0 && roomAt98 < 1_024, String(roomAt98))
+    const boundReason = "y".repeat(roomAt98 + 1)
+    atBound = await capture(await response(0), boundReason)
+    assert.equal(atBound.version, 99)
+    assert.equal(atBound.lastError, boundReason)
+    assert.equal(durableRecordBytes(atBound), COPYABLE_DURABLE_RECORD_BYTES)
+
+    // The next response leaves the record as it is, and is still journaled in
+    // full with its receipt under the lane's quarantine.
+    const overflowResponse = await response(0)
+    const unchanged = await capture(overflowResponse, reason)
+    assert.deepEqual(unchanged, atBound)
+    const overflowJournal = async () =>
+      (
+        await database.client.query<{
+          raw: string
+          reason: string
+          burn: string
+        }>(
+          `SELECT encode(raw_transaction, 'hex') AS raw,
+                  reason,
+                  encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(overflowResponse).slice(2)]
+        )
+      ).rows
+    const expectedOverflowJournal = [
+      {
+        raw: overflowResponse.slice(2).toLowerCase(),
+        reason,
+        burn: claim.signerInvocationID.slice(2),
+      },
+    ]
+    assert.deepEqual(await overflowJournal(), expectedOverflowJournal)
+    assert.deepEqual(
+      await signerResponses(database.client, overflowResponse),
+      expectedResponses
+    )
+    const overflowCommitted = await counts()
+    assert.deepEqual(overflowCommitted, {
+      artifacts: String(Number(committed.artifacts) + 100 - captured.version),
+      responses: String(Number(committed.responses) + 100 - captured.version),
+    })
+
+    // Repeating that capture changes nothing either.
+    assert.deepEqual(await capture(overflowResponse, reason), atBound)
+    assert.deepEqual(await overflowJournal(), expectedOverflowJournal)
+    assert.deepEqual(
+      await signerResponses(database.client, overflowResponse),
+      expectedResponses
+    )
+    assert.deepEqual(await counts(), overflowCommitted)
+
+    // A canonical rollback with a reason of the full length still fits in
+    // the reserve the responses left free. It commits its evidence and an
+    // open incident, while the claim, the lane quarantine, every copy and
+    // every journaled response stay as they were.
+    const { evidenceHash: _shortEvidenceHash, ...shortRollback } =
+      invalidationEvidence(initial)
+    const rollback = {
+      ...shortRollback,
+      reason: "canonical funding occurrence was rolled back: ".padEnd(
+        1_024,
+        "z"
+      ),
+    }
+    const rollbackEvidence = {
+      ...rollback,
+      evidenceHash:
+        computeP2TRSignatureFraudCanonicalProvenanceInvalidationEvidenceHash(
+          rollback
+        ),
+    }
+    await begin(database.client)
+    const [invalidated] = await database.store.invalidateCanonicalProvenance(
+      rollbackEvidence
+    )
+    await commit(database.client)
+    assert.equal(invalidated.recordID, atBound.recordID)
+    const rolledBack = (await managed.get(initial.recordID))!
+    assert.equal(rolledBack.version, atBound.version + 1)
+    assert.equal(
+      rolledBack.provenanceInvalidationEvidence?.evidenceHash,
+      rollbackEvidence.evidenceHash
+    )
+    assert.equal(
+      rolledBack.provenanceInvalidationEvidence?.reason,
+      rollback.reason
+    )
+    assert.ok(
+      durableRecordBytes(rolledBack) <= MAX_DURABLE_RECORD_BYTES,
+      String(durableRecordBytes(rolledBack))
+    )
+    assert.equal(await blockingProvenanceIncidents(database), 1)
+    assert.deepEqual(rolledBack.contestedNonceBurnClaim, claim)
+    assert.deepEqual(rolledBack.signerQuarantines, atBound.signerQuarantines)
+    assert.deepEqual(
+      rolledBack.unexpectedSignedArtifacts,
+      atBound.unexpectedSignedArtifacts
+    )
+    assert.deepEqual(await overflowJournal(), expectedOverflowJournal)
+    assert.deepEqual(await counts(), overflowCommitted)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "keeps every journaled burn response of a record stored at its bound through canonical rollback",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 295)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // Distinct responses to one claim, each paying value at the reserved
+    // nonce with calldata of the given length.
+    let paid = 0
+    const response = (calldataBytes: number) => {
+      paid += 1
+      return WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: `0x${"ab".repeat(calldataBytes)}`,
+        value: paid,
+        nonce: reservation.nonce,
+        gasLimit: 200_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+    }
+    const artifact = (rawTransaction: string, reason: string) => ({
+      ...invalidBurnArtifact(claimed, rawTransaction, claim.signerInvocationID),
+      reason,
+    })
+    const capture = (rawTransaction: string, reason: string) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        artifact(rawTransaction, reason),
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+    // Responses with a one-character reason carry the record to version 98.
+    // Each is journaled with its receipt, while the record copies them only
+    // as far as its evidence reserve allows.
+    const responses: string[] = []
+    let filled = claimed
+    for (const calldataBytes of [
+      ...Array<number>(18).fill(3_850),
+      2_048,
+      1_024,
+      512,
+      256,
+      128,
+      64,
+      32,
+      16,
+      8,
+      4,
+      2,
+      1,
+      0,
+    ]) {
+      responses.push(await response(calldataBytes))
+      filled = await capture(responses[responses.length - 1], "x")
+    }
+    while (filled.version < 98) {
+      responses.push(await response(0))
+      filled = await capture(responses[responses.length - 1], "x")
+    }
+    assert.equal(filled.lastError, "x")
+
+    // A record stored before that reserve existed copied the rest as well,
+    // up to its bound: copies of the journaled responses fill it, and its
+    // last error leaves it at exactly the bound at version 99.
+    const copied = new Set(
+      filled.unexpectedSignedArtifacts!.map((copy) =>
+        copy.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      )
+    )
+    let full: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...filled,
+      version: 99,
+    }
+    for (const rawTransaction of responses) {
+      if (copied.has(utils.keccak256(rawTransaction).toLowerCase())) continue
+      const candidate = {
+        ...full,
+        unexpectedSignedArtifacts: [
+          ...full.unexpectedSignedArtifacts!,
+          artifact(rawTransaction, "x"),
+        ],
+      }
+      if (durableRecordBytes(candidate) <= MAX_DURABLE_RECORD_BYTES) {
+        full = candidate
+      }
+    }
+    const room = MAX_DURABLE_RECORD_BYTES - durableRecordBytes(full)
+    assert.ok(room >= 0 && room < 1_024, String(room))
+    full = { ...full, lastError: "y".repeat(room + 1) }
+    await database.client.query(
+      `UPDATE p2tr_signature_fraud_challenge_outbox
+          SET version = $2, record_state = $3::jsonb, last_error = $4
+        WHERE record_id = decode($1, 'hex')`,
+      [
+        initial.recordID.slice(2),
+        full.version,
+        durableRecordState(full),
+        full.lastError,
+      ]
+    )
+    const atBound = (await managed.get(initial.recordID))!
+    assert.equal(atBound.version, 99)
+    assert.equal(durableRecordBytes(atBound), MAX_DURABLE_RECORD_BYTES)
+    const copies = atBound.unexpectedSignedArtifacts!
+    assert.ok(copies.length > copied.size, String(copies.length))
+
+    // The next response, with a reason of the full length, leaves the record
+    // as it is and is journaled in full with its receipt.
+    const reason =
+      "Contested nonce burn signer returned an invalid burn: ".padEnd(
+        1_024,
+        "x"
+      )
+    const nextResponse = await response(0)
+    assert.deepEqual(await capture(nextResponse, reason), atBound)
+    const nextJournal = async () =>
+      (
+        await database.client.query(
+          `SELECT encode(raw_transaction, 'hex') AS raw,
+                  reason,
+                  encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(nextResponse).slice(2)]
+        )
+      ).rows
+    const expectedNextJournal = [
+      {
+        raw: nextResponse.slice(2).toLowerCase(),
+        reason,
+        burn: claim.signerInvocationID.slice(2),
+      },
+    ]
+    assert.deepEqual(await nextJournal(), expectedNextJournal)
+    const expectedResponses = [
+      {
+        invocation: claim.signerInvocationID.slice(2),
+        record: initial.recordID.slice(2),
+        burn: true,
+        lane: LANE_ID,
+        reason: "malformed-signed-envelope",
+      },
+    ]
+    assert.deepEqual(
+      await signerResponses(database.client, nextResponse),
+      expectedResponses
+    )
+    const counts = async () =>
+      (
+        await database.client.query<{ artifacts: string; responses: string }>(
+          `SELECT (SELECT count(*)
+                     FROM p2tr_signature_fraud_challenge_late_signed_artifact
+                  )::text AS artifacts,
+                  (SELECT count(*)
+                     FROM p2tr_signature_fraud_challenge_signer_response
+                  )::text AS responses`
+        )
+      ).rows[0]
+    const committed = await counts()
+    assert.deepEqual(committed, {
+      artifacts: String(responses.length + 1),
+      responses: String(responses.length + 1),
+    })
+
+    // Repeating that capture changes nothing.
+    assert.deepEqual(await capture(nextResponse, reason), atBound)
+    assert.deepEqual(await nextJournal(), expectedNextJournal)
+    assert.deepEqual(
+      await signerResponses(database.client, nextResponse),
+      expectedResponses
+    )
+    assert.deepEqual(await counts(), committed)
+
+    // A canonical rollback with a reason of the full length still commits
+    // its evidence and an open incident, with the claim and the lane
+    // quarantine. To fit, the record gives up its newest copies, each of a
+    // response whose receipt names bytes the journal still holds in full.
+    const { evidenceHash: _shortEvidenceHash, ...shortRollback } =
+      invalidationEvidence(initial)
+    const rollback = {
+      ...shortRollback,
+      reason: "canonical funding occurrence was rolled back: ".padEnd(
+        1_024,
+        "z"
+      ),
+    }
+    const rollbackEvidence = {
+      ...rollback,
+      evidenceHash:
+        computeP2TRSignatureFraudCanonicalProvenanceInvalidationEvidenceHash(
+          rollback
+        ),
+    }
+    await begin(database.client)
+    const [invalidated] = await database.store.invalidateCanonicalProvenance(
+      rollbackEvidence
+    )
+    await commit(database.client)
+    assert.equal(invalidated.recordID, atBound.recordID)
+    const rolledBack = (await managed.get(initial.recordID))!
+    assert.equal(rolledBack.version, atBound.version + 1)
+    assert.equal(
+      rolledBack.provenanceInvalidationEvidence?.evidenceHash,
+      rollbackEvidence.evidenceHash
+    )
+    assert.equal(
+      rolledBack.provenanceInvalidationEvidence?.reason,
+      rollback.reason
+    )
+    assert.ok(
+      durableRecordBytes(rolledBack) <= MAX_DURABLE_RECORD_BYTES,
+      String(durableRecordBytes(rolledBack))
+    )
+    assert.equal(await blockingProvenanceIncidents(database), 1)
+    assert.deepEqual(rolledBack.contestedNonceBurnClaim, claim)
+    assert.deepEqual(rolledBack.signerQuarantines, atBound.signerQuarantines)
+    const kept = rolledBack.unexpectedSignedArtifacts!
+    assert.ok(kept.length < copies.length, String(kept.length))
+    assert.deepEqual(kept, copies.slice(0, kept.length))
+    for (const shed of copies.slice(kept.length)) {
+      const journal = await database.client.query(
+        `SELECT encode(raw_transaction, 'hex') AS raw
+           FROM p2tr_signature_fraud_challenge_late_signed_artifact
+          WHERE transaction_hash = decode($1, 'hex')`,
+        [shed.preparedTransaction.transactionHash.toPrefixedString().slice(2)]
+      )
+      assert.deepEqual(journal.rows, [
+        {
+          raw: shed.preparedTransaction.rawTransaction.slice(2).toLowerCase(),
+        },
+      ])
+    }
+    assert.deepEqual(await nextJournal(), expectedNextJournal)
+    assert.deepEqual(await counts(), committed)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "completes the original challenge through the journal once burn responses filled its record",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 282)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // Distinct burn responses fill the record: as many large ones as it
+    // copies, then ever smaller ones, until less room is left than even an
+    // empty call's copy needs.
+    let paid = 0
+    let filled = claimed
+    for (const calldataBytes of [
+      ...Array<number>(18).fill(3_850),
+      2_048,
+      1_024,
+      512,
+      256,
+      128,
+      64,
+      32,
+      16,
+      8,
+      4,
+      2,
+      1,
+      0,
+    ]) {
+      paid += 1
+      const burnResponse = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: `0x${"ab".repeat(calldataBytes)}`,
+        value: paid,
+        nonce: reservation.nonce,
+        gasLimit: 200_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      filled = await managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(
+            claimed,
+            burnResponse,
+            claim.signerInvocationID
+          ),
+          reason: "x",
+        },
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+    }
+    const burnReceipts = async () =>
+      (
+        await database.client.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+             FROM p2tr_signature_fraud_challenge_signer_response
+            WHERE signer_invocation_id = decode($1, 'hex')`,
+          [claim.signerInvocationID.slice(2)]
+        )
+      ).rows[0].count
+    assert.equal(await burnReceipts(), String(paid))
+    assert.equal(
+      filled.activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+
+    // The original challenge signer then returns its challenge at the
+    // reserved nonce, a copy of which the record cannot hold. The claim moved
+    // the record on, so the worker captures the bytes, and the journal keeps
+    // them in full while the boundary completes.
+    const challengeResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: `0x${"cd".repeat(512)}`,
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 200_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    const challengeCapture = () =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(claimed, challengeResponse),
+          capturedAtUnixMs: 10_200,
+          reason:
+            "Initial signed bytes returned after a concurrent outbox transition",
+        }
+      )
+    const completed = await challengeCapture()
+    assert.equal(completed.version, filled.version + 1)
+    assert.equal(completed.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(
+      completed.signerInvocationID?.toLowerCase(),
+      boundary.activeSignerInvocationID!.toLowerCase()
+    )
+    assert.deepEqual(completed.contestedNonceBurnClaim, claim)
+    assert.deepEqual(
+      completed.unexpectedSignedArtifacts,
+      filled.unexpectedSignedArtifacts
+    )
+    assert.deepEqual(completed.signerQuarantines, filled.signerQuarantines)
+    const challengeJournal = async () =>
+      (
+        await database.client.query(
+          `SELECT encode(record_id, 'hex') AS record,
+                  encode(raw_transaction, 'hex') AS raw,
+                  contested_nonce_burn_invocation_id IS NULL AS challenge
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(challengeResponse).slice(2)]
+        )
+      ).rows
+    const expectedChallengeJournal = [
+      {
+        record: initial.recordID.slice(2),
+        raw: challengeResponse.slice(2).toLowerCase(),
+        challenge: true,
+      },
+    ]
+    assert.deepEqual(await challengeJournal(), expectedChallengeJournal)
+    // Every receipt of the burn's earlier responses stands.
+    assert.equal(await burnReceipts(), String(paid))
+
+    // Repeating the capture changes nothing.
+    const repeated = await challengeCapture()
+    assert.equal(repeated.version, completed.version)
+    assert.deepEqual(await challengeJournal(), expectedChallengeJournal)
+
+    // Lease recovery hands the record, its claim retained, to reconciliation.
+    // A finalized revert of the challenge settles the nonce through the
+    // journal's copy of its bytes, which the record does not hold, and the
+    // disposition names that late artifact.
+    const challengeHash = utils.keccak256(challengeResponse).toLowerCase()
+    const outbox = burnDispatcher(
+      database.store,
+      [
+        burnSigner(LANE_ID, SIGNER_IDENTITY, WALLET.address, async () => {
+          throw new Error("The burn signer is never called")
+        }),
+      ],
+      attestedResolution({
+        status: "terminal-reverted",
+        observedHead: { blockNumber: 172, blockHash: `0x${"12".repeat(32)}` },
+        finalizedThrough: {
+          blockNumber: 108,
+          blockHash: `0x${"18".repeat(32)}`,
+        },
+        consensusFinalized: true,
+        routerChallenge: {
+          exists: false,
+          challengeKey: initial.intent.bridgeChallengeKey.toPrefixedString(),
+          readAtBlock: 108,
+        },
+        receipt: {
+          transactionHash: challengeHash,
+          status: 0,
+          blockNumber: 100,
+          blockHash: `0x${"10".repeat(32)}`,
+        },
+      } as Omit<CanonicalResolution, "canonicalAttestations">),
+      20_000
+    )
+    await outbox.recoverExpiredPreparationLeases()
+    const reconcilable = (await database.store.get(initial.recordID))!
+    assert.equal(reconcilable.status, "quarantined")
+    assert.deepEqual(reconcilable.contestedNonceBurnClaim, claim)
+    const settled = await outbox.reconcile(initial.recordID)
+    assert.equal(settled.lastResolutionStatus, "terminal-reverted")
+    assert.equal(settled.status, "generation-required")
+    const disposition = await database.client.query(
+      `SELECT disposition_kind AS kind,
+              encode(transaction_hash, 'hex') AS hash,
+              submitted_variant_sequence AS variant,
+              encode(submitted_late_artifact_id, 'hex') AS late
+         FROM p2tr_signature_fraud_challenge_nonce_disposition
+        WHERE record_id = decode($1, 'hex')`,
+      [initial.recordID.slice(2)]
+    )
+    assert.deepEqual(disposition.rows, [
+      {
+        kind: "finalized-reverted",
+        hash: challengeHash.slice(2),
+        variant: null,
+        late: challengeHash.slice(2),
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "keeps a record reconcilable when its journal takes a burn response during reconciliation",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 291)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // Distinct burn responses to one claim, each paying value with calldata
+    // of the given length.
+    let paid = 0
+    const response = (calldataBytes: number, nonce = reservation.nonce) => {
+      paid += 1
+      return WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: `0x${"ab".repeat(calldataBytes)}`,
+        value: paid,
+        nonce,
+        gasLimit: 200_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+    }
+    const capture = (
+      rawTransaction: string,
+      reason: string,
+      reasonCode: P2TRSignatureFraudSignerQuarantine["reasonCode"] = "malformed-signed-envelope"
+    ) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(
+            claimed,
+            rawTransaction,
+            claim.signerInvocationID
+          ),
+          reason,
+        },
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          reasonCode
+        )[0]
+      )
+    // The burn's first response quarantines the lane. The original challenge
+    // signer then returns its challenge at the reserved nonce, which
+    // completes the boundary.
+    await capture(await response(0), "x")
+    const challengeResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: `0x${"cd".repeat(32)}`,
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 200_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    const completed = await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      {
+        ...invalidBurnArtifact(claimed, challengeResponse),
+        capturedAtUnixMs: 10_200,
+        reason:
+          "Initial signed bytes returned after a concurrent outbox transition",
+      }
+    )
+    assert.equal(completed.activeSignerInvocationStartedAtUnixMs, undefined)
+
+    // While the reconciler reads the chain, the burn signer answers again at
+    // the next nonce, with a reason of the full length. The record cannot
+    // take even a new version, so only the journal keeps that response, with
+    // its receipt and a guard on the nonce it spends.
+    const wrongNonceResponse = await response(0, reservation.nonce + 1)
+    const wrongNonceReason =
+      "Contested nonce burn signer returned an invalid burn: ".padEnd(
+        1_024,
+        "x"
+      )
+    let atBound: P2TRSignatureFraudChallengeOutboxRecord | undefined
+    let capturedDuringReconciliation:
+      | P2TRSignatureFraudChallengeOutboxRecord
+      | undefined
+    const challengeHash = utils.keccak256(challengeResponse).toLowerCase()
+    const outbox = burnDispatcher(
+      managed,
+      [
+        burnSigner(LANE_ID, SIGNER_IDENTITY, WALLET.address, async () => {
+          throw new Error("The burn signer is never called")
+        }),
+      ],
+      attestedResolution({
+        status: "terminal-reverted",
+        observedHead: { blockNumber: 172, blockHash: `0x${"12".repeat(32)}` },
+        finalizedThrough: {
+          blockNumber: 108,
+          blockHash: `0x${"18".repeat(32)}`,
+        },
+        consensusFinalized: true,
+        routerChallenge: {
+          exists: false,
+          challengeKey: initial.intent.bridgeChallengeKey.toPrefixedString(),
+          readAtBlock: 108,
+        },
+        receipt: {
+          transactionHash: challengeHash,
+          status: 0,
+          blockNumber: 100,
+          blockHash: `0x${"10".repeat(32)}`,
+        },
+      } as Omit<CanonicalResolution, "canonicalAttestations">),
+      20_000,
+      async () => {
+        if (capturedDuringReconciliation !== undefined) return
+        capturedDuringReconciliation = await capture(
+          wrongNonceResponse,
+          wrongNonceReason,
+          "wrong-nonce"
+        )
+      }
+    )
+    await outbox.recoverExpiredPreparationLeases()
+    let filled = (await managed.get(initial.recordID))!
+    assert.equal(filled.status, "quarantined")
+
+    // Further responses fill the record to version 99, the last one with a
+    // reason that leaves it exactly at the share of its bound that responses
+    // may fill.
+    for (const calldataBytes of [
+      ...Array<number>(18).fill(3_850),
+      2_048,
+      1_024,
+      512,
+      256,
+      128,
+      64,
+      32,
+      16,
+      8,
+      4,
+      2,
+      1,
+      0,
+    ]) {
+      filled = await capture(await response(calldataBytes), "x")
+    }
+    while (filled.version < 98) {
+      filled = await capture(await response(0), "x")
+    }
+    const roomAt98 = COPYABLE_DURABLE_RECORD_BYTES - durableRecordBytes(filled)
+    assert.ok(roomAt98 >= 0 && roomAt98 < 1_024, String(roomAt98))
+    atBound = await capture(await response(0), "y".repeat(roomAt98 + 1))
+    assert.equal(atBound.version, 99)
+    assert.equal(durableRecordBytes(atBound), COPYABLE_DURABLE_RECORD_BYTES)
+
+    // The finalized revert was checked against the journal as it stood
+    // before that response, so it does not settle the nonce: no disposition
+    // is written and the lane is not released.
+    const settled = await outbox.reconcile(initial.recordID)
+    assert.deepEqual(capturedDuringReconciliation, atBound)
+    assert.deepEqual(settled, atBound)
+    const settlement = async () =>
+      (
+        await database.client.query(
+          `SELECT encode(nonce_disposition_id, 'hex') AS disposition,
+                  lane_released_at_unix_ms AS released,
+                  (SELECT count(*)
+                     FROM p2tr_signature_fraud_challenge_nonce_disposition
+                    WHERE record_id = outbox.record_id)::text AS dispositions
+             FROM p2tr_signature_fraud_challenge_outbox outbox
+            WHERE record_id = decode($1, 'hex')`,
+          [initial.recordID.slice(2)]
+        )
+      ).rows
+    const unsettled = [{ disposition: null, released: null, dispositions: "0" }]
+    assert.deepEqual(await settlement(), unsettled)
+    const wrongNonceEvidence = async () => ({
+      responses: await signerResponses(database.client, wrongNonceResponse),
+      journal: (
+        await database.client.query(
+          `SELECT encode(record_id, 'hex') AS record
+             FROM p2tr_signature_fraud_challenge_escaped_envelope
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(wrongNonceResponse).slice(2)]
+        )
+      ).rows,
+      guards: (
+        await database.client.query(
+          `SELECT encode(record_id, 'hex') AS record, guard_kind AS kind
+             FROM p2tr_signature_fraud_challenge_nonce_guard
+            WHERE chain_id = $1
+              AND sender = decode($2, 'hex')
+              AND transaction_nonce = $3
+              AND voided_before_sign_at_unix_ms IS NULL`,
+          [CHAIN_ID, WALLET.address.slice(2), reservation.nonce + 1]
+        )
+      ).rows,
+    })
+    const expectedWrongNonceEvidence = {
+      responses: [
+        {
+          invocation: claim.signerInvocationID.slice(2),
+          record: initial.recordID.slice(2),
+          burn: true,
+          lane: LANE_ID,
+          reason: "malformed-signed-envelope",
+        },
+      ],
+      journal: [{ record: initial.recordID.slice(2) }],
+      guards: [{ record: initial.recordID.slice(2), kind: "escaped-envelope" }],
+    }
+    assert.deepEqual(await wrongNonceEvidence(), expectedWrongNonceEvidence)
+
+    // The record stays reconcilable, and the next reconciliation reads that
+    // response and refuses the revert for the nonce it leaves unresolved.
+    const refused = await outbox.reconcile(initial.recordID)
+    assert.equal(refused.version, atBound.version + 1)
+    assert.equal(refused.status, "quarantined")
+    assert.equal(refused.lastResolutionStatus, "unknown")
+    assert.match(
+      refused.lastError ?? "",
+      /must resolve every escaped signed sender\/nonce lane/
+    )
+    assert.deepEqual(refused.contestedNonceBurnClaim, claim)
+    assert.deepEqual(await settlement(), unsettled)
+    assert.deepEqual(await wrongNonceEvidence(), expectedWrongNonceEvidence)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "settles a nonce consumed by a burn response only the journal holds",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 292)
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // The burn signer pays the router at the reserved nonce with calldata
+    // beyond the forensic bound: an invalid burn whose authenticated metadata
+    // only the journal keeps.
+    const burnResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: `0x${"ab".repeat(5_000)}`,
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 200_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const burnHash = utils.keccak256(burnResponse).toLowerCase()
+    const signer = burnSigner(
+      LANE_ID,
+      SIGNER_IDENTITY,
+      WALLET.address,
+      async () => burnResponse
+    )
+    await assert.rejects(
+      burnDispatcher(managed, [signer]).burnContestedNonce(initial.recordID),
+      /does not spend exactly its reserved nonce on nothing/
+    )
+    const burned = (await managed.get(initial.recordID))!
+    const claim = burned.contestedNonceBurnClaim!
+    assert.equal(burned.unexpectedSignedArtifacts?.length ?? 0, 0)
+    const journaled = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record,
+              payload_omitted_for_size AS omitted,
+              encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact
+        WHERE transaction_hash = decode($1, 'hex')`,
+      [burnHash.slice(2)]
+    )
+    assert.deepEqual(journaled.rows, [
+      {
+        record: initial.recordID.slice(2),
+        omitted: true,
+        burn: claim.signerInvocationID.slice(2).toLowerCase(),
+      },
+    ])
+
+    // That response is the transaction finality shows consumed the reserved
+    // nonce. Independent evidence of it resolves the original boundary, and a
+    // finalized nonce-consumed verdict naming it settles the record.
+    const consumingTransaction = {
+      transactionHash: burnHash,
+      sender: WALLET.address,
+      nonce: reservation.nonce,
+      blockNumber: 100,
+      blockHash: `0x${"10".repeat(32)}`,
+    }
+    const finalizedThrough = {
+      blockNumber: 108,
+      blockHash: `0x${"18".repeat(32)}`,
+    }
+    const observedHead = {
+      blockNumber: 172,
+      blockHash: `0x${"12".repeat(32)}`,
+    }
+    assert.equal(
+      await managed.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundary, {
+          outcome: "nonce-consumed",
+          nonceConsumption: {
+            chainID: CHAIN_ID,
+            sender: WALLET.address,
+            transactionNonce: reservation.nonce,
+            finalizedAccountNonce: reservation.nonce + 1,
+            accountNonceReadAtBlock: finalizedThrough.blockNumber,
+            consumingTransaction,
+            finalizedThrough,
+            observedHead,
+          },
+        })
+      ),
+      "acknowledged"
+    )
+    const settled = await burnDispatcher(
+      managed,
+      [signer],
+      attestedResolution({
+        status: "terminal-nonce-consumed",
+        observedHead,
+        finalizedThrough,
+        consensusFinalized: true,
+        routerChallenge: {
+          exists: false,
+          challengeKey: initial.intent.bridgeChallengeKey.toPrefixedString(),
+          readAtBlock: finalizedThrough.blockNumber,
+        },
+        sender: WALLET.address,
+        transactionNonce: reservation.nonce,
+        finalizedAccountNonce: reservation.nonce + 1,
+        accountNonceReadAtBlock: finalizedThrough.blockNumber,
+        transactionAbsent: true,
+        consumingTransaction,
+      } as Omit<CanonicalResolution, "canonicalAttestations">),
+      20_000
+    ).reconcile(initial.recordID)
+    assert.equal(settled.lastResolutionStatus, "terminal-nonce-consumed")
+    assert.equal(settled.status, "generation-required")
+
+    // The disposition names the consuming transaction and its attestations,
+    // and no transaction the record submitted.
+    const disposition = await database.client.query(
+      `SELECT disposition_kind AS kind,
+              encode(transaction_hash, 'hex') AS hash,
+              submitted_variant_sequence AS variant,
+              encode(submitted_late_artifact_id, 'hex') AS late,
+              encode(submitted_signer_invocation_id, 'hex') AS invocation,
+              sender_account_nonce_at_finality::text AS "accountNonce",
+              (SELECT count(*)
+                 FROM p2tr_signature_fraud_challenge_nonce_disposition_attestation
+                  attestation
+                WHERE attestation.nonce_disposition_id =
+                      disposition.nonce_disposition_id)::text AS attestations
+         FROM p2tr_signature_fraud_challenge_nonce_disposition disposition
+        WHERE record_id = decode($1, 'hex')`,
+      [initial.recordID.slice(2)]
+    )
+    assert.deepEqual(disposition.rows, [
+      {
+        kind: "finalized-nonce-consumed",
+        hash: burnHash.slice(2),
+        variant: null,
+        late: null,
+        invocation: null,
+        accountNonce: String(reservation.nonce + 1),
+        attestations: "2",
+      },
+    ])
+    assert.equal(signer.calls, 1)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "quarantines a burn lane first on a record its original challenge's late responses filled",
+  async () => {
+    for (const storedFull of [false, true]) {
+      const name = storedFull ? "stored full" : "filled by the store"
+      const database = await createTestDatabase()
+      const { initial, boundary } = await orphanedSignerBoundary(database, 286)
+      const claimed = await claimContestedNonceBurn(database, boundary)
+      const claim = claimed.contestedNonceBurnClaim!
+      const reservation = boundary.reservedNonce!
+      // Independent evidence resolves the original boundary as nonce-consumed
+      // while the claim waits on its burn signer, so the reservation keeps
+      // taking the original signer's late responses.
+      await begin(database.client)
+      assert.equal(
+        await database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(boundary, { outcome: "nonce-consumed" })
+        ),
+        "acknowledged",
+        name
+      )
+      await commit(database.client)
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      )
+      // The original signer returns distinct challenges at the reserved
+      // nonce: as many large ones as the record copies, then ever smaller
+      // ones. Each is journaled, none left the lane, and so the lane holds no
+      // quarantine.
+      const challengeArtifact = (rawTransaction: string) => ({
+        ...invalidBurnArtifact(claimed, rawTransaction),
+        capturedAtUnixMs: 10_200,
+        reason:
+          "Initial signed bytes returned after a concurrent outbox transition",
+      })
+      const challenges: string[] = []
+      let filled = claimed
+      for (const [index, calldataBytes] of [
+        ...Array<number>(16).fill(3_850),
+        2_048,
+        1_024,
+        512,
+        256,
+        128,
+        64,
+        32,
+        16,
+        8,
+        4,
+        2,
+        1,
+        0,
+      ].entries()) {
+        const challenge = await WALLET.signTransaction({
+          type: 2,
+          chainId: CHAIN_ID,
+          to: ROUTER_ADDRESS,
+          data: `0x${"cd".repeat(calldataBytes)}`,
+          value: 0,
+          nonce: reservation.nonce,
+          gasLimit: 200_000 + index,
+          maxFeePerGas: 100,
+          maxPriorityFeePerGas: 10,
+        })
+        challenges.push(challenge)
+        filled = await managed.captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          challengeArtifact(challenge)
+        )
+      }
+      const copied = filled.unexpectedSignedArtifacts?.length ?? 0
+      assert.ok(copied > 0 && copied < challenges.length, name)
+      assert.equal(filled.signerQuarantines, undefined, name)
+      assert.equal(
+        await managed.isSignerQuarantined(CHAIN_ID, reservation.signerIdentity),
+        false,
+        name
+      )
+      const journaledChallenges = async () =>
+        (
+          await database.client.query<{ count: string }>(
+            `SELECT count(*)::text AS count
+               FROM p2tr_signature_fraud_challenge_late_signed_artifact
+              WHERE record_id = decode($1, 'hex')
+                AND contested_nonce_burn_invocation_id IS NULL`,
+            [initial.recordID.slice(2)]
+          )
+        ).rows[0].count
+      assert.equal(await journaledChallenges(), String(challenges.length), name)
+
+      if (storedFull) {
+        // A record stored without that reserve, or one that evidence it must
+        // hold filled, has no room left even for a quarantine. Copies of its
+        // own journaled challenges stand in for that evidence here.
+        const copiedHashes = new Set(
+          filled.unexpectedSignedArtifacts!.map((artifact) =>
+            artifact.preparedTransaction.transactionHash
+              .toPrefixedString()
+              .toLowerCase()
+          )
+        )
+        let full: P2TRSignatureFraudChallengeOutboxRecord = {
+          ...filled,
+          version: filled.version + 1,
+        }
+        for (const challenge of challenges) {
+          if (copiedHashes.has(utils.keccak256(challenge).toLowerCase())) {
+            continue
+          }
+          const candidate = {
+            ...full,
+            unexpectedSignedArtifacts: [
+              ...full.unexpectedSignedArtifacts!,
+              challengeArtifact(challenge),
+            ],
+          }
+          if (durableRecordBytes(candidate) <= MAX_DURABLE_RECORD_BYTES) {
+            full = candidate
+          }
+        }
+        await database.client.query(
+          `UPDATE p2tr_signature_fraud_challenge_outbox
+              SET version = $2, record_state = $3::jsonb
+            WHERE record_id = decode($1, 'hex')`,
+          [initial.recordID.slice(2), full.version, durableRecordState(full)]
+        )
+        filled = (await managed.get(initial.recordID))!
+        assert.equal(filled.version, full.version, name)
+        assert.ok(
+          MAX_DURABLE_RECORD_BYTES - durableRecordBytes(filled) < 1_024,
+          name
+        )
+      }
+
+      // The burn signer then returns a burn that pays the router, with a
+      // reason of the full length. Its bytes, its receipt and its lane's
+      // first quarantine commit together.
+      const burnResponse = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: "0x",
+        value: 1,
+        nonce: reservation.nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      const reason =
+        "Contested nonce burn signer returned an invalid burn: ".padEnd(
+          1_024,
+          "x"
+        )
+      const [quarantine] = appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_300,
+        reason,
+        "malformed-signed-envelope"
+      )
+      const captured = await managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(
+            claimed,
+            burnResponse,
+            claim.signerInvocationID
+          ),
+          capturedAtUnixMs: 10_300,
+          reason,
+        },
+        quarantine
+      )
+      if (storedFull) {
+        // The full record stays as it is, while the lane's quarantine row
+        // holds the quarantine.
+        assert.deepEqual(captured, filled, name)
+      } else {
+        // The reserve the copies left free holds the quarantine.
+        assert.equal(captured.version, filled.version + 1, name)
+        assert.deepEqual(captured.signerQuarantines, [quarantine], name)
+        assert.deepEqual(
+          captured.unexpectedSignedArtifacts,
+          filled.unexpectedSignedArtifacts,
+          name
+        )
+      }
+      assert.ok(durableRecordBytes(captured) <= MAX_DURABLE_RECORD_BYTES, name)
+      assert.deepEqual(captured.contestedNonceBurnClaim, claim, name)
+      // The resolved original boundary stays as it was.
+      assert.equal(captured.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(captured.signerInvocationID, filled.signerInvocationID)
+      const laneQuarantines = await database.client.query<{
+        record: string
+        reason: string
+      }>(
+        `SELECT encode(record_id, 'hex') AS record,
+                quarantine_reason AS reason
+           FROM p2tr_signature_fraud_challenge_signer_quarantine
+          WHERE chain_id = $1 AND signer_lane_id = $2`,
+        [CHAIN_ID, LANE_ID]
+      )
+      assert.deepEqual(
+        laneQuarantines.rows,
+        [
+          {
+            record: initial.recordID.slice(2),
+            reason: "malformed-signed-envelope",
+          },
+        ],
+        name
+      )
+      assert.deepEqual(
+        await signerResponses(database.client, burnResponse),
+        [
+          {
+            invocation: claim.signerInvocationID.slice(2),
+            record: initial.recordID.slice(2),
+            burn: true,
+            lane: LANE_ID,
+            reason: "malformed-signed-envelope",
+          },
+        ],
+        name
+      )
+      const burnJournal = await database.client.query<{
+        raw: string
+        burn: string
+      }>(
+        `SELECT encode(raw_transaction, 'hex') AS raw,
+                encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+           FROM p2tr_signature_fraud_challenge_late_signed_artifact
+          WHERE transaction_hash = decode($1, 'hex')`,
+        [utils.keccak256(burnResponse).slice(2)]
+      )
+      assert.deepEqual(
+        burnJournal.rows,
+        [
+          {
+            raw: burnResponse.slice(2).toLowerCase(),
+            burn: claim.signerInvocationID.slice(2),
+          },
+        ],
+        name
+      )
+      assert.equal(await journaledChallenges(), String(challenges.length), name)
+      const quarantineAlerts = await database.client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM p2tr_signature_fraud_challenge_critical_alert
+          WHERE code = 'signed-state-quarantined'`
+      )
+      assert.equal(quarantineAlerts.rows[0].count, "1", name)
+      // The lane is quarantined for every later signer call.
+      assert.equal(
+        await managed.isSignerQuarantined(CHAIN_ID, reservation.signerIdentity),
+        true,
+        name
+      )
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "quarantines a burn lane for unparseable bytes on a record its original challenge's late responses filled",
+  async () => {
+    for (const storedFull of [false, true]) {
+      const name = storedFull ? "stored full" : "filled by the store"
+      const database = await createTestDatabase()
+      const { initial, boundary } = await orphanedSignerBoundary(database, 296)
+      const reservation = boundary.reservedNonce!
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      )
+      const challengeReason =
+        "Initial signed bytes returned after a concurrent outbox transition"
+      const challengeArtifact = (
+        rawTransaction: string,
+        reason = challengeReason
+      ): P2TRSignatureFraudUnexpectedSignedArtifact => ({
+        ...invalidBurnArtifact(boundary, rawTransaction),
+        capturedAtUnixMs: 10_200,
+        reason,
+      })
+      const signedChallenges: string[] = []
+      const challenge = async (calldataBytes: number) => {
+        const rawTransaction = await WALLET.signTransaction({
+          type: 2,
+          chainId: CHAIN_ID,
+          to: ROUTER_ADDRESS,
+          data: `0x${"cd".repeat(calldataBytes)}`,
+          value: 0,
+          nonce: reservation.nonce,
+          gasLimit: 200_000 + signedChallenges.length,
+          maxFeePerGas: 100,
+          maxPriorityFeePerGas: 10,
+        })
+        signedChallenges.push(rawTransaction)
+        return rawTransaction
+      }
+      const captureChallenge = (
+        artifact: P2TRSignatureFraudUnexpectedSignedArtifact
+      ) =>
+        managed.captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          artifact
+        )
+      const withCopy = (
+        record: P2TRSignatureFraudChallengeOutboxRecord,
+        artifact: P2TRSignatureFraudUnexpectedSignedArtifact
+      ): P2TRSignatureFraudChallengeOutboxRecord => ({
+        ...record,
+        unexpectedSignedArtifacts: [
+          ...(record.unexpectedSignedArtifacts ?? []),
+          artifact,
+        ],
+      })
+
+      // Once the burn's claim is durable and its signer is answering,
+      // independent evidence resolves the original boundary as nonce-consumed,
+      // so the reservation keeps taking the original signer's late challenges.
+      // Each is journaled, and the record copies them only as far as its
+      // evidence reserve allows.
+      let claim: P2TRSignatureFraudChallengeOutboxRecord["contestedNonceBurnClaim"]
+      let filled: P2TRSignatureFraudChallengeOutboxRecord | undefined
+      const fill = async () => {
+        claim = (await managed.get(initial.recordID))!.contestedNonceBurnClaim
+        assert.ok(claim, name)
+        assert.equal(
+          await managed.resolveOrphanedSignerBoundary(
+            boundaryResolution(boundary, { outcome: "nonce-consumed" })
+          ),
+          "acknowledged",
+          name
+        )
+        for (const calldataBytes of [
+          ...Array<number>(16).fill(3_850),
+          2_048,
+          1_024,
+          512,
+          256,
+          128,
+          64,
+          32,
+          16,
+          8,
+          4,
+          2,
+          1,
+          0,
+        ]) {
+          filled = await captureChallenge(
+            challengeArtifact(await challenge(calldataBytes))
+          )
+        }
+        assert.equal(filled!.signerQuarantines, undefined, name)
+        if (!storedFull) return
+
+        // A record stored without that reserve, or one that evidence it must
+        // hold filled, has no room left even for the lane's quarantine.
+        // Copies of further journaled challenges stand in for that evidence
+        // here, the last one's reason sized so that they leave the record at
+        // exactly its bound.
+        let planned = filled!
+        const extra: P2TRSignatureFraudUnexpectedSignedArtifact[] = []
+        for (;;) {
+          const room = MAX_DURABLE_RECORD_BYTES - durableRecordBytes(planned)
+          const calldataBytes = Math.min(3_900, Math.floor((room - 1_536) / 4))
+          assert.ok(calldataBytes >= 0, `${name}: ${room}`)
+          const artifact = challengeArtifact(await challenge(calldataBytes))
+          const left =
+            MAX_DURABLE_RECORD_BYTES -
+            durableRecordBytes(withCopy(planned, artifact))
+          if (left >= 0 && left <= 1_024 - challengeReason.length) {
+            const last = {
+              ...artifact,
+              reason: challengeReason.padEnd(
+                challengeReason.length + left,
+                "t"
+              ),
+            }
+            extra.push(last)
+            planned = withCopy(planned, last)
+            break
+          }
+          extra.push(artifact)
+          planned = withCopy(planned, artifact)
+        }
+        const copied = filled!.unexpectedSignedArtifacts!.length
+        for (const artifact of extra) {
+          filled = await captureChallenge(artifact)
+        }
+        assert.equal(filled!.unexpectedSignedArtifacts!.length, copied, name)
+        const full: P2TRSignatureFraudChallengeOutboxRecord = {
+          ...filled!,
+          version: filled!.version + 1,
+          unexpectedSignedArtifacts: [
+            ...filled!.unexpectedSignedArtifacts!,
+            ...extra,
+          ],
+        }
+        await database.client.query(
+          `UPDATE p2tr_signature_fraud_challenge_outbox
+              SET version = $2, record_state = $3::jsonb
+            WHERE record_id = decode($1, 'hex')`,
+          [initial.recordID.slice(2), full.version, durableRecordState(full)]
+        )
+        filled = (await managed.get(initial.recordID))!
+        assert.equal(filled.version, full.version, name)
+        assert.equal(durableRecordBytes(filled), MAX_DURABLE_RECORD_BYTES, name)
+      }
+
+      // The burn signer then returns bytes that do not decode as a
+      // transaction.
+      const signer = {
+        laneID: LANE_ID,
+        signerIdentity: SIGNER_IDENTITY,
+        transactionSender: WALLET.address,
+        calls: 0,
+        async prepareSignatureFraudNonceBurnTransaction(
+          _reservation: unknown,
+          envelope: P2TRSignatureFraudNonceBurnEnvelope,
+          invocation: P2TRSignatureFraudSignerInvocationRequest
+        ) {
+          signer.calls += 1
+          await fill()
+          const signed = utils.parseTransaction(
+            await WALLET.signTransaction({
+              type: 2,
+              chainId: envelope.chainID,
+              to: envelope.sender,
+              data: "0x",
+              value: 0,
+              nonce: envelope.nonce,
+              gasLimit: 21_000,
+              maxFeePerGas: envelope.maxFeePerGas,
+              maxPriorityFeePerGas: envelope.maxPriorityFeePerGas,
+            })
+          )
+          return {
+            rawTransaction: "0xdeadbeef",
+            transactionHash: Hex.from(signed.hash!),
+            sender: WALLET.address,
+            nonce: signed.nonce,
+            gasLimit: signed.gasLimit.toString(),
+            maxFeePerGas: signed.maxFeePerGas!.toString(),
+            maxPriorityFeePerGas: signed.maxPriorityFeePerGas!.toString(),
+            invocation,
+          }
+        },
+      }
+      const outbox = burnDispatcher(managed, [signer])
+
+      // The caller sees the validation error, and the lane's first quarantine
+      // commits with the claim retained.
+      let failure: unknown
+      await outbox.burnContestedNonce(initial.recordID).catch((error) => {
+        failure = error
+      })
+      assert.ok(failure instanceof Error, name)
+      assert.match(
+        failure.message,
+        /must be a signed raw Ethereum transaction/,
+        name
+      )
+      const [quarantine] = appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        `Contested nonce burn signer returned an invalid burn: ${failure.message}`,
+        "malformed-signed-envelope"
+      )
+      const durable = (await managed.get(initial.recordID))!
+      if (storedFull) {
+        // The full record stays as it is, while the lane's quarantine row
+        // holds the quarantine.
+        assert.deepEqual(durable, filled, name)
+      } else {
+        // The reserve the copies left free holds the quarantine and the
+        // error.
+        assert.equal(durable.version, filled!.version + 1, name)
+        assert.deepEqual(durable.signerQuarantines, [quarantine], name)
+        assert.equal(durable.lastError, quarantine.reason, name)
+        assert.deepEqual(
+          durable.unexpectedSignedArtifacts,
+          filled!.unexpectedSignedArtifacts,
+          name
+        )
+      }
+      assert.deepEqual(durable.contestedNonceBurnClaim, claim, name)
+      // Recording the same response again, as a capture whose commit outcome
+      // was unknown is repeated, changes nothing.
+      assert.deepEqual(
+        await managed.quarantineUnparseableContestedNonceBurn(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          claim!.signerInvocationID,
+          quarantine
+        ),
+        durable,
+        name
+      )
+      assert.deepEqual(await managed.get(initial.recordID), durable, name)
+      const laneQuarantines = await database.client.query(
+        `SELECT encode(record_id, 'hex') AS record,
+                quarantine_reason AS reason
+           FROM p2tr_signature_fraud_challenge_signer_quarantine
+          WHERE chain_id = $1 AND signer_lane_id = $2`,
+        [CHAIN_ID, LANE_ID]
+      )
+      assert.deepEqual(
+        laneQuarantines.rows,
+        [
+          {
+            record: initial.recordID.slice(2),
+            reason: "malformed-signed-envelope",
+          },
+        ],
+        name
+      )
+      const quarantineAlerts = await database.client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM p2tr_signature_fraud_challenge_critical_alert
+          WHERE code = 'signed-state-quarantined'`
+      )
+      assert.equal(quarantineAlerts.rows[0].count, "1", name)
+
+      // A retry is refused before the signer is asked again.
+      await assert.rejects(
+        outbox.burnContestedNonce(initial.recordID),
+        /Contested nonce burn signer lane is quarantined/,
+        name
+      )
+      assert.equal(signer.calls, 1, name)
+
+      // An ordinary canonical rollback then invalidates the record's
+      // provenance. A full record sheds copies of challenge responses whose
+      // exact bytes the journal holds, so the rollback commits within the
+      // record's bound behind one open incident, while the lane stays
+      // quarantined, the claim stays in place, and the journal still holds
+      // every signed response.
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(initial)
+      )
+      await commit(database.client)
+      const invalidated = (await managed.get(initial.recordID))!
+      assert.equal(invalidated.version, durable.version + 1, name)
+      assert.ok(
+        durableRecordBytes(invalidated) <= MAX_DURABLE_RECORD_BYTES,
+        name
+      )
+      assert.equal(
+        invalidated.unexpectedSignedArtifacts!.length <
+          durable.unexpectedSignedArtifacts!.length,
+        storedFull,
+        name
+      )
+      assert.deepEqual(
+        invalidated.unexpectedSignedArtifacts,
+        durable.unexpectedSignedArtifacts!.slice(
+          0,
+          invalidated.unexpectedSignedArtifacts!.length
+        ),
+        name
+      )
+      assert.deepEqual(invalidated.contestedNonceBurnClaim, claim, name)
+      assert.deepEqual(
+        await invalidatedBurnRecord(database, initial.recordID),
+        {
+          status: "provenance-invalidated-awaiting-reconciliation",
+          burnInvocationID: claim!.signerInvocationID,
+          incidents: [
+            { kind: "signer-boundary-active", blocking: true, open: true },
+          ],
+        },
+        name
+      )
+      assert.equal(
+        await managed.isSignerQuarantined(CHAIN_ID, SIGNER_IDENTITY),
+        true,
+        name
+      )
+      const journal = await database.client.query<{ raw: string }>(
+        `SELECT '0x' || encode(raw_transaction, 'hex') AS raw
+           FROM p2tr_signature_fraud_challenge_late_signed_artifact
+          WHERE record_id = decode($1, 'hex')
+            AND NOT payload_omitted_for_size`,
+        [initial.recordID.slice(2)]
+      )
+      assert.deepEqual(
+        journal.rows.map(({ raw }) => raw).sort(),
+        [...signedChallenges].sort(),
+        name
+      )
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "refuses a never-invoked tombstone once a burn signer answered at any size",
+  async () => {
+    for (const [name, seed, data] of [
+      ["small", 232, "0xdeadbeef"],
+      ["oversized", 233, `0x${"ab".repeat(5_000)}`],
+    ] as const) {
+      const database = await createTestDatabase()
+      const { initial, boundary } = await orphanedSignerBoundary(database, seed)
+      const claimed = await claimContestedNonceBurn(database, boundary)
+      const claim = claimed.contestedNonceBurnClaim!
+      const reservation = boundary.reservedNonce!
+      // The burn signer answers with calldata, so the bytes are not a burn.
+      const rawTransaction = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: WALLET.address,
+        data,
+        value: 0,
+        nonce: reservation.nonce,
+        gasLimit: 200_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      await createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      ).captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(claimed, rawTransaction, claim.signerInvocationID),
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+      const barrier = await barrierSignerInvocationCount(database)
+
+      // Whether the record kept the bytes or only their bounded metadata, a
+      // signer answered for this reservation.
+      await begin(database.client)
+      await assert.rejects(
+        database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(boundary)
+        ),
+        /requires a boundary with no signer escape evidence/i,
+        name
+      )
+      await database.client.query("ROLLBACK")
+      const retained = (await database.store.get(initial.recordID))!
+      assert.deepEqual(retained.contestedNonceBurnClaim, claim, name)
+      assert.equal(
+        retained.activeSignerInvocationStartedAtUnixMs,
+        boundary.activeSignerInvocationStartedAtUnixMs,
+        name
+      )
+      assert.equal(await barrierSignerInvocationCount(database), barrier, name)
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "holds only the original challenge's own evidence to its signed resolution",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 226)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const challengeTransaction = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: initial.intent.routerAddress,
+      data: initial.intent.calldata,
+      value: initial.intent.value,
+      nonce: 7,
+      gasLimit: 100_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundary, {
+          outcome: "signed",
+          signedTransactionHash: utils.keccak256(challengeTransaction),
+        })
+      ),
+      "acknowledged"
+    )
+    await commit(database.client)
+
+    // The burn signer answers with a self-transfer two nonces ahead.
+    const reservation = boundary.reservedNonce!
+    const burnResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    const capture = (burnInvocationID?: string) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(claimed, burnResponse, burnInvocationID),
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "wrong-nonce"
+        )[0]
+      )
+
+    // As the original challenge's evidence, other bytes contradict its
+    // authenticated signed resolution...
+    await assert.rejects(
+      capture(),
+      /does not match the authenticated orphan resolution/
+    )
+    // ...but as the burn's own response they are journaled under its claim.
+    const captured = await capture(claim.signerInvocationID)
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+    assert.equal(
+      captured.activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+    assert.deepEqual(
+      captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    const escaped = await database.client.query<{
+      hash: string
+      burn: string
+    }>(
+      `SELECT encode(transaction_hash, 'hex') AS hash,
+              encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+         FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.deepEqual(escaped.rows, [
+      {
+        hash: utils.keccak256(burnResponse).slice(2),
+        burn: claim.signerInvocationID.slice(2),
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals every in-flight burn response under its lane's single quarantine",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 227)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    const response = (to: string, nonce: number) =>
+      WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to,
+        data: "0x",
+        value: 0,
+        nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+
+    // Two burn calls for the same claim were in flight. The first response
+    // pays the router at the reserved nonce and quarantines the lane for it.
+    const malformed = await response(ROUTER_ADDRESS, reservation.nonce)
+    const first = await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, malformed, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "malformed-signed-envelope"
+      )[0]
+    )
+    const [laneQuarantine] = first.signerQuarantines!
+
+    // The second spends a later nonce. As the challenge's own evidence it would
+    // need a wrong-nonce quarantine the lane can no longer gain...
+    const wrongNonce = await response(WALLET.address, reservation.nonce + 2)
+    await assert.rejects(
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(claimed, wrongNonce),
+        laneQuarantine
+      ),
+      /Escaped wrong-lane envelope lacks signer quarantine evidence/
+    )
+    // ...and the refusal leaves the challenge's boundary open...
+    assert.equal(
+      (await database.store.get(initial.recordID))!
+        .activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+    // ...but as a burn response it is journaled under the lane's quarantine,
+    // even though its own caller derived a wrong-nonce one, and its actual
+    // nonce is guarded all the same.
+    const second = await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, wrongNonce, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_200,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-nonce"
+      )[0]
+    )
+
+    assert.deepEqual(second.contestedNonceBurnClaim, claim)
+    assert.equal(
+      second.activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+    assert.deepEqual(
+      second.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    assert.deepEqual(second.signerQuarantines, [laneQuarantine])
+    assert.deepEqual(
+      second.unexpectedSignedArtifacts?.map((artifact) =>
+        artifact.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      ),
+      [utils.keccak256(malformed), utils.keccak256(wrongNonce)]
+    )
+    const durable = await database.client.query<{
+      escaped: string
+      reason: string
+      guarded: boolean
+    }>(
+      `SELECT encode(envelope.transaction_hash, 'hex') AS escaped,
+              quarantine.quarantine_reason AS reason,
+              EXISTS (
+                  SELECT 1
+                    FROM p2tr_signature_fraud_challenge_nonce_guard guard
+                   WHERE guard.nonce_guard_id = envelope.actual_nonce_guard_id
+                     AND guard.transaction_nonce = $1
+              ) AS guarded
+         FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.record_id = envelope.record_id
+          AND quarantine.signer_quarantine_id = envelope.signer_quarantine_id`,
+      [reservation.nonce + 2]
+    )
+    assert.deepEqual(durable.rows, [
+      {
+        escaped: utils.keccak256(wrongNonce).slice(2),
+        reason: "malformed-signed-envelope",
+        guarded: true,
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals a burn response under the signed burn that answered the same claim",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 229)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const response = (to: string, nonce: number) =>
+      WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to,
+        data: "0x",
+        value: 0,
+        nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+
+    // Several burn calls for the same claim were in flight. A valid response
+    // completed first and replaced the claim with its signed burn.
+    const validBurn = await response(WALLET.address, reservation.nonce)
+    const parsed = utils.parseTransaction(validBurn)
+    const burned: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...claimed,
+      version: claimed.version + 1,
+      updatedAtUnixMs: 10_050,
+      contestedNonceBurnClaim: undefined,
+      contestedNonceBurn: {
+        transactionHash: parsed.hash!,
+        rawTransaction: validBurn,
+        nonce: parsed.nonce,
+        sender: WALLET.address,
+        maxFeePerGas: parsed.maxFeePerGas!.toString(),
+        maxPriorityFeePerGas: parsed.maxPriorityFeePerGas!.toString(),
+        signerInvocationID: claim.signerInvocationID,
+        signedAtUnixMs: 10_050,
+      },
+    }
+    await begin(database.client)
+    assert.equal(
+      await database.store.compareAndSwap(
+        claimed.recordID,
+        claimed.version,
+        burned
+      ),
+      true
+    )
+    await commit(database.client)
+
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    const capture = (
+      rawTransaction: string,
+      burnInvocationID: string,
+      reasonCode: "wrong-nonce" | "malformed-signed-envelope"
+    ) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(claimed, rawTransaction, burnInvocationID),
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          reasonCode
+        )[0]
+      )
+
+    // Another call's response spends a later nonce, and a third pays the
+    // router at the reserved nonce itself.
+    const wrongNonce = await response(WALLET.address, reservation.nonce + 2)
+    const misdirected = await response(ROUTER_ADDRESS, reservation.nonce)
+    // A signed burn anchors only bytes that answer its own invocation.
+    await assert.rejects(
+      capture(wrongNonce, `0x${"e3".repeat(32)}`, "wrong-nonce"),
+      /Contested nonce burn artifact lacks its exact retained burn claim or signed burn/
+    )
+    await capture(wrongNonce, claim.signerInvocationID, "wrong-nonce")
+    const captured = await capture(
+      misdirected,
+      claim.signerInvocationID,
+      "malformed-signed-envelope"
+    )
+
+    // The signed burn stays the one burn the record may send, beside the
+    // separate artifacts, the later nonce's guard and the lane quarantine.
+    assert.equal(
+      captured.contestedNonceBurn?.transactionHash.toLowerCase(),
+      parsed.hash!.toLowerCase()
+    )
+    assert.equal(captured.contestedNonceBurnClaim, undefined)
+    assert.deepEqual(
+      captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    assert.deepEqual(
+      captured.unexpectedSignedArtifacts?.map((artifact) =>
+        artifact.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      ),
+      [utils.keccak256(wrongNonce), utils.keccak256(misdirected)]
+    )
+    const late = await database.client.query<{ hash: string; burn: string }>(
+      `SELECT encode(transaction_hash, 'hex') AS hash,
+              encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact`
+    )
+    assert.deepEqual(late.rows, [
+      {
+        hash: utils.keccak256(misdirected).slice(2),
+        burn: claim.signerInvocationID.slice(2),
+      },
+    ])
+    const durable = await database.client.query<{
+      escaped: string
+      burn: string
+      reason: string
+      actualNonce: string
+    }>(
+      `SELECT encode(envelope.transaction_hash, 'hex') AS escaped,
+              encode(envelope.contested_nonce_burn_invocation_id, 'hex')
+                AS burn,
+              quarantine.quarantine_reason AS reason,
+              guard.transaction_nonce::text AS "actualNonce"
+         FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.signer_quarantine_id = envelope.signer_quarantine_id
+         JOIN p2tr_signature_fraud_challenge_nonce_guard guard
+           ON guard.record_id = envelope.actual_guard_record_id
+          AND guard.nonce_guard_id = envelope.actual_nonce_guard_id`
+    )
+    assert.deepEqual(durable.rows, [
+      {
+        escaped: utils.keccak256(wrongNonce).slice(2),
+        burn: claim.signerInvocationID.slice(2),
+        reason: "wrong-nonce",
+        actualNonce: String(reservation.nonce + 2),
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals a burn response under its lane quarantine another record recorded",
+  async () => {
+    // While the burn signer is in flight, another record quarantines its
+    // lane: either before the signer's response is captured, or once the
+    // capture transaction, at the isolation level production uses, took its
+    // snapshot, and before it locks and reads the lane.
+    for (const overlapping of [false, true]) {
+      const name = overlapping ? "overlapping" : "sequential"
+      const twoLaneFeePolicy = feePolicy(MANIFEST_HASH, true)
+      const database = await createTestDatabase(
+        1_024,
+        CHAIN_ID,
+        signerConfiguration(MANIFEST_HASH, twoLaneFeePolicy.policyHash)
+      )
+      await begin(database.client)
+      await database.store.installSignerLaneConfiguration(
+        secondarySignerConfiguration({
+          policyHash: twoLaneFeePolicy.policyHash,
+        })
+      )
+      await commit(database.client)
+
+      // This record's orphaned boundary on lane B has a burn claim.
+      const initial: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...outboxRecord(230),
+        feePolicyManifest: twoLaneFeePolicy,
+      }
+      await insertRecord(database, initial)
+      const selected: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...selectedRecord(initial),
+        preparationSender: SECONDARY_WALLET.address,
+        selectedLaneID: "lane-b",
+        selectedSignerIdentity: "signer-b",
+      }
+      const baseReserved = reservedRecord(selected)
+      const reserved: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...baseReserved,
+        reservedNonce: {
+          ...baseReserved.reservedNonce!,
+          reservationID: Hex.from(`0x${"d3".repeat(32)}`),
+          laneID: "lane-b",
+          signerIdentity: "signer-b",
+          sender: SECONDARY_WALLET.address,
+        },
+      }
+      const boundary = activeInitialSignerBoundary(reserved)
+      let current = initial
+      await begin(database.client)
+      for (const next of [selected, reserved, boundary]) {
+        assert.equal(
+          await database.store.compareAndSwap(
+            current.recordID,
+            current.version,
+            next
+          ),
+          true,
+          name
+        )
+        current = next
+      }
+      await commit(database.client)
+      const reservation = boundary.reservedNonce!
+
+      // In the first order, another record's signer leaks a chainless
+      // envelope from lane B's sender, which quarantines lane B on this chain
+      // under that other record.
+      const other: P2TRSignatureFraudChallengeOutboxRecord = {
+        ...outboxRecord(231),
+        feePolicyManifest: twoLaneFeePolicy,
+      }
+      await insertRecord(database, other)
+      let otherCurrent = await advanceToReservation(database, other)
+      for (const transition of await replacementSignerBoundary(otherCurrent)) {
+        await begin(database.client)
+        assert.equal(
+          await database.store.compareAndSwap(
+            otherCurrent.recordID,
+            otherCurrent.version,
+            transition
+          ),
+          true,
+          name
+        )
+        await commit(database.client)
+        otherCurrent = transition
+      }
+      const leaked = await escapedCaptureArtifact(otherCurrent, {
+        capturedAtUnixMs: 2_100,
+        transactionType: 0,
+        chainID: null,
+        signer: SECONDARY_WALLET,
+        quarantine: wrongLaneQuarantine("wrong-chain"),
+      })
+      const quarantineLane = (client: PostgreSQLClient) =>
+        createManagedStore(client, eligibilitySnapshotFor(other), undefined, {
+          serializable: overlapping,
+        }).captureEscapedSignedArtifact(
+          other.recordID,
+          other.canonicalProvenance.provenanceFingerprint,
+          leaked,
+          wrongLaneQuarantine("wrong-chain")
+        )
+      const laneQuarantines = () =>
+        database.client.query<{ id: string; record: string; reason: string }>(
+          `SELECT encode(signer_quarantine_id, 'hex') AS id,
+                  encode(record_id, 'hex') AS record,
+                  quarantine_reason AS reason
+             FROM p2tr_signature_fraud_challenge_signer_quarantine
+            WHERE chain_id = $1
+              AND signer_lane_id = 'lane-b'`,
+          [CHAIN_ID]
+        )
+
+      // The burn signer's response then spends a later nonce of lane B.
+      const wrongNonce = await SECONDARY_WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: SECONDARY_WALLET.address,
+        data: "0x",
+        value: 0,
+        nonce: reservation.nonce + 2,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      let claim: P2TRSignatureFraudChallengeOutboxRecord["contestedNonceBurnClaim"]
+      let captured: P2TRSignatureFraudChallengeOutboxRecord
+      if (overlapping) {
+        // Here the other record quarantines lane B at its reservation step,
+        // in a transaction that reads none of the lane's quarantines.
+        const competitor = await openSchemaClient(database.schema)
+        const overlap = commitBeforeNextLaneLock(
+          database.client,
+          "lane-b",
+          async () => {
+            await beginSerializable(competitor)
+            await competitor.query(
+              `INSERT INTO p2tr_signature_fraud_challenge_signer_quarantine (
+                  signer_quarantine_id, record_id, nonce_reservation_id,
+                  chain_id, signer_lane_id, signer_identity, expected_sender,
+                  expected_nonce, quarantine_reason, details_digest,
+                  quarantined_at_unix_ms
+               ) VALUES (
+                  $1, $2, NULL, $3, 'lane-b', 'signer-b', $4, NULL,
+                  'reservation-binding-mismatch', $5, 10050
+               )`,
+              [
+                hexBuffer(`0x${"c9".repeat(32)}`),
+                hexBuffer(other.recordID),
+                CHAIN_ID,
+                hexBuffer(SECONDARY_WALLET.address),
+                hexBuffer(`0x${"ca".repeat(32)}`),
+              ]
+            )
+            await commit(competitor)
+          }
+        )
+        const signer = burnSigner(
+          "lane-b",
+          "signer-b",
+          SECONDARY_WALLET.address,
+          async () => {
+            claim = (await database.store.get(initial.recordID))!
+              .contestedNonceBurnClaim
+            overlap.arm()
+            return wrongNonce
+          }
+        )
+        // The caller sees the validation error once the bytes the signer
+        // already returned are journaled under the quarantine the other
+        // record committed.
+        await assert.rejects(
+          burnDispatcher(
+            createManagedStore(
+              overlap.client,
+              eligibilitySnapshotFor(initial),
+              undefined,
+              { serializable: true }
+            ),
+            [signer]
+          ).burnContestedNonce(initial.recordID),
+          /does not spend exactly its reserved nonce on nothing/,
+          name
+        )
+        // The capture's snapshot predated that quarantine, and the signer was
+        // asked once.
+        assert.equal(overlap.snapshotQuarantines(), 0, name)
+        assert.equal(signer.calls, 1, name)
+        captured = (await database.store.get(initial.recordID))!
+        await competitor.end()
+      } else {
+        const claimed = await claimContestedNonceBurn(database, boundary)
+        claim = claimed.contestedNonceBurnClaim
+        await quarantineLane(database.client)
+        const [laneQuarantine] = (await laneQuarantines()).rows
+        assert.deepEqual(
+          { record: laneQuarantine.record, reason: laneQuarantine.reason },
+          { record: other.recordID.slice(2), reason: "chainless-envelope" },
+          name
+        )
+        captured = await createManagedStore(
+          database.client,
+          eligibilitySnapshotFor(initial)
+        ).captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          invalidBurnArtifact(claimed, wrongNonce, claim!.signerInvocationID),
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            10_100,
+            "Contested nonce burn signer returned an invalid burn",
+            "wrong-nonce"
+          )[0]
+        )
+        assert.deepEqual((await laneQuarantines()).rows, [laneQuarantine], name)
+      }
+
+      // The bytes are journaled under the lane's one quarantine, which stays
+      // the other record's, and their actual nonce is guarded.
+      assert.ok(claim, name)
+      assert.deepEqual(captured.contestedNonceBurnClaim, claim, name)
+      assert.equal(captured.signerQuarantines?.length ?? 0, 0, name)
+      assert.deepEqual(
+        captured.unexpectedSignedArtifacts?.map((artifact) =>
+          artifact.preparedTransaction.transactionHash
+            .toPrefixedString()
+            .toLowerCase()
+        ),
+        [utils.keccak256(wrongNonce)],
+        name
+      )
+      const laneReason = overlapping
+        ? "reservation-binding-mismatch"
+        : "chainless-envelope"
+      const lane = (await laneQuarantines()).rows
+      assert.deepEqual(
+        lane.map(({ record, reason }) => ({ record, reason })),
+        [{ record: other.recordID.slice(2), reason: laneReason }],
+        name
+      )
+      const [laneQuarantine] = lane
+      assert.equal(
+        await database.store.isSignerQuarantined(CHAIN_ID, "signer-b"),
+        true,
+        name
+      )
+      const escaped = await database.client.query<{
+        hash: string
+        burn: string
+        quarantine: string
+        actualNonce: string
+      }>(
+        `SELECT encode(envelope.transaction_hash, 'hex') AS hash,
+                encode(envelope.contested_nonce_burn_invocation_id, 'hex')
+                  AS burn,
+                encode(envelope.signer_quarantine_id, 'hex') AS quarantine,
+                guard.transaction_nonce::text AS "actualNonce"
+           FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+           JOIN p2tr_signature_fraud_challenge_nonce_guard guard
+             ON guard.record_id = envelope.actual_guard_record_id
+            AND guard.nonce_guard_id = envelope.actual_nonce_guard_id
+          WHERE envelope.record_id = decode($1, 'hex')`,
+        [initial.recordID.slice(2)]
+      )
+      assert.deepEqual(
+        escaped.rows,
+        [
+          {
+            hash: utils.keccak256(wrongNonce).slice(2),
+            burn: claim!.signerInvocationID.slice(2),
+            quarantine: laneQuarantine.id,
+            actualNonce: String(reservation.nonce + 2),
+          },
+        ],
+        name
+      )
+      // The burn invocation's receipt names those bytes under the same
+      // quarantine.
+      assert.deepEqual(
+        await signerResponses(database.client, wrongNonce),
+        [
+          {
+            invocation: claim!.signerInvocationID.slice(2),
+            record: initial.recordID.slice(2),
+            burn: true,
+            lane: "lane-b",
+            reason: laneReason,
+          },
+        ],
+        name
+      )
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "journals a burn response that repeats a prepared challenge variant",
+  async () => {
+    const database = await createTestDatabase()
+    const initial = outboxRecord(247)
+    await insertRecord(database, initial)
+    let current = await advanceToReservation(database, initial)
+    // The record prepared a challenge variant, and its replacement signer
+    // boundary was orphaned.
+    for (const transition of await replacementSignerBoundary(current)) {
+      await begin(database.client)
+      assert.equal(
+        await database.store.compareAndSwap(
+          current.recordID,
+          current.version,
+          transition
+        ),
+        true
+      )
+      await commit(database.client)
+      current = transition
+    }
+    const claimed = await claimContestedNonceBurn(database, current)
+    const claim = claimed.contestedNonceBurnClaim!
+    const [variant] = claimed.preparedTransactionVariants!
+    const variantHash = variant.preparedTransaction.transactionHash
+      .toPrefixedString()
+      .toLowerCase()
+
+    // The burn signer answers with the challenge it had already signed.
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    const capture = () =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(
+          claimed,
+          variant.preparedTransaction.rawTransaction,
+          claim.signerInvocationID
+        ),
+        appendSignerQuarantine(
+          undefined,
+          claimed.reservedNonce!,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          "malformed-signed-envelope"
+        )[0]
+      )
+    const journal = async () => ({
+      variants: (
+        await database.client.query(
+          `SELECT encode(transaction_hash, 'hex') AS hash
+             FROM p2tr_signature_fraud_challenge_outbox_variant`
+        )
+      ).rows,
+      artifacts: (
+        await database.client.query(
+          `SELECT encode(transaction_hash, 'hex') AS hash,
+                  encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+             FROM p2tr_signature_fraud_challenge_late_signed_artifact`
+        )
+      ).rows,
+      responses: (
+        await database.client.query(
+          `SELECT encode(transaction_hash, 'hex') AS hash,
+                  encode(signer_invocation_id, 'hex') AS burn
+             FROM p2tr_signature_fraud_challenge_signer_response`
+        )
+      ).rows,
+    })
+    const captured = await capture()
+
+    // The variant survives beside the journal entry that links those bytes to
+    // the burn invocation that returned them, and the lane is quarantined.
+    assert.deepEqual(
+      captured.preparedTransactionVariants?.map((candidate) =>
+        candidate.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      ),
+      [variantHash]
+    )
+    assert.deepEqual(
+      captured.unexpectedSignedArtifacts?.map((artifact) =>
+        artifact.preparedTransaction.transactionHash
+          .toPrefixedString()
+          .toLowerCase()
+      ),
+      [variantHash]
+    )
+    assert.deepEqual(
+      captured.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+    const journaled = {
+      variants: [{ hash: variantHash.slice(2) }],
+      artifacts: [
+        { hash: variantHash.slice(2), burn: claim.signerInvocationID.slice(2) },
+      ],
+      responses: [
+        { hash: variantHash.slice(2), burn: claim.signerInvocationID.slice(2) },
+      ],
+    }
+    assert.deepEqual(await journal(), journaled)
+
+    // Another in-flight call for the same claim returns the same bytes.
+    assert.equal((await capture()).version, captured.version)
+    assert.deepEqual(await journal(), journaled)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records every burn signer that returned an envelope another lane journaled",
+  async () => {
+    const twoLaneFeePolicy = feePolicy(MANIFEST_HASH, true)
+    const database = await createTestDatabase(
+      1_024,
+      CHAIN_ID,
+      signerConfiguration(MANIFEST_HASH, twoLaneFeePolicy.policyHash)
+    )
+    await begin(database.client)
+    await database.store.installSignerLaneConfiguration(
+      secondarySignerConfiguration({ policyHash: twoLaneFeePolicy.policyHash })
+    )
+    await commit(database.client)
+
+    // Each lane holds an orphaned boundary whose burn claim awaits its signer.
+    const laneA: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...outboxRecord(248),
+      feePolicyManifest: twoLaneFeePolicy,
+    }
+    await insertRecord(database, laneA)
+    const reservedA = await advanceToReservation(database, laneA)
+    const boundaryA = activeInitialSignerBoundary(reservedA)
+    const laneB: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...outboxRecord(249),
+      feePolicyManifest: twoLaneFeePolicy,
+    }
+    await insertRecord(database, laneB)
+    const selectedB: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...selectedRecord(laneB),
+      preparationSender: SECONDARY_WALLET.address,
+      selectedLaneID: "lane-b",
+      selectedSignerIdentity: "signer-b",
+    }
+    const baseReservedB = reservedRecord(selectedB)
+    const reservedB: P2TRSignatureFraudChallengeOutboxRecord = {
+      ...baseReservedB,
+      reservedNonce: {
+        ...baseReservedB.reservedNonce!,
+        reservationID: Hex.from(`0x${"d3".repeat(32)}`),
+        laneID: "lane-b",
+        signerIdentity: "signer-b",
+        sender: SECONDARY_WALLET.address,
+      },
+    }
+    const boundaryB = activeInitialSignerBoundary(reservedB)
+    await begin(database.client)
+    assert.equal(
+      await database.store.compareAndSwap(
+        reservedA.recordID,
+        reservedA.version,
+        boundaryA
+      ),
+      true
+    )
+    let current = laneB
+    for (const next of [selectedB, reservedB, boundaryB]) {
+      assert.equal(
+        await database.store.compareAndSwap(
+          current.recordID,
+          current.version,
+          next
+        ),
+        true
+      )
+      current = next
+    }
+    await commit(database.client)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      `0x${"e4".repeat(32)}`
+    )
+
+    // Both burn signers return one envelope: lane B's sender at a later
+    // nonce, the wrong sender for lane A and the wrong nonce for lane B.
+    const actualNonce = reservedB.reservedNonce!.nonce + 2
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: actualNonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const capture = (
+      claimed: P2TRSignatureFraudChallengeOutboxRecord,
+      reasonCode: "wrong-sender" | "wrong-nonce"
+    ) =>
+      createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(claimed)
+      ).captureEscapedSignedArtifact(
+        claimed.recordID,
+        claimed.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(
+          claimed,
+          envelope,
+          claimed.contestedNonceBurnClaim!.signerInvocationID
+        ),
+        appendSignerQuarantine(
+          undefined,
+          claimed.reservedNonce!,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          reasonCode
+        )[0]
+      )
+    await capture(claimedA, "wrong-sender")
+    const capturedB = await capture(claimedB, "wrong-nonce")
+    // A repeat of lane B's response changes nothing.
+    assert.equal(
+      (await capture(claimedB, "wrong-nonce")).version,
+      capturedB.version
+    )
+
+    // The envelope is journaled once, under lane A's record, with one guard on
+    // its actual nonce. Each burn invocation still records that it returned
+    // the envelope, under its own lane's quarantine, and each claim still
+    // guards its reservation.
+    const escaped = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record,
+              encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+         FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.deepEqual(escaped.rows, [
+      { record: laneA.recordID.slice(2), burn: "e1".repeat(32) },
+    ])
+    const guards = await database.client.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM p2tr_signature_fraud_challenge_nonce_guard
+        WHERE sender = decode($1, 'hex')
+          AND transaction_nonce = $2`,
+      [SECONDARY_WALLET.address.slice(2), actualNonce]
+    )
+    assert.equal(guards.rows[0].count, "1")
+    const responses = await database.client.query(
+      `SELECT encode(response.signer_invocation_id, 'hex') AS burn,
+              encode(response.record_id, 'hex') AS record,
+              quarantine.signer_lane_id AS lane,
+              quarantine.quarantine_reason AS reason
+         FROM p2tr_signature_fraud_challenge_signer_response response
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.signer_quarantine_id = response.signer_quarantine_id
+        WHERE response.transaction_hash = decode($1, 'hex')
+        ORDER BY lane`,
+      [utils.keccak256(envelope).slice(2)]
+    )
+    assert.deepEqual(responses.rows, [
+      {
+        burn: "e1".repeat(32),
+        record: laneA.recordID.slice(2),
+        lane: "lane-a",
+        reason: "wrong-sender",
+      },
+      {
+        burn: "e4".repeat(32),
+        record: laneB.recordID.slice(2),
+        lane: "lane-b",
+        reason: "wrong-nonce",
+      },
+    ])
+    assert.deepEqual(
+      capturedB.contestedNonceBurnClaim,
+      claimedB.contestedNonceBurnClaim
+    )
+    assert.equal(capturedB.unexpectedSignedArtifacts?.length ?? 0, 0)
+    // Lane B's record holds no copy of the envelope, yet its signer answered,
+    // so its boundary is never resolved as never invoked.
+    await begin(database.client)
+    await assert.rejects(
+      database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundaryB)
+      ),
+      /requires a boundary with no signer escape evidence/i
+    )
+    await database.client.query("ROLLBACK")
+    assert.deepEqual(
+      (await database.store.get(laneA.recordID))?.contestedNonceBurnClaim,
+      claimedA.contestedNonceBurnClaim
+    )
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records an unparseable burn under a lane quarantine committed after its read",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 250)
+    const other = outboxRecord(251)
+    await insertRecord(database, other)
+    const reservation = boundary.reservedNonce!
+    // Once the signer has answered, the capture transaction, at the isolation
+    // level production uses, takes its snapshot. Another record then commits
+    // the lane's quarantine, at the same isolation level and without reading
+    // the lane's quarantines, before the capture locks and reads the lane.
+    const competitor = await openSchemaClient(database.schema)
+    const overlap = commitBeforeNextLaneLock(
+      database.client,
+      LANE_ID,
+      async () => {
+        await beginSerializable(competitor)
+        await competitor.query(
+          `INSERT INTO p2tr_signature_fraud_challenge_signer_quarantine (
+              signer_quarantine_id, record_id, nonce_reservation_id, chain_id,
+              signer_lane_id, signer_identity, expected_sender, expected_nonce,
+              quarantine_reason, details_digest, quarantined_at_unix_ms
+           ) VALUES (
+              $1, $2, NULL, $3, $4, $5, $6, NULL,
+              'reservation-binding-mismatch', $7, 10050
+           )`,
+          [
+            hexBuffer(`0x${"c7".repeat(32)}`),
+            hexBuffer(other.recordID),
+            CHAIN_ID,
+            LANE_ID,
+            SIGNER_IDENTITY,
+            hexBuffer(WALLET.address),
+            hexBuffer(`0x${"c8".repeat(32)}`),
+          ]
+        )
+        await commit(competitor)
+      }
+    )
+    const store = createManagedStore(
+      overlap.client,
+      eligibilitySnapshotFor(initial),
+      undefined,
+      { serializable: true }
+    )
+    const preparer = {
+      laneID: LANE_ID,
+      signerIdentity: SIGNER_IDENTITY,
+      transactionSender: WALLET.address,
+      async prepareSignatureFraudNonceBurnTransaction(
+        _reservation: unknown,
+        envelope: P2TRSignatureFraudNonceBurnEnvelope,
+        invocation: P2TRSignatureFraudSignerInvocationRequest
+      ) {
+        overlap.arm()
+        const signed = utils.parseTransaction(
+          await WALLET.signTransaction({
+            type: 2,
+            chainId: envelope.chainID,
+            to: envelope.sender,
+            data: "0x",
+            value: 0,
+            nonce: envelope.nonce,
+            gasLimit: 21_000,
+            maxFeePerGas: envelope.maxFeePerGas,
+            maxPriorityFeePerGas: envelope.maxPriorityFeePerGas,
+          })
+        )
+        // The signer returns bytes that do not decode as a transaction.
+        return {
+          rawTransaction: "0xdeadbeef",
+          transactionHash: Hex.from(signed.hash!),
+          sender: WALLET.address,
+          nonce: signed.nonce,
+          gasLimit: signed.gasLimit.toString(),
+          maxFeePerGas: signed.maxFeePerGas!.toString(),
+          maxPriorityFeePerGas: signed.maxPriorityFeePerGas!.toString(),
+          invocation,
+        }
+      },
+    }
+    const outbox = new P2TRSignatureFraudChallengeOutboxDispatcher(
+      store,
+      preparer as never,
+      {
+        providerIdentity: {},
+        submissionTrustDomainID: "submission.test",
+        submissionIndependenceDomainID: "submission-infra.test",
+      } as never,
+      {
+        providerIdentity: {},
+        recheckTrustDomainID: "recheck.test",
+        recheckIndependenceDomainID: "recheck-infra.test",
+      } as never,
+      {
+        providerIdentity: {},
+        cancellationVerificationTrustDomainID: "cancellation.test",
+        cancellationVerificationIndependenceDomainID: "cancellation-infra.test",
+      } as never,
+      {
+        providerIdentity: {},
+        reconciliationTrustDomainID: "reconciliation.test",
+        reconciliationIndependenceDomainID: "reconciliation-infra.test",
+        finalityConfirmationBlocks: 64,
+        canonicalSubmissionSelectors: [
+          { variant: "router-process", selector: "0xf1f87d85" },
+          { variant: "router-direct", selector: "0xa1c114f9" },
+        ],
+      } as never,
+      {
+        providerIdentity: {},
+        canonicalVerificationTrustDomainID: "canonical.test",
+        canonicalVerificationIndependenceDomainID: "canonical-infra.test",
+      } as never,
+      {
+        irreversibleBoundaryAuthorizer: {
+          authorizeP2TRSignatureFraudIrreversibleBoundary: async () =>
+            Object.freeze({}) as never,
+          assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization:
+            () => undefined,
+        },
+        now: () => 10_100,
+      }
+    )
+
+    // The caller still sees the validation error, not the refused duplicate
+    // quarantine, and the record keeps that error and its claim under the
+    // lane's one quarantine, the other record's.
+    await assert.rejects(
+      outbox.burnContestedNonce(initial.recordID),
+      /must be a signed raw Ethereum transaction/
+    )
+    // The capture's snapshot predates the other record's quarantine.
+    assert.equal(overlap.snapshotQuarantines(), 0)
+    const durable = (await database.store.get(initial.recordID))!
+    assert.equal(
+      durable.contestedNonceBurnClaim?.reservationID.toLowerCase(),
+      reservation.reservationID.toPrefixedString().toLowerCase()
+    )
+    assert.equal(durable.signerQuarantines?.length ?? 0, 0)
+    assert.match(
+      durable.lastError ?? "",
+      /Contested nonce burn signer returned an invalid burn: .*must be a signed raw Ethereum transaction/
+    )
+    const quarantines = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record, quarantine_reason AS reason
+         FROM p2tr_signature_fraud_challenge_signer_quarantine
+        WHERE chain_id = $1
+          AND signer_identity = $2`,
+      [CHAIN_ID, SIGNER_IDENTITY]
+    )
+    assert.deepEqual(quarantines.rows, [
+      {
+        record: other.recordID.slice(2),
+        reason: "reservation-binding-mismatch",
+      },
+    ])
+    assert.equal(
+      await database.store.isSignerQuarantined(CHAIN_ID, SIGNER_IDENTITY),
+      true
+    )
+    await competitor.end()
+    await database.client.end()
+  }
+)
+
+/**
+ * Two lanes on one chain, each holding an orphaned initial signer boundary at
+ * nonce 7 whose preparation lease expired at 10_000. Lane A signs as `WALLET`,
+ * lane B as `SECONDARY_WALLET`.
+ */
+async function twoLaneOrphanedBoundaries(
+  seedA: number,
+  seedB: number
+): Promise<{
+  database: TestDatabase
+  initialA: P2TRSignatureFraudChallengeOutboxRecord
+  boundaryA: P2TRSignatureFraudChallengeOutboxRecord
+  initialB: P2TRSignatureFraudChallengeOutboxRecord
+  boundaryB: P2TRSignatureFraudChallengeOutboxRecord
+}> {
+  const twoLaneFeePolicy = feePolicy(MANIFEST_HASH, true)
+  const database = await createTestDatabase(
+    1_024,
+    CHAIN_ID,
+    signerConfiguration(MANIFEST_HASH, twoLaneFeePolicy.policyHash)
+  )
+  await begin(database.client)
+  await database.store.installSignerLaneConfiguration(
+    secondarySignerConfiguration({ policyHash: twoLaneFeePolicy.policyHash })
+  )
+  await commit(database.client)
+  const initialA: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...outboxRecord(seedA),
+    feePolicyManifest: twoLaneFeePolicy,
+  }
+  await insertRecord(database, initialA)
+  const reservedA = await advanceToReservation(database, initialA)
+  const boundaryA = activeInitialSignerBoundary(reservedA)
+  const initialB: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...outboxRecord(seedB),
+    feePolicyManifest: twoLaneFeePolicy,
+  }
+  await insertRecord(database, initialB)
+  const selectedB: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...selectedRecord(initialB),
+    preparationSender: SECONDARY_WALLET.address,
+    selectedLaneID: "lane-b",
+    selectedSignerIdentity: "signer-b",
+  }
+  const baseReservedB = reservedRecord(selectedB)
+  const reservedB: P2TRSignatureFraudChallengeOutboxRecord = {
+    ...baseReservedB,
+    reservedNonce: {
+      ...baseReservedB.reservedNonce!,
+      reservationID: Hex.from(`0x${"d3".repeat(32)}`),
+      laneID: "lane-b",
+      signerIdentity: "signer-b",
+      sender: SECONDARY_WALLET.address,
+    },
+  }
+  const boundaryB = activeInitialSignerBoundary(reservedB)
+  await begin(database.client)
+  assert.equal(
+    await database.store.compareAndSwap(
+      reservedA.recordID,
+      reservedA.version,
+      boundaryA
+    ),
+    true
+  )
+  let current = initialB
+  for (const next of [selectedB, reservedB, boundaryB]) {
+    assert.equal(
+      await database.store.compareAndSwap(
+        current.recordID,
+        current.version,
+        next
+      ),
+      true
+    )
+    current = next
+  }
+  await commit(database.client)
+  return { database, initialA, boundaryA, initialB, boundaryB }
+}
+
+/** A lane's burn signer, answering each request with `respond`'s bytes. */
+function burnSigner(
+  laneID: string,
+  signerIdentity: string,
+  transactionSender: string,
+  respond: () => Promise<string>
+) {
+  const signer = {
+    laneID,
+    signerIdentity,
+    transactionSender,
+    calls: 0,
+    async prepareSignatureFraudNonceBurnTransaction(
+      _reservation: unknown,
+      _envelope: P2TRSignatureFraudNonceBurnEnvelope,
+      invocation: P2TRSignatureFraudSignerInvocationRequest
+    ) {
+      signer.calls += 1
+      const rawTransaction = await respond()
+      const signed = utils.parseTransaction(rawTransaction)
+      return {
+        rawTransaction,
+        transactionHash: Hex.from(signed.hash!),
+        sender: signed.from!,
+        nonce: signed.nonce,
+        gasLimit: signed.gasLimit.toString(),
+        maxFeePerGas: signed.maxFeePerGas!.toString(),
+        maxPriorityFeePerGas: signed.maxPriorityFeePerGas!.toString(),
+        invocation,
+      }
+    },
+  }
+  return signer
+}
+
+type CanonicalResolution = Exclude<
+  P2TRSignatureFraudChallengeOutboxResolution,
+  { status: "pending" | "unknown" }
+>
+
+/**
+ * `resolution` attested by the reconciler and canonical verifier domains that
+ * `burnDispatcher` configures, over its own evidence digest.
+ */
+function attestedResolution(
+  resolution: Omit<CanonicalResolution, "canonicalAttestations">
+): CanonicalResolution {
+  const attest = (evidenceDigest: string) =>
+    ({
+      ...resolution,
+      canonicalAttestations: [
+        {
+          trustDomainID: "reconciliation.test",
+          independenceDomainID: "reconciliation-infra.test",
+          evidenceDigest,
+          attestation: "0x11",
+          attestedAtUnixMs: 1_500,
+        },
+        {
+          trustDomainID: "canonical.test",
+          independenceDomainID: "canonical-infra.test",
+          evidenceDigest,
+          attestation: "0x22",
+          attestedAtUnixMs: 1_500,
+        },
+      ],
+    } as unknown as CanonicalResolution)
+  return attest(
+    computeP2TRSignatureFraudResolutionEvidenceDigest(
+      attest(`0x${"00".repeat(32)}`)
+    )
+  )
+}
+
+/**
+ * A dispatcher whose only live collaborators are the store, burn signers and,
+ * when given one, a reconciler reporting `resolution`, which the canonical
+ * verifier corroborates. `duringReconciliation` runs while the reconciler
+ * reads the chain, after the dispatcher read the record and its journal.
+ */
+function burnDispatcher(
+  store: PostgresP2TRSignatureFraudChallengeOutboxStore,
+  signers: readonly ReturnType<typeof burnSigner>[],
+  resolution?: CanonicalResolution,
+  nowUnixMs = 10_100,
+  duringReconciliation?: () => Promise<void>
+): P2TRSignatureFraudChallengeOutboxDispatcher {
+  return new P2TRSignatureFraudChallengeOutboxDispatcher(
+    store,
+    signers as never,
+    {
+      providerIdentity: {},
+      submissionTrustDomainID: "submission.test",
+      submissionIndependenceDomainID: "submission-infra.test",
+    } as never,
+    {
+      providerIdentity: {},
+      recheckTrustDomainID: "recheck.test",
+      recheckIndependenceDomainID: "recheck-infra.test",
+    } as never,
+    {
+      providerIdentity: {},
+      cancellationVerificationTrustDomainID: "cancellation.test",
+      cancellationVerificationIndependenceDomainID: "cancellation-infra.test",
+    } as never,
+    {
+      providerIdentity: {},
+      reconciliationTrustDomainID: "reconciliation.test",
+      reconciliationIndependenceDomainID: "reconciliation-infra.test",
+      finalityConfirmationBlocks: 64,
+      canonicalSubmissionSelectors: [
+        { variant: "router-process", selector: "0xf1f87d85" },
+        { variant: "router-direct", selector: "0xa1c114f9" },
+      ],
+      reconcileSignatureFraudChallengeOutbox: async () => {
+        await duringReconciliation?.()
+        return resolution
+      },
+    } as never,
+    {
+      providerIdentity: {},
+      canonicalVerificationTrustDomainID: "canonical.test",
+      canonicalVerificationIndependenceDomainID: "canonical-infra.test",
+      verifySignatureFraudCanonicalResolutionEvidence: async (
+        _context: unknown,
+        verified: CanonicalResolution
+      ) => ({
+        status: "verified",
+        evidenceDigest:
+          computeP2TRSignatureFraudResolutionEvidenceDigest(verified),
+        trustDomainID: "canonical.test",
+        independenceDomainID: "canonical-infra.test",
+        attestation: verified.canonicalAttestations[1].attestation,
+        verifiedAtUnixMs: verified.canonicalAttestations[1].attestedAtUnixMs,
+      }),
+    } as never,
+    {
+      irreversibleBoundaryAuthorizer: {
+        authorizeP2TRSignatureFraudIrreversibleBoundary: async () =>
+          Object.freeze({}) as never,
+        assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization:
+          () => undefined,
+      },
+      now: () => nowUnixMs,
+    }
+  )
+}
+
+/** Every recorded signer response for one transaction, with its quarantine. */
+async function signerResponses(
+  client: PostgreSQLClient,
+  rawTransaction: string
+) {
+  const result = await client.query(
+    `SELECT encode(response.signer_invocation_id, 'hex') AS invocation,
+            encode(response.record_id, 'hex') AS record,
+            response.contested_nonce_burn AS burn,
+            quarantine.signer_lane_id AS lane,
+            quarantine.quarantine_reason AS reason
+       FROM p2tr_signature_fraud_challenge_signer_response response
+       JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+         ON quarantine.signer_quarantine_id = response.signer_quarantine_id
+      WHERE response.transaction_hash = decode($1, 'hex')
+      ORDER BY lane`,
+    [utils.keccak256(rawTransaction).slice(2)]
+  )
+  return result.rows
+}
+
+/**
+ * The swap that completes a boundary whose challenge signer returned
+ * `rawTransaction` outside its reserved nonce: it clears the marker,
+ * quarantines the lane and keeps the returned bytes.
+ */
+function wrongNonceCompletion(
+  boundary: P2TRSignatureFraudChallengeOutboxRecord,
+  rawTransaction: string,
+  capturedAtUnixMs: number,
+  reason: string
+): P2TRSignatureFraudChallengeOutboxRecord {
+  const reservation = boundary.reservedNonce!
+  return {
+    ...boundary,
+    version: boundary.version + 1,
+    status: "quarantined",
+    preparationLease: undefined,
+    activeSignerInvocationStartedAtUnixMs: undefined,
+    activeSignerInvocationID: undefined,
+    signerInvocationStartedAtUnixMs:
+      boundary.activeSignerInvocationStartedAtUnixMs,
+    signerInvocationID: boundary.activeSignerInvocationID,
+    signerQuarantines: appendSignerQuarantine(
+      undefined,
+      reservation,
+      capturedAtUnixMs,
+      reason,
+      "wrong-nonce"
+    ),
+    unexpectedSignedArtifacts: [
+      {
+        preparedTransaction: {
+          intentID: boundary.intent.intentID,
+          ...recoverP2TRSignatureFraudSignedTransactionEnvelope(rawTransaction),
+        },
+        expectedReservationID: reservation.reservationID.toPrefixedString(),
+        capturedAtUnixMs,
+        reason,
+      },
+    ],
+    updatedAtUnixMs: capturedAtUnixMs,
+    lastError: reason,
+  }
+}
+
+/**
+ * A session over `client` that holds its first signed-transaction journal
+ * lock request until `release` is called. Its transaction keeps every lock it
+ * took before that request.
+ */
+function holdFirstJournalLock(client: PostgreSQLClient) {
+  let reached!: () => void
+  const atJournalLock = new Promise<void>((resolve) => {
+    reached = resolve
+  })
+  let release!: () => void
+  const released = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let held = false
+  const session: P2TRPostgresOutboxTransactionSession = {
+    async query<Row>(
+      text: string,
+      values?: readonly unknown[]
+    ): Promise<{ rows: Row[]; rowCount: number | null }> {
+      if (!held && text.includes("hashtextextended")) {
+        held = true
+        reached()
+        await released
+      }
+      const result = await client.query(text, values as unknown[] | undefined)
+      return { rows: result.rows as Row[], rowCount: result.rowCount }
+    },
+  }
+  return { session, atJournalLock, release }
+}
+
+/**
+ * A client over `client` that, once armed, runs `competing` on another
+ * connection just before its next statement on a signer lane configuration:
+ * after its open transaction took its snapshot, and before it locks or reads
+ * the lane. It then counts the quarantines on `laneID` that this snapshot
+ * shows.
+ */
+function commitBeforeNextLaneLock(
+  client: PostgreSQLClient,
+  laneID: string,
+  competing: () => Promise<unknown>
+) {
+  let armed = false
+  let snapshotQuarantines: number | undefined
+  const session: P2TRPostgresOutboxTransactionSession = {
+    async query<Row>(
+      text: string,
+      values?: readonly unknown[]
+    ): Promise<{ rows: Row[]; rowCount: number | null }> {
+      if (
+        armed &&
+        text.includes("p2tr_signature_fraud_signer_lane_configuration")
+      ) {
+        armed = false
+        await competing()
+        const seen = await client.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM p2tr_signature_fraud_challenge_signer_quarantine
+            WHERE chain_id = $1
+              AND signer_lane_id = $2`,
+          [CHAIN_ID, laneID]
+        )
+        snapshotQuarantines = seen.rows[0].count
+      }
+      const result = await client.query(text, values as unknown[] | undefined)
+      return { rows: result.rows as Row[], rowCount: result.rowCount }
+    },
+  }
+  return {
+    client: session as unknown as PostgreSQLClient,
+    arm: () => {
+      armed = true
+    },
+    snapshotQuarantines: () => snapshotQuarantines,
+  }
+}
+
+postgresTest(
+  "quarantines a resolved burn lane that returned bytes another lane journaled",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(252, 253)
+    // Lane A's burn signer answers at its own reserved nonce but moves value,
+    // an invalid burn journaled as a late artifact under lane A's record.
+    // Lane B's burn signer returns those same bytes, from the wrong sender for
+    // lane B, after independent evidence resolved lane B's original boundary
+    // as never invoked while its burn claim stayed in place.
+    const envelope = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: "0x",
+      value: 1,
+      nonce: boundaryA.reservedNonce!.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const store = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    )
+    const signerA = burnSigner(
+      LANE_ID,
+      SIGNER_IDENTITY,
+      WALLET.address,
+      async () => envelope
+    )
+    const signerB = burnSigner(
+      "lane-b",
+      "signer-b",
+      SECONDARY_WALLET.address,
+      async () => {
+        assert.equal(
+          await store.resolveOrphanedSignerBoundary(
+            boundaryResolution(boundaryB)
+          ),
+          "acknowledged"
+        )
+        return envelope
+      }
+    )
+    const outbox = burnDispatcher(store, [signerA, signerB])
+    await assert.rejects(
+      outbox.burnContestedNonce(initialA.recordID),
+      /does not spend exactly its reserved nonce on nothing/
+    )
+    await assert.rejects(
+      outbox.burnContestedNonce(initialB.recordID),
+      /does not spend exactly its reserved nonce on nothing/
+    )
+
+    // Lane B is quarantined for the bytes it returned, and its claim still
+    // guards its reservation.
+    const durableA = (await database.store.get(initialA.recordID))!
+    const durableB = (await database.store.get(initialB.recordID))!
+    assert.equal(durableB.status, "quarantined")
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-sender"]
+    )
+    assert.equal(
+      durableB.contestedNonceBurnClaim?.reservationID.toLowerCase(),
+      boundaryB.reservedNonce!.reservationID.toPrefixedString().toLowerCase()
+    )
+    // The bytes are journaled once, under lane A, and each burn invocation
+    // records that it returned them under its own lane's quarantine.
+    const late = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact`
+    )
+    assert.deepEqual(late.rows, [{ record: initialA.recordID.slice(2) }])
+    const escaped = await database.client.query(
+      `SELECT 1 FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.equal(escaped.rows.length, 0)
+    assert.deepEqual(await signerResponses(database.client, envelope), [
+      {
+        invocation: durableA
+          .contestedNonceBurnClaim!.signerInvocationID.slice(2)
+          .toLowerCase(),
+        record: initialA.recordID.slice(2),
+        burn: true,
+        lane: "lane-a",
+        reason: "malformed-signed-envelope",
+      },
+      {
+        invocation: durableB
+          .contestedNonceBurnClaim!.signerInvocationID.slice(2)
+          .toLowerCase(),
+        record: initialB.recordID.slice(2),
+        burn: true,
+        lane: "lane-b",
+        reason: "wrong-sender",
+      },
+    ])
+    // Neither quarantined signer is asked to sign again.
+    await assert.rejects(
+      outbox.burnContestedNonce(initialB.recordID),
+      /Contested nonce burn signer lane is quarantined/
+    )
+    await assert.rejects(
+      outbox.burnContestedNonce(initialA.recordID),
+      /Contested nonce burn signer lane is quarantined/
+    )
+    assert.equal(signerA.calls, 1)
+    assert.equal(signerB.calls, 1)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "completes a challenge boundary whose bytes another lane's burn journaled",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(254, 255)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    // One envelope, lane B's sender at a later nonce: the wrong sender for
+    // lane A's burn signer, which returns it first, and the wrong nonce for
+    // lane B's challenge signer, which returns it next.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    const reason = "Signer returned an envelope outside its reserved nonce lane"
+    await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        claimedA.reservedNonce!,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-sender"
+      )[0]
+    )
+
+    // The worker that observed lane B's signer return completes the boundary
+    // exactly as an ordinary wrong-nonce response.
+    const completedB = wrongNonceCompletion(boundaryB, envelope, 10_200, reason)
+
+    // An authenticated signed resolution of lane B's boundary names other
+    // bytes, so the boundary cannot complete with these.
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundaryB, { outcome: "signed" })
+      ),
+      "acknowledged"
+    )
+    await assert.rejects(
+      database.store.compareAndSwap(
+        boundaryB.recordID,
+        boundaryB.version,
+        completedB
+      ),
+      /escaped signed artifact does not match the authenticated orphan resolution/
+    )
+    await database.client.query("ROLLBACK")
+
+    await begin(database.client)
+    assert.equal(
+      await database.store.compareAndSwap(
+        boundaryB.recordID,
+        boundaryB.version,
+        completedB
+      ),
+      true
+    )
+    await commit(database.client)
+    const durableB = (await database.store.get(initialB.recordID))!
+    assert.equal(durableB.status, "quarantined")
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    assert.equal(
+      durableB.unexpectedSignedArtifacts?.[0].preparedTransaction.transactionHash
+        .toPrefixedString()
+        .toLowerCase(),
+      utils.keccak256(envelope).toLowerCase()
+    )
+    // The envelope stays journaled once, under lane A's burn, with one guard
+    // on its actual nonce, and lane B's challenge invocation records that it
+    // returned it too.
+    const escaped = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.deepEqual(escaped.rows, [{ record: initialA.recordID.slice(2) }])
+    const guards = await database.client.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM p2tr_signature_fraud_challenge_nonce_guard
+        WHERE sender = decode($1, 'hex')
+          AND transaction_nonce = $2`,
+      [SECONDARY_WALLET.address.slice(2), reservationB.nonce + 2]
+    )
+    assert.equal(guards.rows[0].count, "1")
+    assert.deepEqual(await signerResponses(database.client, envelope), [
+      {
+        invocation:
+          claimedA.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+        record: initialA.recordID.slice(2),
+        burn: true,
+        lane: "lane-a",
+        reason: "wrong-sender",
+      },
+      {
+        invocation: boundaryB.activeSignerInvocationID!.slice(2).toLowerCase(),
+        record: initialB.recordID.slice(2),
+        burn: false,
+        lane: "lane-b",
+        reason: "wrong-nonce",
+      },
+    ])
+    const alerts = await database.client.query(
+      `SELECT code
+         FROM p2tr_signature_fraud_challenge_critical_alert
+        WHERE record_id = decode($1, 'hex')`,
+      [initialB.recordID.slice(2)]
+    )
+    assert.deepEqual(alerts.rows, [{ code: "signed-state-quarantined" }])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "completes a challenge boundary while another lane's burn journals the same bytes",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(262, 263)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const burnClient = await openSchemaClient(database.schema)
+    const observer = await openSchemaClient(database.schema)
+    // Lane B's sender at a later nonce: the wrong sender for lane A's burn
+    // signer and the wrong nonce for lane B's challenge signer.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+
+    // The swap completing lane B's boundary stops at its journal lock
+    // request, keeping every lock it took before it, while lane A's burn
+    // response is captured.
+    const held = holdFirstJournalLock(database.client)
+    await begin(database.client)
+    const completeB = createStore(
+      held.session as unknown as PostgreSQLClient
+    ).compareAndSwap(
+      boundaryB.recordID,
+      boundaryB.version,
+      wrongNonceCompletion(
+        boundaryB,
+        envelope,
+        10_200,
+        "Signer returned an envelope outside its reserved nonce lane"
+      )
+    )
+    await Promise.race([
+      held.atJournalLock,
+      completeB.then(() => {
+        throw new Error("Lane B's swap finished before its journal lock")
+      }),
+    ])
+    const captureA = createManagedStore(
+      burnClient,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        claimedA.reservedNonce!,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-sender"
+      )[0]
+    )
+    let settledA = false
+    captureA.then(
+      () => {
+        settledA = true
+      },
+      () => {
+        settledA = true
+      }
+    )
+    for (let poll = 0; poll < 250 && !settledA; poll++) {
+      const waiting = await observer.query<{ count: number }>(
+        `SELECT count(*)::int AS count
+           FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND wait_event_type = 'Lock'`
+      )
+      if (waiting.rows[0].count > 0) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    // The held swap has locked no lane before its journal lock, so lane A's
+    // capture never waits on it.
+    const capturedWhileHeld = settledA
+    held.release()
+    for (const result of await Promise.allSettled([completeB, captureA])) {
+      if (result.status === "rejected") throw result.reason
+    }
+    assert.equal(await completeB, true)
+    await commit(database.client)
+    assert.equal(capturedWhileHeld, true)
+
+    const durableB = (await database.store.get(initialB.recordID))!
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    // One envelope, under lane A's burn, with one guard on its actual nonce;
+    // each lane's response is recorded under its own quarantine.
+    const escaped = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.deepEqual(escaped.rows, [{ record: initialA.recordID.slice(2) }])
+    const guards = await database.client.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM p2tr_signature_fraud_challenge_nonce_guard
+        WHERE sender = decode($1, 'hex')
+          AND transaction_nonce = $2`,
+      [SECONDARY_WALLET.address.slice(2), reservationB.nonce + 2]
+    )
+    assert.equal(guards.rows[0].count, "1")
+    assert.deepEqual(
+      (await signerResponses(database.client, envelope)).map(
+        ({ lane, reason, burn }) => ({ lane, reason, burn })
+      ),
+      [
+        { lane: "lane-a", reason: "wrong-sender", burn: true },
+        { lane: "lane-b", reason: "wrong-nonce", burn: false },
+      ]
+    )
+    await burnClient.end()
+    await observer.end()
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records a challenge response another lane's burn journaled once its nonce was consumed",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(287, 288)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    // Lane B's sender at a later nonce: the wrong sender for lane A's burn
+    // signer, which returns it first, and the wrong nonce for lane B's
+    // challenge signer, which returns it only after independent evidence
+    // resolved lane B's boundary as nonce-consumed.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        claimedA.reservedNonce!,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-sender"
+      )[0]
+    )
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundaryB, { outcome: "nonce-consumed" })
+      ),
+      "acknowledged"
+    )
+    await commit(database.client)
+    const resolvedB = (await database.store.get(initialB.recordID))!
+    assert.equal(resolvedB.activeSignerInvocationID, undefined)
+    assert.equal(resolvedB.reservedNonce?.nonce, reservationB.nonce)
+
+    // The worker that observed lane B's signer return captures the bytes
+    // with the wrong-nonce quarantine it derived.
+    const completedB = wrongNonceCompletion(
+      boundaryB,
+      envelope,
+      10_200,
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    )
+    const managedB = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialB)
+    )
+    const challengeCapture = () =>
+      managedB.captureEscapedSignedArtifact(
+        initialB.recordID,
+        initialB.canonicalProvenance.provenanceFingerprint,
+        completedB.unexpectedSignedArtifacts![0],
+        completedB.signerQuarantines![0]
+      )
+    const durableB = await challengeCapture()
+    assert.equal(durableB.status, "quarantined")
+    assert.equal(durableB.activeSignerInvocationID, undefined)
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    // The envelope stays journaled once, under lane A's burn, with one guard
+    // on its actual nonce. Lane B's response is recorded under the
+    // invocation and reservation the nonce-consumed resolution names.
+    const evidence = async () => ({
+      journal: (
+        await database.client.query(
+          `SELECT encode(record_id, 'hex') AS record
+             FROM p2tr_signature_fraud_challenge_escaped_envelope`
+        )
+      ).rows,
+      guards: (
+        await database.client.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+             FROM p2tr_signature_fraud_challenge_nonce_guard
+            WHERE sender = decode($1, 'hex')
+              AND transaction_nonce = $2`,
+          [SECONDARY_WALLET.address.slice(2), reservationB.nonce + 2]
+        )
+      ).rows[0].count,
+      responses: await signerResponses(database.client, envelope),
+      reservations: (
+        await database.client.query(
+          `SELECT encode(expected_reservation_id, 'hex') AS reservation
+             FROM p2tr_signature_fraud_challenge_signer_response
+            WHERE record_id = decode($1, 'hex')`,
+          [initialB.recordID.slice(2)]
+        )
+      ).rows,
+      alerts: (
+        await database.client.query(
+          `SELECT code
+             FROM p2tr_signature_fraud_challenge_critical_alert
+            WHERE record_id = decode($1, 'hex')
+            ORDER BY code`,
+          [initialB.recordID.slice(2)]
+        )
+      ).rows,
+    })
+    const committed = await evidence()
+    assert.deepEqual(committed, {
+      journal: [{ record: initialA.recordID.slice(2) }],
+      guards: "1",
+      responses: [
+        {
+          invocation:
+            claimedA.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+          record: initialA.recordID.slice(2),
+          burn: true,
+          lane: "lane-a",
+          reason: "wrong-sender",
+        },
+        {
+          invocation: boundaryB
+            .activeSignerInvocationID!.slice(2)
+            .toLowerCase(),
+          record: initialB.recordID.slice(2),
+          burn: false,
+          lane: "lane-b",
+          reason: "wrong-nonce",
+        },
+      ],
+      reservations: [
+        {
+          reservation: reservationB.reservationID
+            .toPrefixedString()
+            .slice(2)
+            .toLowerCase(),
+        },
+      ],
+      alerts: [
+        { code: "escaped-signed-envelope-captured" },
+        { code: "signed-state-quarantined" },
+      ],
+    })
+
+    // No invocation the resolution does not name can answer the boundary.
+    await begin(database.client)
+    await assert.rejects(
+      database.client.query(
+        `INSERT INTO p2tr_signature_fraud_challenge_signer_response (
+            signer_invocation_id, transaction_hash, record_id,
+            contested_nonce_burn, expected_reservation_id, signer_quarantine_id,
+            captured_at_unix_ms
+         )
+         SELECT $1, $2, $3, false, $4, signer_quarantine_id, 10300
+           FROM p2tr_signature_fraud_challenge_signer_quarantine
+          WHERE signer_lane_id = 'lane-b'`,
+        [
+          hexBuffer(`0x${"e7".repeat(32)}`),
+          hexBuffer(utils.keccak256(envelope)),
+          hexBuffer(initialB.recordID),
+          hexBuffer(reservationB.reservationID.toPrefixedString()),
+        ]
+      ),
+      /challenge signer response does not match its active signer boundary/
+    )
+    await database.client.query("ROLLBACK")
+
+    // An exact retry finds lane B's own response to the bytes and changes
+    // nothing.
+    const repeated = await challengeCapture()
+    assert.equal(repeated.version, durableB.version)
+    assert.deepEqual(await evidence(), committed)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals a challenge response under the lane quarantine its record's burn recorded",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 271)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // The burn signer pays the router at the reserved nonce, and the lane is
+    // quarantined for it.
+    const burnResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    const burned = await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, burnResponse, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "malformed-signed-envelope"
+      )[0]
+    )
+    const [laneQuarantine] = burned.signerQuarantines!
+
+    // The original challenge signer then answers at a later nonce. The claim
+    // moved the record on, so the worker's completing swap is stale, and it
+    // captures the bytes with the wrong-nonce quarantine it derived, which the
+    // lane can no longer gain.
+    const challengeResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    const completed = wrongNonceCompletion(
+      boundary,
+      challengeResponse,
+      10_200,
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    )
+    await begin(database.client)
+    assert.equal(
+      await database.store.compareAndSwap(
+        boundary.recordID,
+        boundary.version,
+        completed
+      ),
+      false
+    )
+    await database.client.query("ROLLBACK")
+    const lostSwapCapture = (
+      store: PostgresP2TRSignatureFraudChallengeOutboxStore
+    ) =>
+      store.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        completed.unexpectedSignedArtifacts![0],
+        completed.signerQuarantines![0]
+      )
+
+    // An authenticated signed resolution of the boundary that names other
+    // bytes still refuses these.
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundary, { outcome: "signed" })
+      ),
+      "acknowledged"
+    )
+    await assert.rejects(
+      lostSwapCapture(database.store),
+      /Escaped signed artifact does not match the authenticated orphan resolution/
+    )
+    await database.client.query("ROLLBACK")
+
+    // The lane's quarantine describes the burn's fault, so it cannot classify
+    // the challenge's bytes; nor can a quarantine derived for another
+    // reservation, or a wrong-lane reason that misstates how they left the
+    // lane. Each refusal leaves the challenge's boundary open.
+    const misclassifiedCapture = (
+      quarantine: P2TRSignatureFraudSignerQuarantine
+    ) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        completed.unexpectedSignedArtifacts![0],
+        quarantine
+      )
+    await assert.rejects(
+      misclassifiedCapture(laneQuarantine),
+      /Escaped wrong-lane envelope lacks signer quarantine evidence/
+    )
+    await assert.rejects(
+      misclassifiedCapture({
+        ...completed.signerQuarantines![0],
+        reservationID: `0x${"ab".repeat(32)}`,
+      }),
+      /Escaped wrong-lane envelope lacks signer quarantine evidence/
+    )
+    await assert.rejects(
+      misclassifiedCapture(
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_200,
+          "Invalid initial signed envelope returned after a concurrent outbox transition",
+          "wrong-sender"
+        )[0]
+      ),
+      /Escaped wrong-lane envelope does not match its signer quarantine reason/
+    )
+    assert.equal(
+      (await database.store.get(initial.recordID))!
+        .activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+
+    // Correctly classified, the same bytes complete the boundary under the
+    // same lane quarantine.
+    const durable = await lostSwapCapture(managed)
+    assert.equal(durable.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(
+      durable.signerInvocationID?.toLowerCase(),
+      boundary.activeSignerInvocationID!.toLowerCase()
+    )
+    assert.deepEqual(durable.contestedNonceBurnClaim, claim)
+    assert.deepEqual(
+      durable.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    // The challenge's bytes are journaled under the record, backed by the
+    // lane's one quarantine, with their actual nonce guarded.
+    const escaped = await database.client.query(
+      `SELECT encode(envelope.record_id, 'hex') AS record,
+              envelope.contested_nonce_burn_invocation_id IS NULL AS challenge,
+              quarantine.quarantine_reason AS reason,
+              EXISTS (
+                  SELECT 1
+                    FROM p2tr_signature_fraud_challenge_nonce_guard guard
+                   WHERE guard.nonce_guard_id = envelope.actual_nonce_guard_id
+                     AND guard.transaction_nonce = $2
+              ) AS guarded
+         FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.signer_quarantine_id = envelope.signer_quarantine_id
+        WHERE envelope.transaction_hash = decode($1, 'hex')`,
+      [utils.keccak256(challengeResponse).slice(2), reservation.nonce + 2]
+    )
+    assert.deepEqual(escaped.rows, [
+      {
+        record: initial.recordID.slice(2),
+        challenge: true,
+        reason: "malformed-signed-envelope",
+        guarded: true,
+      },
+    ])
+    const alerts = await database.client.query(
+      `SELECT code
+         FROM p2tr_signature_fraud_challenge_critical_alert
+        WHERE record_id = decode($1, 'hex')
+        ORDER BY code`,
+      [initial.recordID.slice(2)]
+    )
+    assert.deepEqual(alerts.rows, [
+      { code: "escaped-signed-envelope-captured" },
+      { code: "late-signed-artifact-captured" },
+      { code: "signed-state-quarantined" },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "journals a wrong-chain challenge response under the lane quarantine its record's burn recorded",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 281)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // The burn signer pays the router at the reserved nonce, and the lane is
+    // quarantined for it.
+    const burnResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, burnResponse, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "malformed-signed-envelope"
+      )[0]
+    )
+
+    // The original challenge signer then answers at its reserved nonce on
+    // another chain, with an echo naming another invocation. The claim moved
+    // the record on, so the worker's completing swap is stale, and it captures
+    // the bytes under the quarantine it derived.
+    const challengeResponse = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID + 1,
+      to: ROUTER_ADDRESS,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    const reason =
+      "Wrong-invocation signed envelope returned after a concurrent outbox transition: signer served another invocation request"
+    const challengeCapture = (
+      reasonCode: P2TRSignatureFraudSignerQuarantine["reasonCode"]
+    ) =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(claimed, challengeResponse),
+          capturedAtUnixMs: 10_200,
+          reason,
+        },
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_200,
+          reason,
+          reasonCode
+        )[0]
+      )
+
+    // An echo that names another invocation does not say how the bytes left
+    // the lane, so it completes nothing.
+    await assert.rejects(
+      challengeCapture("wrong-signer-invocation-request"),
+      /Escaped wrong-lane envelope lacks signer quarantine evidence/
+    )
+    assert.equal(
+      (await database.store.get(initial.recordID))!
+        .activeSignerInvocationStartedAtUnixMs,
+      boundary.activeSignerInvocationStartedAtUnixMs
+    )
+
+    // The envelope's own chain does, and completes the boundary under the
+    // lane's one quarantine.
+    const durable = await challengeCapture("wrong-chain")
+    assert.equal(durable.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(
+      durable.signerInvocationID?.toLowerCase(),
+      boundary.activeSignerInvocationID!.toLowerCase()
+    )
+    assert.deepEqual(durable.contestedNonceBurnClaim, claim)
+    assert.deepEqual(
+      durable.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["malformed-signed-envelope"]
+    )
+    // Both signed envelopes are journaled under the record: the burn's at the
+    // reserved nonce, and the challenge's as an escaped envelope whose nonce
+    // is guarded on the chain it was signed for.
+    const journaled = await database.client.query(
+      `SELECT encode(transaction_hash, 'hex') AS hash,
+              contested_nonce_burn_invocation_id IS NOT NULL AS burn
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact
+        WHERE record_id = decode($1, 'hex')`,
+      [initial.recordID.slice(2)]
+    )
+    assert.deepEqual(journaled.rows, [
+      { hash: utils.keccak256(burnResponse).slice(2), burn: true },
+    ])
+    const escaped = await database.client.query(
+      `SELECT encode(envelope.record_id, 'hex') AS record,
+              envelope.contested_nonce_burn_invocation_id IS NULL AS challenge,
+              envelope.actual_chain_id::text AS "actualChainID",
+              quarantine.quarantine_reason AS reason,
+              guard.chain_id::text AS "guardChainID",
+              guard.transaction_nonce::text AS "guardNonce",
+              encode(guard.sender, 'hex') AS "guardSender"
+         FROM p2tr_signature_fraud_challenge_escaped_envelope envelope
+         JOIN p2tr_signature_fraud_challenge_signer_quarantine quarantine
+           ON quarantine.signer_quarantine_id = envelope.signer_quarantine_id
+         JOIN p2tr_signature_fraud_challenge_nonce_guard guard
+           ON guard.nonce_guard_id = envelope.actual_nonce_guard_id
+        WHERE envelope.transaction_hash = decode($1, 'hex')`,
+      [utils.keccak256(challengeResponse).slice(2)]
+    )
+    assert.deepEqual(escaped.rows, [
+      {
+        record: initial.recordID.slice(2),
+        challenge: true,
+        actualChainID: String(CHAIN_ID + 1),
+        reason: "malformed-signed-envelope",
+        guardChainID: String(CHAIN_ID + 1),
+        guardNonce: String(reservation.nonce),
+        guardSender: WALLET.address.slice(2).toLowerCase(),
+      },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records a challenge response whose bytes another record's burn journaled after its swap was lost",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(272, 273)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      `0x${"e6".repeat(32)}`
+    )
+    // Lane B's sender at a later nonce: the wrong sender for lane A's burn
+    // signer, which returns it first, and the wrong nonce for lane B's
+    // challenge signer, which returns it once lane B's claim has made its
+    // completing swap stale.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        claimedA.reservedNonce!,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-sender"
+      )[0]
+    )
+    const completedB = wrongNonceCompletion(
+      boundaryB,
+      envelope,
+      10_200,
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    )
+    await begin(database.client)
+    assert.equal(
+      await database.store.compareAndSwap(
+        boundaryB.recordID,
+        boundaryB.version,
+        completedB
+      ),
+      false
+    )
+    await database.client.query("ROLLBACK")
+    const lostSwapCapture = (
+      store: PostgresP2TRSignatureFraudChallengeOutboxStore
+    ) =>
+      store.captureEscapedSignedArtifact(
+        initialB.recordID,
+        initialB.canonicalProvenance.provenanceFingerprint,
+        completedB.unexpectedSignedArtifacts![0],
+        completedB.signerQuarantines![0]
+      )
+
+    // An authenticated signed resolution of lane B's boundary that names
+    // other bytes still refuses these.
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundaryB, { outcome: "signed" })
+      ),
+      "acknowledged"
+    )
+    await assert.rejects(
+      lostSwapCapture(database.store),
+      /Escaped signed artifact does not match the authenticated orphan resolution/
+    )
+    await database.client.query("ROLLBACK")
+
+    const durableB = await lostSwapCapture(
+      createManagedStore(database.client, eligibilitySnapshotFor(initialB))
+    )
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.deepEqual(
+      durableB.contestedNonceBurnClaim,
+      claimedB.contestedNonceBurnClaim
+    )
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    // The envelope stays journaled once, under lane A's burn, with one guard
+    // on its actual nonce, and lane B's challenge invocation records that it
+    // returned it too, which stands as lane B's evidence for its alert.
+    const escaped = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.deepEqual(escaped.rows, [{ record: initialA.recordID.slice(2) }])
+    const guards = await database.client.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM p2tr_signature_fraud_challenge_nonce_guard
+        WHERE sender = decode($1, 'hex')
+          AND transaction_nonce = $2`,
+      [SECONDARY_WALLET.address.slice(2), reservationB.nonce + 2]
+    )
+    assert.equal(guards.rows[0].count, "1")
+    assert.deepEqual(await signerResponses(database.client, envelope), [
+      {
+        invocation:
+          claimedA.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+        record: initialA.recordID.slice(2),
+        burn: true,
+        lane: "lane-a",
+        reason: "wrong-sender",
+      },
+      {
+        invocation: boundaryB.activeSignerInvocationID!.slice(2).toLowerCase(),
+        record: initialB.recordID.slice(2),
+        burn: false,
+        lane: "lane-b",
+        reason: "wrong-nonce",
+      },
+    ])
+    const alerts = await database.client.query(
+      `SELECT code
+         FROM p2tr_signature_fraud_challenge_critical_alert
+        WHERE record_id = decode($1, 'hex')
+        ORDER BY code`,
+      [initialB.recordID.slice(2)]
+    )
+    assert.deepEqual(alerts.rows, [
+      { code: "escaped-signed-envelope-captured" },
+      { code: "signed-state-quarantined" },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "replays a challenge response whose oversized bytes another record's burn journaled",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(283, 284)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      `0x${"e6".repeat(32)}`
+    )
+    // Lane B's sender at a later nonce, with calldata beyond the forensic
+    // bound: the wrong sender for lane A's burn signer, which returns it
+    // first, and the wrong nonce for lane B's challenge signer, which returns
+    // it once lane B's claim has made its completing swap stale. Only the
+    // envelope's authenticated metadata is journaled.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: SECONDARY_WALLET.address,
+      data: `0x${"ab".repeat(5_000)}`,
+      value: 0,
+      nonce: reservationB.nonce + 2,
+      gasLimit: 200_000,
+      maxFeePerGas: 100,
+      maxPriorityFeePerGas: 10,
+    })
+    await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        claimedA.reservedNonce!,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-sender"
+      )[0]
+    )
+    const completedB = wrongNonceCompletion(
+      boundaryB,
+      envelope,
+      10_200,
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    )
+    const managedB = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialB)
+    )
+    const challengeCapture = () =>
+      managedB.captureEscapedSignedArtifact(
+        initialB.recordID,
+        initialB.canonicalProvenance.provenanceFingerprint,
+        completedB.unexpectedSignedArtifacts![0],
+        completedB.signerQuarantines![0]
+      )
+    const durableB = await challengeCapture()
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(
+      durableB.signerInvocationID?.toLowerCase(),
+      boundaryB.activeSignerInvocationID!.toLowerCase()
+    )
+    assert.deepEqual(
+      durableB.contestedNonceBurnClaim,
+      claimedB.contestedNonceBurnClaim
+    )
+    assert.equal(durableB.unexpectedSignedArtifacts?.length ?? 0, 0)
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-nonce"]
+    )
+    // The envelope stays journaled once, as metadata under lane A's burn, with
+    // one guard on its actual nonce, and each invocation that returned it
+    // records that it did.
+    const evidence = async () => ({
+      journal: (
+        await database.client.query(
+          `SELECT encode(record_id, 'hex') AS record,
+                  payload_omitted_for_size AS omitted
+             FROM p2tr_signature_fraud_challenge_escaped_envelope
+            WHERE transaction_hash = decode($1, 'hex')`,
+          [utils.keccak256(envelope).slice(2)]
+        )
+      ).rows,
+      guards: (
+        await database.client.query<{ count: string }>(
+          `SELECT count(*)::text AS count
+             FROM p2tr_signature_fraud_challenge_nonce_guard
+            WHERE sender = decode($1, 'hex')
+              AND transaction_nonce = $2`,
+          [SECONDARY_WALLET.address.slice(2), reservationB.nonce + 2]
+        )
+      ).rows[0].count,
+      responses: await signerResponses(database.client, envelope),
+    })
+    const committed = await evidence()
+    assert.deepEqual(committed, {
+      journal: [{ record: initialA.recordID.slice(2), omitted: true }],
+      guards: "1",
+      responses: [
+        {
+          invocation:
+            claimedA.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+          record: initialA.recordID.slice(2),
+          burn: true,
+          lane: "lane-a",
+          reason: "wrong-sender",
+        },
+        {
+          invocation: boundaryB
+            .activeSignerInvocationID!.slice(2)
+            .toLowerCase(),
+          record: initialB.recordID.slice(2),
+          burn: false,
+          lane: "lane-b",
+          reason: "wrong-nonce",
+        },
+      ],
+    })
+
+    // An exact retry finds lane B's own response to the bytes and changes
+    // nothing.
+    const repeated = await challengeCapture()
+    assert.equal(repeated.version, durableB.version)
+    assert.deepEqual(await evidence(), committed)
+    // Evidence that misclassifies them is still refused.
+    await assert.rejects(
+      managedB.captureEscapedSignedArtifact(
+        initialB.recordID,
+        initialB.canonicalProvenance.provenanceFingerprint,
+        completedB.unexpectedSignedArtifacts![0],
+        appendSignerQuarantine(
+          undefined,
+          reservationB,
+          10_200,
+          "Invalid initial signed envelope returned after a concurrent outbox transition",
+          "wrong-sender"
+        )[0]
+      ),
+      /Escaped wrong-lane envelope does not match its signer quarantine reason/
+    )
+    assert.equal(
+      (await database.store.get(initialB.recordID))!.version,
+      durableB.version
+    )
+    assert.deepEqual(await evidence(), committed)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records a challenge response whose bytes another lane's burn journaled at its own reserved nonce",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(275, 276)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      `0x${"e6".repeat(32)}`
+    )
+    // Lane A's burn signer moves value at lane A's reserved nonce: an invalid
+    // burn journaled as a late artifact under lane A's record. Lane B's
+    // challenge signer returns the same bytes, from the wrong sender for lane
+    // B, once lane B's claim has made its completing swap stale.
+    const reservationA = boundaryA.reservedNonce!
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: "0x",
+      value: 1,
+      nonce: reservationA.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialA)
+    ).captureEscapedSignedArtifact(
+      initialA.recordID,
+      initialA.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(
+        claimedA,
+        envelope,
+        claimedA.contestedNonceBurnClaim!.signerInvocationID
+      ),
+      appendSignerQuarantine(
+        undefined,
+        reservationA,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "malformed-signed-envelope"
+      )[0]
+    )
+    const reason =
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    const durableB = await createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialB)
+    ).captureEscapedSignedArtifact(
+      initialB.recordID,
+      initialB.canonicalProvenance.provenanceFingerprint,
+      {
+        ...invalidBurnArtifact(claimedB, envelope),
+        capturedAtUnixMs: 10_200,
+        reason,
+      },
+      appendSignerQuarantine(
+        undefined,
+        reservationB,
+        10_200,
+        reason,
+        "wrong-sender"
+      )[0]
+    )
+
+    // Lane B's capture commits its receipt, its cleared marker and its alert
+    // together, under its retained claim and its own wrong-sender quarantine.
+    assert.equal(durableB.activeSignerInvocationStartedAtUnixMs, undefined)
+    assert.equal(
+      durableB.signerInvocationID?.toLowerCase(),
+      boundaryB.activeSignerInvocationID!.toLowerCase()
+    )
+    assert.deepEqual(
+      durableB.contestedNonceBurnClaim,
+      claimedB.contestedNonceBurnClaim
+    )
+    assert.deepEqual(
+      durableB.signerQuarantines?.map((quarantine) => quarantine.reasonCode),
+      ["wrong-sender"]
+    )
+    // The bytes stay journaled once, as lane A's late artifact, with lane A's
+    // reservation as the one live guard on their nonce.
+    const late = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_late_signed_artifact`
+    )
+    assert.deepEqual(late.rows, [{ record: initialA.recordID.slice(2) }])
+    const escaped = await database.client.query(
+      `SELECT 1 FROM p2tr_signature_fraud_challenge_escaped_envelope`
+    )
+    assert.equal(escaped.rows.length, 0)
+    const guards = await database.client.query<{ count: string }>(
+      `SELECT count(*)::text AS count
+         FROM p2tr_signature_fraud_challenge_nonce_guard
+        WHERE sender = decode($1, 'hex')
+          AND transaction_nonce = $2
+          AND voided_before_sign_at_unix_ms IS NULL`,
+      [WALLET.address.slice(2), reservationA.nonce]
+    )
+    assert.equal(guards.rows[0].count, "1")
+    assert.deepEqual(await signerResponses(database.client, envelope), [
+      {
+        invocation:
+          claimedA.contestedNonceBurnClaim!.signerInvocationID.slice(2),
+        record: initialA.recordID.slice(2),
+        burn: true,
+        lane: "lane-a",
+        reason: "malformed-signed-envelope",
+      },
+      {
+        invocation: boundaryB.activeSignerInvocationID!.slice(2).toLowerCase(),
+        record: initialB.recordID.slice(2),
+        burn: false,
+        lane: "lane-b",
+        reason: "wrong-sender",
+      },
+    ])
+    const alerts = await database.client.query(
+      `SELECT code
+         FROM p2tr_signature_fraud_challenge_critical_alert
+        WHERE record_id = decode($1, 'hex')
+        ORDER BY code`,
+      [initialB.recordID.slice(2)]
+    )
+    assert.deepEqual(alerts.rows, [
+      { code: "escaped-signed-envelope-captured" },
+      { code: "signed-state-quarantined" },
+    ])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "refuses an escaped-envelope alert for a challenge response that never left its lane",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(279, 280)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      `0x${"e6".repeat(32)}`
+    )
+    // Lane B's sender pays the router at lane B's reserved nonce. Lane A's
+    // burn signer returns those bytes first, the wrong sender for lane A, so
+    // they are journaled as an escaped envelope under lane A's record. Lane
+    // B's burn signer returns them too, which quarantines lane B.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    for (const [initial, claimed, reasonCode] of [
+      [initialA, claimedA, "wrong-sender"],
+      [initialB, claimedB, "malformed-signed-envelope"],
+    ] as const) {
+      await createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      ).captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(
+          claimed,
+          envelope,
+          claimed.contestedNonceBurnClaim!.signerInvocationID
+        ),
+        appendSignerQuarantine(
+          undefined,
+          claimed.reservedNonce!,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          reasonCode
+        )[0]
+      )
+    }
+
+    // A direct writer records lane B's challenge invocation as returning the
+    // same bytes. They sit at lane B's own reserved nonce, so that response
+    // backs no escaped-envelope alert for lane B.
+    await begin(database.client)
+    await database.client.query(
+      `INSERT INTO p2tr_signature_fraud_challenge_signer_response (
+          signer_invocation_id, transaction_hash, record_id,
+          contested_nonce_burn, expected_reservation_id, signer_quarantine_id,
+          captured_at_unix_ms
+       )
+       SELECT $1, $2, $3, false, $4, signer_quarantine_id, 10200
+         FROM p2tr_signature_fraud_challenge_signer_quarantine
+        WHERE signer_lane_id = 'lane-b'`,
+      [
+        hexBuffer(boundaryB.activeSignerInvocationID!),
+        hexBuffer(utils.keccak256(envelope)),
+        hexBuffer(initialB.recordID),
+        hexBuffer(reservationB.reservationID.toPrefixedString()),
+      ]
+    )
+    await assert.rejects(
+      database.store.saveCriticalAlert({
+        code: "escaped-signed-envelope-captured",
+        seriesID: initialB.seriesID,
+        recordID: initialB.recordID,
+        generation: initialB.generation,
+        activationBlocking: true,
+        createdAtUnixMs: 10_200,
+        detail: "Challenge signer returned bytes journaled under another lane",
+      }),
+      /escaped signer alert requires an immutable wrong-lane envelope/
+    )
+    await database.client.query("ROLLBACK")
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "settles a revert of bytes another lane journaled through the settled record's own burn response",
+  async () => {
+    const { database, initialA, boundaryA, initialB, boundaryB } =
+      await twoLaneOrphanedBoundaries(293, 294)
+    const claimedA = await claimContestedNonceBurn(database, boundaryA)
+    const burnInvocationB = `0x${"e6".repeat(32)}`
+    const claimedB = await claimContestedNonceBurn(
+      database,
+      boundaryB,
+      burnInvocationB
+    )
+    // Lane B's sender pays the router at lane B's reserved nonce. Lane A's
+    // burn signer returns those bytes first, the wrong sender for lane A, so
+    // they are journaled as an escaped envelope under lane A's record. Lane
+    // B's burn signer returns them too, which quarantines lane B.
+    const reservationB = boundaryB.reservedNonce!
+    const envelope = await SECONDARY_WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: ROUTER_ADDRESS,
+      data: "0x",
+      value: 0,
+      nonce: reservationB.nonce,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    for (const [initial, claimed, reasonCode] of [
+      [initialA, claimedA, "wrong-sender"],
+      [initialB, claimedB, "malformed-signed-envelope"],
+    ] as const) {
+      await createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      ).captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(
+          claimed,
+          envelope,
+          claimed.contestedNonceBurnClaim!.signerInvocationID
+        ),
+        appendSignerQuarantine(
+          undefined,
+          claimed.reservedNonce!,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          reasonCode
+        )[0]
+      )
+    }
+
+    // Those bytes reverted at finality and so consumed lane B's reserved
+    // nonce. Independent evidence of that resolves lane B's original boundary,
+    // and the finalized revert settles lane B's record.
+    const envelopeHash = utils.keccak256(envelope).toLowerCase()
+    const finalizedThrough = {
+      blockNumber: 108,
+      blockHash: `0x${"18".repeat(32)}`,
+    }
+    const observedHead = {
+      blockNumber: 172,
+      blockHash: `0x${"12".repeat(32)}`,
+    }
+
+    // Lane A's burn response names the same bytes under lane A's record and
+    // reservation. They spend lane B's sender's nonce, not lane A's, so
+    // PostgreSQL refuses a revert that would settle lane A's reservation
+    // through that response.
+    const reservationA = boundaryA.reservedNonce!
+    await begin(database.client)
+    await assert.rejects(
+      database.client.query(
+        `INSERT INTO p2tr_signature_fraud_challenge_nonce_disposition (
+            nonce_disposition_id, record_id, generation, nonce_reservation_id,
+            chain_id, signer_lane_id, signer_identity, sender,
+            transaction_nonce, disposition_kind, transaction_hash,
+            submitted_signer_invocation_id, transaction_receipt_status,
+            transaction_block_hash, transaction_block_number,
+            finalized_through_block_hash, finalized_through_block_number,
+            router_challenge_present, evidence_digest, verified_at_unix_ms
+         ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, 'finalized-reverted', $10,
+            $11, false, $12, 100, $13, $14, false, $15, 20000
+         )`,
+        [
+          hexBuffer(`0x${"cb".repeat(32)}`),
+          hexBuffer(initialA.recordID),
+          claimedA.generation,
+          hexBuffer(reservationA.reservationID.toPrefixedString()),
+          CHAIN_ID,
+          reservationA.laneID,
+          reservationA.signerIdentity,
+          hexBuffer(reservationA.sender),
+          reservationA.nonce,
+          hexBuffer(envelopeHash),
+          hexBuffer(claimedA.contestedNonceBurnClaim!.signerInvocationID),
+          hexBuffer(`0x${"10".repeat(32)}`),
+          hexBuffer(finalizedThrough.blockHash),
+          finalizedThrough.blockNumber,
+          hexBuffer(`0x${"cc".repeat(32)}`),
+        ]
+      ),
+      /signer response disposition requires journaled bytes from its reserved sender and nonce/
+    )
+    await database.client.query("ROLLBACK")
+    // Nor does the store's own lookup link that response: a revert of those
+    // bytes would leave lane A's disposition naming no transaction lane A
+    // submitted, which the disposition's shape refuses.
+    const durableA = (await database.store.get(initialA.recordID))!
+    const revertedA = attestedResolution({
+      status: "terminal-reverted",
+      observedHead,
+      finalizedThrough,
+      consensusFinalized: true,
+      routerChallenge: {
+        exists: false,
+        challengeKey: initialA.intent.bridgeChallengeKey.toPrefixedString(),
+        readAtBlock: finalizedThrough.blockNumber,
+      },
+      receipt: {
+        transactionHash: envelopeHash,
+        status: 0,
+        blockNumber: 100,
+        blockHash: `0x${"10".repeat(32)}`,
+      },
+    } as Omit<CanonicalResolution, "canonicalAttestations">)
+    await begin(database.client)
+    await assert.rejects(
+      database.store.compareAndSwap(durableA.recordID, durableA.version, {
+        ...durableA,
+        version: durableA.version + 1,
+        status: "generation-required",
+        updatedAtUnixMs: 20_000,
+        reconciliationAttempts: durableA.reconciliationAttempts + 1,
+        lastReconciliationAtUnixMs: 20_000,
+        finalNonceResolution: revertedA as never,
+        generationDisposition: revertedA as never,
+        lastResolutionStatus: "terminal-reverted",
+      }),
+      /violates check constraint "p2tr_signature_fraud_challenge_nonce_disposition_check2"/
+    )
+    await database.client.query("ROLLBACK")
+
+    const managedB = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initialB)
+    )
+    assert.equal(
+      await managedB.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundaryB, {
+          outcome: "nonce-consumed",
+          nonceConsumption: {
+            chainID: CHAIN_ID,
+            sender: SECONDARY_WALLET.address,
+            transactionNonce: reservationB.nonce,
+            finalizedAccountNonce: reservationB.nonce + 1,
+            accountNonceReadAtBlock: finalizedThrough.blockNumber,
+            consumingTransaction: {
+              transactionHash: envelopeHash,
+              sender: SECONDARY_WALLET.address,
+              nonce: reservationB.nonce,
+              blockNumber: 100,
+              blockHash: `0x${"10".repeat(32)}`,
+            },
+            finalizedThrough,
+            observedHead,
+          },
+        })
+      ),
+      "acknowledged"
+    )
+    const settled = await burnDispatcher(
+      managedB,
+      [
+        burnSigner("lane-b", "signer-b", SECONDARY_WALLET.address, async () => {
+          throw new Error("The burn signer is never called")
+        }),
+      ],
+      attestedResolution({
+        status: "terminal-reverted",
+        observedHead,
+        finalizedThrough,
+        consensusFinalized: true,
+        routerChallenge: {
+          exists: false,
+          challengeKey: initialB.intent.bridgeChallengeKey.toPrefixedString(),
+          readAtBlock: finalizedThrough.blockNumber,
+        },
+        receipt: {
+          transactionHash: envelopeHash,
+          status: 0,
+          blockNumber: 100,
+          blockHash: `0x${"10".repeat(32)}`,
+        },
+      } as Omit<CanonicalResolution, "canonicalAttestations">),
+      20_000
+    ).reconcile(initialB.recordID)
+    assert.equal(settled.lastResolutionStatus, "terminal-reverted")
+    assert.equal(settled.status, "generation-required")
+
+    // The bytes stay journaled under lane A's record, so the disposition names
+    // lane B's own burn response at lane B's reservation as what it submitted.
+    const disposition = await database.client.query(
+      `SELECT disposition_kind AS kind,
+              encode(transaction_hash, 'hex') AS hash,
+              encode(nonce_reservation_id, 'hex') AS reservation,
+              submitted_variant_sequence AS variant,
+              encode(submitted_late_artifact_id, 'hex') AS late,
+              encode(submitted_signer_invocation_id, 'hex') AS invocation
+         FROM p2tr_signature_fraud_challenge_nonce_disposition
+        WHERE record_id = decode($1, 'hex')`,
+      [initialB.recordID.slice(2)]
+    )
+    assert.deepEqual(disposition.rows, [
+      {
+        kind: "finalized-reverted",
+        hash: envelopeHash.slice(2),
+        reservation: reservationB.reservationID
+          .toPrefixedString()
+          .slice(2)
+          .toLowerCase(),
+        variant: null,
+        late: null,
+        invocation: burnInvocationB.slice(2),
+      },
+    ])
+    const escaped = await database.client.query(
+      `SELECT encode(record_id, 'hex') AS record
+         FROM p2tr_signature_fraud_challenge_escaped_envelope
+        WHERE transaction_hash = decode($1, 'hex')`,
+      [envelopeHash.slice(2)]
+    )
+    assert.deepEqual(escaped.rows, [{ record: initialA.recordID.slice(2) }])
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "records a challenge response that returns the bytes its own record's burn journaled",
+  async () => {
+    for (const [journal, seed] of [
+      ["late", 277],
+      ["escaped", 278],
+    ] as const) {
+      const database = await createTestDatabase()
+      const { initial, boundary } = await orphanedSignerBoundary(database, seed)
+      const claimed = await claimContestedNonceBurn(database, boundary)
+      const claim = claimed.contestedNonceBurnClaim!
+      const reservation = boundary.reservedNonce!
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initial)
+      )
+      // The burn signer pays the router at the reserved nonce, a late
+      // artifact, or spends a later nonce, an escaped envelope. Either way the
+      // lane is quarantined for the record's own burn.
+      const envelope = await WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: journal === "late" ? ROUTER_ADDRESS : WALLET.address,
+        data: "0x",
+        value: 0,
+        nonce: journal === "late" ? reservation.nonce : reservation.nonce + 2,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      const reasonCode =
+        journal === "late" ? "malformed-signed-envelope" : "wrong-nonce"
+      const burnCapture = () =>
+        managed.captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          invalidBurnArtifact(claimed, envelope, claim.signerInvocationID),
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            10_100,
+            "Contested nonce burn signer returned an invalid burn",
+            reasonCode
+          )[0]
+        )
+      // The original challenge signer then returns the very same bytes, which
+      // its caller classifies for the challenge's own reservation.
+      const reason =
+        "Invalid initial signed envelope returned after a concurrent outbox transition"
+      const challengeCapture = () =>
+        managed.captureEscapedSignedArtifact(
+          initial.recordID,
+          initial.canonicalProvenance.provenanceFingerprint,
+          {
+            ...invalidBurnArtifact(claimed, envelope),
+            capturedAtUnixMs: 10_200,
+            reason,
+          },
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            10_200,
+            reason,
+            reasonCode
+          )[0]
+        )
+      await burnCapture()
+      if (journal === "escaped") {
+        // The bytes left the lane, so the challenge's own evidence must say
+        // how, as it must for bytes no capture journaled yet: a reason that is
+        // not a wrong-lane one, a quarantine derived for another reservation,
+        // or a wrong-lane reason that misstates how they left completes
+        // nothing, and the challenge's boundary stays open.
+        const misclassifiedCapture = (
+          quarantine: P2TRSignatureFraudSignerQuarantine
+        ) =>
+          managed.captureEscapedSignedArtifact(
+            initial.recordID,
+            initial.canonicalProvenance.provenanceFingerprint,
+            {
+              ...invalidBurnArtifact(claimed, envelope),
+              capturedAtUnixMs: 10_200,
+              reason,
+            },
+            quarantine
+          )
+        const derived = (
+          reasonCode: P2TRSignatureFraudSignerQuarantine["reasonCode"]
+        ) =>
+          appendSignerQuarantine(
+            undefined,
+            reservation,
+            10_200,
+            reason,
+            reasonCode
+          )[0]
+        await assert.rejects(
+          misclassifiedCapture(derived("malformed-signed-envelope")),
+          /Escaped wrong-lane envelope lacks signer quarantine evidence/
+        )
+        await assert.rejects(
+          misclassifiedCapture({
+            ...derived("wrong-nonce"),
+            reservationID: `0x${"ab".repeat(32)}`,
+          }),
+          /Escaped wrong-lane envelope lacks signer quarantine evidence/
+        )
+        await assert.rejects(
+          misclassifiedCapture(derived("wrong-sender")),
+          /Escaped wrong-lane envelope does not match its signer quarantine reason/
+        )
+        assert.equal(
+          (await database.store.get(initial.recordID))!
+            .activeSignerInvocationStartedAtUnixMs,
+          boundary.activeSignerInvocationStartedAtUnixMs
+        )
+        assert.deepEqual(
+          (await signerResponses(database.client, envelope)).map(
+            ({ burn }) => burn
+          ),
+          [true]
+        )
+      }
+      const completed = await challengeCapture()
+
+      // The challenge's boundary completes, and the record keeps one copy of
+      // the bytes, journaled once under the burn's response.
+      assert.equal(completed.activeSignerInvocationStartedAtUnixMs, undefined)
+      assert.equal(
+        completed.signerInvocationID?.toLowerCase(),
+        boundary.activeSignerInvocationID!.toLowerCase()
+      )
+      assert.deepEqual(completed.contestedNonceBurnClaim, claim)
+      assert.deepEqual(
+        completed.unexpectedSignedArtifacts?.map((artifact) =>
+          artifact.preparedTransaction.transactionHash
+            .toPrefixedString()
+            .toLowerCase()
+        ),
+        [utils.keccak256(envelope)]
+      )
+      const journaled = async () =>
+        (
+          await database.client.query<{ record: string; burn: string }>(
+            `SELECT encode(record_id, 'hex') AS record,
+                    encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+               FROM p2tr_signature_fraud_challenge_late_signed_artifact
+              WHERE transaction_hash = decode($1, 'hex')
+             UNION ALL
+             SELECT encode(record_id, 'hex') AS record,
+                    encode(contested_nonce_burn_invocation_id, 'hex') AS burn
+               FROM p2tr_signature_fraud_challenge_escaped_envelope
+              WHERE transaction_hash = decode($1, 'hex')`,
+            [utils.keccak256(envelope).slice(2)]
+          )
+        ).rows
+      const expectedJournal = [
+        {
+          record: initial.recordID.slice(2),
+          burn: claim.signerInvocationID.slice(2),
+        },
+      ]
+      assert.deepEqual(await journaled(), expectedJournal)
+      // Each invocation that returned the bytes records that it did, under
+      // the lane's one quarantine.
+      const responses = async () =>
+        (await signerResponses(database.client, envelope))
+          .map(({ invocation, burn, reason: quarantineReason }) => ({
+            invocation,
+            burn,
+            reason: quarantineReason,
+          }))
+          .sort((left, right) => Number(right.burn) - Number(left.burn))
+      const expectedResponses = [
+        {
+          invocation: claim.signerInvocationID.slice(2),
+          burn: true,
+          reason: reasonCode,
+        },
+        {
+          invocation: boundary.activeSignerInvocationID!.slice(2).toLowerCase(),
+          burn: false,
+          reason: reasonCode,
+        },
+      ]
+      assert.deepEqual(await responses(), expectedResponses)
+      if (journal === "late") {
+        // Bytes at the record's own reserved nonce never left its lane, so its
+        // challenge's response to them backs no escaped-envelope alert.
+        await begin(database.client)
+        await assert.rejects(
+          database.store.saveCriticalAlert({
+            code: "escaped-signed-envelope-captured",
+            seriesID: initial.seriesID,
+            recordID: initial.recordID,
+            generation: initial.generation,
+            activationBlocking: true,
+            createdAtUnixMs: 10_300,
+            detail: reason,
+          }),
+          /escaped signer alert requires an immutable wrong-lane envelope/
+        )
+        await database.client.query("ROLLBACK")
+      }
+
+      // Repeating either capture changes nothing.
+      await burnCapture()
+      const repeated = await challengeCapture()
+      assert.equal(repeated.version, completed.version)
+      assert.deepEqual(await journaled(), expectedJournal)
+      assert.deepEqual(await responses(), expectedResponses)
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "records a challenge response its own record's burn journaled once its nonce was consumed",
+  async () => {
+    const database = await createTestDatabase()
+    const { initial, boundary } = await orphanedSignerBoundary(database, 289)
+    const claimed = await claimContestedNonceBurn(database, boundary)
+    const claim = claimed.contestedNonceBurnClaim!
+    const reservation = boundary.reservedNonce!
+    const managed = createManagedStore(
+      database.client,
+      eligibilitySnapshotFor(initial)
+    )
+    // The burn signer spends a later nonce, which quarantines the lane, and
+    // independent evidence then resolves the original boundary as
+    // nonce-consumed while the claim is retained.
+    const envelope = await WALLET.signTransaction({
+      type: 2,
+      chainId: CHAIN_ID,
+      to: WALLET.address,
+      data: "0x",
+      value: 0,
+      nonce: reservation.nonce + 2,
+      gasLimit: 21_000,
+      maxFeePerGas: 200,
+      maxPriorityFeePerGas: 20,
+    })
+    await managed.captureEscapedSignedArtifact(
+      initial.recordID,
+      initial.canonicalProvenance.provenanceFingerprint,
+      invalidBurnArtifact(claimed, envelope, claim.signerInvocationID),
+      appendSignerQuarantine(
+        undefined,
+        reservation,
+        10_100,
+        "Contested nonce burn signer returned an invalid burn",
+        "wrong-nonce"
+      )[0]
+    )
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(
+        boundaryResolution(boundary, { outcome: "nonce-consumed" })
+      ),
+      "acknowledged"
+    )
+    await commit(database.client)
+
+    // The original challenge signer then returns the very same bytes.
+    const reason =
+      "Invalid initial signed envelope returned after a concurrent outbox transition"
+    const challengeCapture = () =>
+      managed.captureEscapedSignedArtifact(
+        initial.recordID,
+        initial.canonicalProvenance.provenanceFingerprint,
+        {
+          ...invalidBurnArtifact(claimed, envelope),
+          capturedAtUnixMs: 10_200,
+          reason,
+        },
+        appendSignerQuarantine(
+          undefined,
+          reservation,
+          10_200,
+          reason,
+          "wrong-nonce"
+        )[0]
+      )
+    const captured = await challengeCapture()
+    assert.equal(captured.activeSignerInvocationID, undefined)
+    assert.deepEqual(captured.contestedNonceBurnClaim, claim)
+
+    // Each invocation that returned the bytes records that it did, the
+    // challenge's under the invocation the nonce-consumed resolution names,
+    // and a repeated capture changes nothing.
+    const responses = async () =>
+      (await signerResponses(database.client, envelope))
+        .map(({ invocation, burn }) => ({ invocation, burn }))
+        .sort((left, right) => Number(right.burn) - Number(left.burn))
+    const expectedResponses = [
+      { invocation: claim.signerInvocationID.slice(2), burn: true },
+      {
+        invocation: boundary.activeSignerInvocationID!.slice(2).toLowerCase(),
+        burn: false,
+      },
+    ]
+    assert.deepEqual(await responses(), expectedResponses)
+    const repeated = await challengeCapture()
+    assert.equal(repeated.version, captured.version)
+    assert.deepEqual(await responses(), expectedResponses)
+    await database.client.end()
+  }
+)
+
+postgresTest(
+  "keeps a resolved burn record reconcilable when its provenance is rolled back",
+  async () => {
+    // A burn response is signer escape evidence wherever its bytes are kept:
+    // in the record, only as bounded metadata, or under another record.
+    for (const kept of ["record", "metadata", "another record"] as const) {
+      const name = `bytes kept in ${kept}`
+      const { database, initialA, boundaryA, initialB, boundaryB } =
+        await twoLaneOrphanedBoundaries(256, 257)
+      const claimedB = await claimContestedNonceBurn(
+        database,
+        boundaryB,
+        `0x${"e4".repeat(32)}`
+      )
+      await begin(database.client)
+      assert.equal(
+        await database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(boundaryB)
+        ),
+        "acknowledged",
+        name
+      )
+      await commit(database.client)
+
+      const reservationB = boundaryB.reservedNonce!
+      const envelope =
+        kept === "another record"
+          ? await WALLET.signTransaction({
+              type: 2,
+              chainId: CHAIN_ID,
+              to: WALLET.address,
+              data: "0x",
+              value: 1,
+              nonce: boundaryA.reservedNonce!.nonce,
+              gasLimit: 21_000,
+              maxFeePerGas: 200,
+              maxPriorityFeePerGas: 20,
+            })
+          : await SECONDARY_WALLET.signTransaction({
+              type: 2,
+              chainId: CHAIN_ID,
+              to: ROUTER_ADDRESS,
+              data: kept === "metadata" ? `0x${"ab".repeat(5_000)}` : "0x",
+              value: 0,
+              nonce: reservationB.nonce,
+              gasLimit: 200_000,
+              maxFeePerGas: 200,
+              maxPriorityFeePerGas: 20,
+            })
+      const managed = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initialB)
+      )
+      if (kept === "another record") {
+        const claimedA = await claimContestedNonceBurn(database, boundaryA)
+        await managed.captureEscapedSignedArtifact(
+          initialA.recordID,
+          initialA.canonicalProvenance.provenanceFingerprint,
+          invalidBurnArtifact(
+            claimedA,
+            envelope,
+            claimedA.contestedNonceBurnClaim!.signerInvocationID
+          ),
+          appendSignerQuarantine(
+            undefined,
+            claimedA.reservedNonce!,
+            10_100,
+            "Contested nonce burn signer returned an invalid burn",
+            "malformed-signed-envelope"
+          )[0]
+        )
+      }
+      const captured = await managed.captureEscapedSignedArtifact(
+        initialB.recordID,
+        initialB.canonicalProvenance.provenanceFingerprint,
+        invalidBurnArtifact(
+          claimedB,
+          envelope,
+          claimedB.contestedNonceBurnClaim!.signerInvocationID
+        ),
+        appendSignerQuarantine(
+          undefined,
+          reservationB,
+          10_100,
+          "Contested nonce burn signer returned an invalid burn",
+          kept === "another record"
+            ? "wrong-sender"
+            : "malformed-signed-envelope"
+        )[0]
+      )
+      assert.equal(
+        captured.unexpectedSignedArtifacts?.length ?? 0,
+        kept === "record" ? 1 : 0,
+        name
+      )
+
+      await begin(database.client)
+      await database.store.invalidateCanonicalProvenance(
+        invalidationEvidence(initialB)
+      )
+      await commit(database.client)
+      assert.deepEqual(
+        await invalidatedBurnRecord(database, initialB.recordID),
+        {
+          status: "provenance-invalidated-awaiting-reconciliation",
+          burnInvocationID:
+            claimedB.contestedNonceBurnClaim!.signerInvocationID,
+          incidents: [
+            { kind: "signer-boundary-active", blocking: true, open: true },
+          ],
+        },
+        name
+      )
+      await database.client.end()
+    }
+  }
+)
+
+/** The invalidated record's status, retained burn and provenance incidents. */
+async function invalidatedBurnRecord(database: TestDatabase, recordID: string) {
+  const record = await database.client.query<{
+    status: string
+    burn_invocation_id: string
+  }>(
+    `SELECT status,
+            coalesce(
+              record_state -> 'contestedNonceBurnClaim',
+              record_state -> 'contestedNonceBurn'
+            ) ->> 'signerInvocationID' AS burn_invocation_id
+       FROM p2tr_signature_fraud_challenge_outbox
+      WHERE record_id = decode($1, 'hex')`,
+    [recordID.slice(2)]
+  )
+  const incidents = await database.client.query(
+    `SELECT incident.incident_kind AS kind,
+            incident.activation_blocking AS blocking,
+            NOT EXISTS (
+                SELECT 1
+                  FROM p2tr_signature_fraud_challenge_provenance_incident_resolution ir
+                 WHERE ir.incident_id = incident.incident_id
+            ) AS open
+       FROM p2tr_signature_fraud_challenge_provenance_incident incident
+       JOIN p2tr_signature_fraud_challenge_outbox o
+         ON o.record_id = incident.record_id
+        AND o.provenance_invalidation_id = incident.provenance_invalidation_id
+      WHERE o.record_id = decode($1, 'hex')
+      ORDER BY kind`,
+    [recordID.slice(2)]
+  )
+  return {
+    status: record.rows[0].status,
+    burnInvocationID: record.rows[0].burn_invocation_id,
+    incidents: incidents.rows,
+  }
+}
+
+postgresTest(
+  "records a provenance incident for a resolved boundary that keeps its burn",
+  async () => {
+    // A burn claim or signed burn outlives the original boundary's resolution
+    // and stands for whatever its signer returned. A canonical rollback and an
+    // activation manifest rotation both keep the record reconcilable behind
+    // an activation-blocking incident, including once an invalid burn has
+    // quarantined the record's signer.
+    for (const [kept, invalidation] of (
+      ["burn claim", "signed burn", "invalid burn"] as const
+    ).flatMap((kept) =>
+      (["canonical rollback", "manifest rotation"] as const).map(
+        (invalidation) => [kept, invalidation] as const
+      )
+    )) {
+      const name = `${kept} after a ${invalidation}`
+      const { database, initialB, boundaryB } = await twoLaneOrphanedBoundaries(
+        260,
+        261
+      )
+      const claimedB = await claimContestedNonceBurn(
+        database,
+        boundaryB,
+        `0x${"e5".repeat(32)}`
+      )
+      await begin(database.client)
+      assert.equal(
+        await database.store.resolveOrphanedSignerBoundary(
+          boundaryResolution(boundaryB)
+        ),
+        "acknowledged",
+        name
+      )
+      await commit(database.client)
+      if (kept === "signed burn") {
+        const resolved = (await database.store.get(initialB.recordID))!
+        const rawTransaction = await SECONDARY_WALLET.signTransaction({
+          type: 2,
+          chainId: CHAIN_ID,
+          to: SECONDARY_WALLET.address,
+          data: "0x",
+          value: 0,
+          nonce: boundaryB.reservedNonce!.nonce,
+          gasLimit: 21_000,
+          maxFeePerGas: 200,
+          maxPriorityFeePerGas: 20,
+        })
+        const parsed = utils.parseTransaction(rawTransaction)
+        await begin(database.client)
+        assert.equal(
+          await database.store.compareAndSwap(
+            resolved.recordID,
+            resolved.version,
+            {
+              ...resolved,
+              version: resolved.version + 1,
+              updatedAtUnixMs: 10_500,
+              contestedNonceBurnClaim: undefined,
+              contestedNonceBurn: {
+                transactionHash: parsed.hash!,
+                rawTransaction,
+                nonce: parsed.nonce,
+                sender: SECONDARY_WALLET.address,
+                maxFeePerGas: parsed.maxFeePerGas!.toString(),
+                maxPriorityFeePerGas: parsed.maxPriorityFeePerGas!.toString(),
+                signerInvocationID:
+                  claimedB.contestedNonceBurnClaim!.signerInvocationID,
+                signedAtUnixMs: 10_500,
+              },
+            }
+          ),
+          true,
+          name
+        )
+        await commit(database.client)
+      }
+      // An invalid burn pays the router at the reserved nonce. Once captured,
+      // its bytes are journaled under the lane quarantine they earn, which the
+      // quarantined record then names.
+      const invalidBurn = await SECONDARY_WALLET.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: ROUTER_ADDRESS,
+        data: "0x",
+        value: 0,
+        nonce: boundaryB.reservedNonce!.nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      if (kept === "invalid burn") {
+        const captured = await createManagedStore(
+          database.client,
+          eligibilitySnapshotFor(initialB)
+        ).captureEscapedSignedArtifact(
+          initialB.recordID,
+          initialB.canonicalProvenance.provenanceFingerprint,
+          invalidBurnArtifact(
+            claimedB,
+            invalidBurn,
+            claimedB.contestedNonceBurnClaim!.signerInvocationID
+          ),
+          appendSignerQuarantine(
+            undefined,
+            boundaryB.reservedNonce!,
+            10_100,
+            "Contested nonce burn signer returned an invalid burn",
+            "malformed-signed-envelope"
+          )[0]
+        )
+        assert.equal(captured.status, "quarantined", name)
+      }
+
+      if (invalidation === "canonical rollback") {
+        await begin(database.client)
+        await database.store.invalidateCanonicalProvenance(
+          invalidationEvidence(initialB)
+        )
+        await commit(database.client)
+      } else {
+        await rotateActivationManifest(database, `0x${"f7".repeat(32)}`)
+      }
+      assert.deepEqual(
+        await invalidatedBurnRecord(database, initialB.recordID),
+        {
+          status: "provenance-invalidated-awaiting-reconciliation",
+          burnInvocationID:
+            claimedB.contestedNonceBurnClaim!.signerInvocationID,
+          incidents: [
+            { kind: "signer-boundary-active", blocking: true, open: true },
+          ],
+        },
+        name
+      )
+      if (kept === "invalid burn") {
+        // The burn's receipt and its lane's quarantine outlive the
+        // invalidation.
+        assert.deepEqual(
+          await signerResponses(database.client, invalidBurn),
+          [
+            {
+              invocation: claimedB
+                .contestedNonceBurnClaim!.signerInvocationID.slice(2)
+                .toLowerCase(),
+              record: initialB.recordID.slice(2),
+              burn: true,
+              lane: "lane-b",
+              reason: "malformed-signed-envelope",
+            },
+          ],
+          name
+        )
+        await begin(database.client)
+        assert.equal(
+          await database.store.isSignerQuarantined(CHAIN_ID, "signer-b"),
+          true,
+          name
+        )
+        await commit(database.client)
+      }
+      await database.client.end()
+    }
+  }
+)
+
+postgresTest(
+  "converges overlapping captures of one envelope from two lanes' burn signers",
+  async () => {
+    for (const serializable of [false, true]) {
+      const name = serializable ? "serializable" : "read committed"
+      const { database, initialA, initialB } = await twoLaneOrphanedBoundaries(
+        258,
+        259
+      )
+      const secondClient = await openSchemaClient(database.schema)
+      const observer = await openSchemaClient(database.schema)
+      // A sender no lane is configured for is the wrong sender for both lanes,
+      // so each lane journals the bytes as an escaped envelope, and neither
+      // capture touches the other lane's rows before it reaches the journal.
+      const outsider = new Wallet(`0x${"13".repeat(32)}`)
+      const actualNonce = 9
+      const envelope = await outsider.signTransaction({
+        type: 2,
+        chainId: CHAIN_ID,
+        to: outsider.address,
+        data: "0x",
+        value: 0,
+        nonce: actualNonce,
+        gasLimit: 21_000,
+        maxFeePerGas: 200,
+        maxPriorityFeePerGas: 20,
+      })
+      // Lane A's capture holds its transaction open until lane B's capture of
+      // the same bytes is waiting on it.
+      let holdNextCommit = false
+      let releaseA!: () => void
+      const releasedA = new Promise<void>((resolve) => {
+        releaseA = resolve
+      })
+      let heldA!: () => void
+      const aHeld = new Promise<void>((resolve) => {
+        heldA = resolve
+      })
+      const storeA = createManagedStore(
+        database.client,
+        eligibilitySnapshotFor(initialA),
+        undefined,
+        {
+          serializable,
+          beforeCommit: async () => {
+            if (!holdNextCommit) return
+            holdNextCommit = false
+            heldA()
+            await releasedA
+          },
+        }
+      )
+      const storeB = createManagedStore(
+        secondClient,
+        eligibilitySnapshotFor(initialB),
+        undefined,
+        { serializable }
+      )
+      let calledB!: () => void
+      const bCalled = new Promise<void>((resolve) => {
+        calledB = resolve
+      })
+      const signerA = burnSigner(
+        LANE_ID,
+        SIGNER_IDENTITY,
+        WALLET.address,
+        async () => {
+          holdNextCommit = true
+          return envelope
+        }
+      )
+      const signerB = burnSigner(
+        "lane-b",
+        "signer-b",
+        SECONDARY_WALLET.address,
+        async () => {
+          calledB()
+          await aHeld
+          return envelope
+        }
+      )
+      const finishedEarly = (lane: string) => () => {
+        throw new Error(
+          `${lane}'s burn finished before the captures overlapped`
+        )
+      }
+      // Lane B's burn is claimed and its signer called before lane A's burn
+      // starts, so only the two captures overlap.
+      const burnB = assert.rejects(
+        burnDispatcher(storeB, [signerB]).burnContestedNonce(initialB.recordID),
+        /does not spend exactly its reserved nonce on nothing/,
+        name
+      )
+      await Promise.race([bCalled, burnB.then(finishedEarly("Lane B"))])
+      const burnA = assert.rejects(
+        burnDispatcher(storeA, [signerA]).burnContestedNonce(initialA.recordID),
+        /does not spend exactly its reserved nonce on nothing/,
+        name
+      )
+      await Promise.race([aHeld, burnA.then(finishedEarly("Lane A"))])
+      let overlapped = false
+      for (let poll = 0; poll < 250 && !overlapped; poll++) {
+        const waiting = await observer.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND wait_event_type = 'Lock'`
+        )
+        overlapped = waiting.rows[0].count > 0
+        if (!overlapped) await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      releaseA()
+      await Promise.all([burnA, burnB])
+      assert.equal(overlapped, true, name)
+
+      // One envelope and one guard on its actual nonce; each burn invocation
+      // records that it returned the envelope, under its own lane's
+      // quarantine, and each signer was asked once.
+      const escaped = await database.client.query(
+        `SELECT encode(record_id, 'hex') AS record
+           FROM p2tr_signature_fraud_challenge_escaped_envelope`
+      )
+      assert.deepEqual(
+        escaped.rows,
+        [{ record: initialA.recordID.slice(2) }],
+        name
+      )
+      const guards = await database.client.query<{ count: string }>(
+        `SELECT count(*)::text AS count
+           FROM p2tr_signature_fraud_challenge_nonce_guard
+          WHERE sender = decode($1, 'hex')
+            AND transaction_nonce = $2`,
+        [outsider.address.slice(2), actualNonce]
+      )
+      assert.equal(guards.rows[0].count, "1", name)
+      assert.deepEqual(
+        (await signerResponses(database.client, envelope)).map(
+          ({ lane, reason, burn }) => ({ lane, reason, burn })
+        ),
+        [
+          { lane: "lane-a", reason: "wrong-sender", burn: true },
+          { lane: "lane-b", reason: "wrong-sender", burn: true },
+        ],
+        name
+      )
+      assert.equal(signerA.calls, 1, name)
+      assert.equal(signerB.calls, 1, name)
+      await secondClient.end()
+      await observer.end()
       await database.client.end()
     }
   }
@@ -7005,6 +13490,112 @@ postgresTest(
          FROM p2tr_signature_fraud_challenge_signer_boundary_resolution`
     )
     assert.deepEqual(versions.rows, [{ resolution_evidence_version: 5 }])
+    await currentDatabase.client.end()
+  }
+)
+
+postgresTest(
+  "replays grandfathered v4 never-invoked evidence whose tombstone names the boundary tuple",
+  async () => {
+    const database = await createTestDatabase(
+      1_024,
+      CHAIN_ID,
+      signerConfiguration(),
+      4
+    )
+    const { boundary } = await orphanedSignerBoundary(database, 223)
+    // Version 4 accepted a provider tombstone only when it named the
+    // deterministic boundary tuple, not the request-binding ID that the signer
+    // is handed and that every version 5 tombstone must name.
+    const tupleInvocationID = computeP2TRSignatureFraudLegacySignerInvocationID(
+      {
+        recordID: boundary.recordID,
+        boundaryStartedAtUnixMs:
+          boundary.activeSignerInvocationStartedAtUnixMs!,
+        preparationAttempts: boundary.preparationAttempts,
+        nonceReservationID:
+          boundary.reservedNonce!.reservationID.toPrefixedString(),
+        stage: "prepare",
+      }
+    )
+    assert.notEqual(tupleInvocationID, boundary.activeSignerInvocationID)
+    // A version 4 caller also repeated the request-binding ID inside its
+    // tombstone. The receipt no longer carries that copy, but an exact retry of
+    // the original request must still be recognized.
+    const legacyTombstone = {
+      signerInvocationID: boundary.activeSignerInvocationID!,
+      invocationID: tupleInvocationID,
+      receipt: BOUNDARY_TOMBSTONE_RECEIPT,
+      tombstonedAtUnixMs: 1_900,
+      receiptDigest: BOUNDARY_TOMBSTONE_RECEIPT_DIGEST,
+    }
+    const legacyResolution = legacyV4BoundaryResolution(boundary, {
+      providerTombstone: legacyTombstone,
+    })
+
+    await begin(database.client)
+    await insertLegacyV4BoundaryResolution(database, legacyResolution)
+    await commit(database.client)
+    await database.client.query(
+      await readFile(
+        new URL(
+          "../migrations/017_p2tr_signer_boundary_nonce_finality.sql",
+          import.meta.url
+        ),
+        "utf8"
+      )
+    )
+
+    // A lost-response retry of that exact evidence must stay idempotent.
+    await begin(database.client)
+    assert.equal(
+      await database.store.resolveOrphanedSignerBoundary(legacyResolution),
+      "acknowledged"
+    )
+    await commit(database.client)
+
+    // The copy inside the tombstone is part of that exact evidence, so a
+    // retry that changes or drops it conflicts even under the original digest.
+    const { signerInvocationID: _repeatedInvocationID, ...withoutCopy } =
+      legacyTombstone
+    for (const providerTombstone of [
+      { ...legacyTombstone, signerInvocationID: `0x${"e4".repeat(32)}` },
+      withoutCopy,
+    ]) {
+      await begin(database.client)
+      await assert.rejects(
+        database.store.resolveOrphanedSignerBoundary({
+          ...legacyResolution,
+          providerTombstone,
+        }),
+        /Independent signer-boundary resolution conflicts/
+      )
+      await database.client.query("ROLLBACK")
+    }
+    await database.client.end()
+
+    // A version 5 resolution carries exactly the provider's four receipt
+    // fields, and its tombstone names the invocation the provider was handed.
+    const currentDatabase = await createTestDatabase()
+    const { boundary: currentBoundary } = await orphanedSignerBoundary(
+      currentDatabase,
+      228
+    )
+    const currentResolution = boundaryResolution(currentBoundary)
+    assert.deepEqual(Object.keys(currentResolution.providerTombstone!).sort(), [
+      "invocationID",
+      "receipt",
+      "receiptDigest",
+      "tombstonedAtUnixMs",
+    ])
+    await begin(currentDatabase.client)
+    assert.equal(
+      await currentDatabase.store.resolveOrphanedSignerBoundary(
+        currentResolution
+      ),
+      "acknowledged"
+    )
+    await commit(currentDatabase.client)
     await currentDatabase.client.end()
   }
 )
@@ -7405,6 +13996,30 @@ postgresTest(
     await assert.rejects(
       rawInsert(boundaryResolution(boundary, { stage: "replacement" })),
       /does not name the durable signer stage/
+    )
+    // A provider tombstones the request-binding ID it was handed, so new
+    // evidence naming the deterministic boundary tuple is refused even with a
+    // digest computed for it.
+    await assert.rejects(
+      rawInsert(
+        boundaryResolution(boundary, {
+          providerTombstone: {
+            invocationID: computeP2TRSignatureFraudLegacySignerInvocationID({
+              recordID: boundary.recordID,
+              boundaryStartedAtUnixMs:
+                boundary.activeSignerInvocationStartedAtUnixMs!,
+              preparationAttempts: boundary.preparationAttempts,
+              nonceReservationID:
+                boundary.reservedNonce!.reservationID.toPrefixedString(),
+              stage: "prepare",
+            }),
+            receipt: BOUNDARY_TOMBSTONE_RECEIPT,
+            tombstonedAtUnixMs: 1_900,
+            receiptDigest: BOUNDARY_TOMBSTONE_RECEIPT_DIGEST,
+          },
+        })
+      ),
+      /tombstone does not name the provider invocation/
     )
 
     // Historical proof that a signer invocation began, written directly so the
@@ -8148,7 +14763,6 @@ const orphanedBoundaryParityScenarios: OrphanedBoundaryScenario[] = [
     resolutions: [
       {
         providerTombstone: {
-          signerInvocationID: `0x${"f1".repeat(32)}`,
           invocationID: `0x${"f2".repeat(32)}`,
           receipt: BOUNDARY_TOMBSTONE_RECEIPT,
           receiptDigest: BOUNDARY_TOMBSTONE_RECEIPT_DIGEST,
@@ -8157,7 +14771,28 @@ const orphanedBoundaryParityScenarios: OrphanedBoundaryScenario[] = [
       },
     ],
     expected: [
-      "error:Orphaned signer boundary tombstone does not authenticate the exact invocation and receipt",
+      "error:Independent signer-boundary provider tombstone does not bind the exact invocation window",
+    ],
+    expectedAlertCodes: [],
+  },
+  {
+    // The receipt digest is SHA-256 of the exact receipt bytes; a digest under
+    // any other hash does not authenticate the receipt it accompanies.
+    name: "refuses a tombstone whose receipt digest is not its SHA-256",
+    seed: 246,
+    boundary: orphanedBoundaryOnly,
+    resolutions: [
+      {
+        providerTombstone: {
+          invocationID: boundaryInvocationID(1_300),
+          receipt: BOUNDARY_TOMBSTONE_RECEIPT,
+          receiptDigest: utils.keccak256(BOUNDARY_TOMBSTONE_RECEIPT),
+          tombstonedAtUnixMs: 1_900,
+        },
+      },
+    ],
+    expected: [
+      "error:Orphaned signer boundary tombstone does not authenticate its exact receipt",
     ],
     expectedAlertCodes: [],
   },
