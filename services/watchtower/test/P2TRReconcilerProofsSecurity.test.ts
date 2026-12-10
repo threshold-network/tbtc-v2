@@ -41,6 +41,14 @@ import {
   type P2TRSignedReconcilerCandidateAttestation,
   type P2TRVerifiedReconcilerCandidateAttestation,
 } from "../src/P2TRReconcilerAttestation.js"
+import {
+  P2TRSignatureFraudVerifiedIrreversibleBoundaryAuthorizer,
+  type P2TRSignatureFraudVerifiedBoundaryEvidence,
+} from "../src/P2TRSignatureFraudIrreversibleBoundaryAuthorization.js"
+import type {
+  P2TRSignatureFraudIrreversibleBoundaryAuthorization,
+  P2TRSignatureFraudIrreversibleBoundaryBinding,
+} from "../src/P2TRSignatureFraudChallengeOutbox.js"
 
 const NOW = 1_800_000_000_000
 const hex32 = (digit: string): string => digit.repeat(64)
@@ -85,7 +93,15 @@ type ProofFixture = {
   decoded: P2TRDecodedReconcilerExport
 }
 
-function makeProofFixture(): ProofFixture {
+function makeProofFixture(
+  options: {
+    requestBinding?: Partial<
+      P2TRReconcilerCandidateAttestationChallenge["requestBinding"]
+    >
+    exportFence?: number
+    provenanceFingerprint?: string
+  } = {}
+): ProofFixture {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
   const signerPublicKeySpki = publicKey
     .export({ format: "der", type: "spki" })
@@ -132,7 +148,7 @@ function makeProofFixture(): ProofFixture {
   const candidate = {
     identity,
     inputProvenance,
-    provenanceFingerprint: hex32("c"),
+    provenanceFingerprint: options.provenanceFingerprint ?? hex32("c"),
   }
   const requestBinding = {
     recordID: hex32("d"),
@@ -143,9 +159,23 @@ function makeProofFixture(): ProofFixture {
     transactionNonce: 19,
     stage: "prepare" as const,
     attempt: 2,
+    provenanceFingerprint: options.provenanceFingerprint ?? hex32("c"),
+    activationManifestHash: hex32("1"),
+    laneID: "lane-a",
+    signerIdentity: "signer-a",
+    intentID: hex32("4"),
+    routerAddress: `0x${"56".repeat(20)}`,
+    intentValueWei: "1000000000000000000",
+    challengeValueWei: "1000000000000000000",
+    maxGasLimit: "500000",
+    maxFeePerGas: "40000000000",
+    maxPriorityFeePerGas: "2000000000",
+    maxTotalFeeWei: "20000000000000000",
+    ...options.requestBinding,
   }
+  const exportFence = options.exportFence ?? 7
   const challenge: P2TRReconcilerCandidateAttestationChallenge = {
-    schema: "tbtc-p2tr-reconciler-complete-candidate-challenge/v2",
+    schema: "tbtc-p2tr-reconciler-complete-candidate-challenge/v4",
     requestNonce: hex32("f"),
     manifestHash: hex32("1"),
     requestBinding,
@@ -189,7 +219,7 @@ function makeProofFixture(): ProofFixture {
     allocators: {
       nextCandidateProvenanceGeneration: 8,
       nextInvalidationID: 3,
-      nextExportFence: 8,
+      nextExportFence: exportFence + 1,
     },
     bitcoin: {
       checkpoint: { height: 839_900, hash: hex32("6") },
@@ -270,7 +300,7 @@ function makeProofFixture(): ProofFixture {
     schema: "tbtc-p2tr-readiness-export-handle/v1",
     requestNonce: challenge.requestNonce,
     requestDigest: computeP2TRReconcilerChallengeRequestDigest(challenge),
-    exportFence: 7,
+    exportFence,
     snapshotRoot: snapshot.root,
     snapshotSemanticRoot: snapshot.semanticRoot,
     snapshotGeneration: snapshot.generation,
@@ -287,7 +317,7 @@ function makeProofFixture(): ProofFixture {
     attestationKeyHash,
   }
   const payload: P2TRReconcilerCandidateAttestationPayload = {
-    schema: "tbtc-p2tr-reconciler-complete-candidate-attestation/v2",
+    schema: "tbtc-p2tr-reconciler-complete-candidate-attestation/v4",
     requestNonce: challenge.requestNonce,
     manifestHash: challenge.manifestHash,
     requestBinding,
@@ -301,7 +331,7 @@ function makeProofFixture(): ProofFixture {
   const policy: P2TRReconcilerCandidateAttestationVerificationPolicy = {
     expectedSource: source,
     trustedSignerKeyHash: attestationKeyHash,
-    minimumExportFenceExclusive: 6,
+    minimumExportFenceExclusive: exportFence - 1,
     maximumLifetimeMs: 20_000,
     maximumClockSkewMs: 250,
     maximumExportBytes: stream.length,
@@ -452,6 +482,79 @@ function makeLiveProvider(
       return mutate ? mutate(receipt) : receipt
     },
   }
+}
+
+async function makeVerifiedBoundaryEvidence(
+  fixture: ProofFixture
+): Promise<P2TRSignatureFraudVerifiedBoundaryEvidence> {
+  const reconcilerAttestation = await verifyFixture(fixture)
+  const source = makeLiveSource()
+  const liveCoreEvidence = await verifyP2TRLiveCoreCandidateEvidence(
+    makeLiveProvider(reconcilerAttestation, source),
+    reconcilerAttestation,
+    fixture.challenge.bridgeDomain,
+    {
+      expectedSource: source,
+      minimumConfirmations: 6,
+      maximumReceiptLifetimeMs: 10_000,
+      maximumClockSkewMs: 250,
+      nowUnixMs: () => NOW,
+    }
+  )
+  return {
+    reconcilerAttestation,
+    liveCoreEvidence,
+    minimumExportFenceExclusive:
+      reconcilerAttestation.payload.export.exportFence - 1,
+  }
+}
+
+function irreversibleBinding(
+  fixture: ProofFixture,
+  preparedTransactionHash?: string,
+  replacedTransactionHash?: string
+): P2TRSignatureFraudIrreversibleBoundaryBinding {
+  const request = fixture.challenge.requestBinding
+  return {
+    recordID: request.recordID,
+    generation: request.recordGeneration,
+    recordVersion: request.recordVersion,
+    reservationID: request.reservationID,
+    sender: request.sender,
+    transactionNonce: request.transactionNonce,
+    stage: request.stage,
+    attempt: request.attempt,
+    provenanceFingerprint: request.provenanceFingerprint,
+    activationManifestHash: request.activationManifestHash,
+    laneID: request.laneID,
+    signerIdentity: request.signerIdentity,
+    intentID: request.intentID,
+    routerAddress: request.routerAddress,
+    intentValueWei: request.intentValueWei,
+    challengeValueWei: request.challengeValueWei,
+    maxGasLimit: request.maxGasLimit,
+    maxFeePerGas: request.maxFeePerGas,
+    maxPriorityFeePerGas: request.maxPriorityFeePerGas,
+    maxTotalFeeWei: request.maxTotalFeeWei,
+    replacedTransactionHash:
+      replacedTransactionHash ?? request.replacedTransactionHash,
+    preparedTransactionHash:
+      preparedTransactionHash ?? request.preparedTransactionHash,
+  }
+}
+
+function boundaryAuthorizer(
+  evidence: P2TRSignatureFraudVerifiedBoundaryEvidence,
+  now: () => number = () => NOW
+): P2TRSignatureFraudVerifiedIrreversibleBoundaryAuthorizer {
+  return new P2TRSignatureFraudVerifiedIrreversibleBoundaryAuthorizer(
+    {
+      async acquireVerifiedP2TRSignatureFraudBoundaryEvidence() {
+        return evidence
+      },
+    },
+    now
+  )
 }
 
 describe("signed COMPLETE-v2 reconciler proofs", () => {
@@ -840,5 +943,360 @@ describe("independent live-Core candidate proof", () => {
         label
       )
     }
+  })
+})
+
+describe("irreversible outbox boundary authorization", () => {
+  it("accepts generation zero in the exact reconciler request binding", async () => {
+    const fixture = makeProofFixture({
+      requestBinding: { recordGeneration: 0 },
+    })
+    assert.equal(fixture.challenge.requestBinding.recordGeneration, 0)
+    await verifyFixture(fixture)
+  })
+
+  it("mints and synchronously consumes one exact process-local capability", async () => {
+    const fixture = makeProofFixture()
+    const evidence = await makeVerifiedBoundaryEvidence(fixture)
+    const authorizer = boundaryAuthorizer(evidence)
+    const binding = irreversibleBinding(fixture)
+    const authorization =
+      await authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(binding)
+    authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      authorization,
+      binding,
+      NOW
+    )
+    assert.throws(
+      () =>
+        authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+          authorization,
+          binding,
+          NOW
+        ),
+      /forged, copied, or replayed/
+    )
+  })
+
+  it("rejects a cached attestation that does not echo the boundary nonce", async () => {
+    const fixture = makeProofFixture()
+    const staleFixture = makeProofFixture({
+      requestBinding: { recordVersion: 3 },
+    })
+    const evidence = await makeVerifiedBoundaryEvidence(staleFixture)
+    const binding = irreversibleBinding(fixture)
+    const authorizer =
+      new P2TRSignatureFraudVerifiedIrreversibleBoundaryAuthorizer(
+        {
+          async acquireVerifiedP2TRSignatureFraudBoundaryEvidence() {
+            return evidence
+          },
+        },
+        () => NOW
+      )
+
+    await assert.rejects(
+      authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(binding),
+      /stale or for another attempt/
+    )
+  })
+
+  it("rejects forged, wrong-stage, wrong-attempt, and stale capabilities", async () => {
+    const fixture = makeProofFixture()
+    const evidence = await makeVerifiedBoundaryEvidence(fixture)
+    const binding = irreversibleBinding(fixture)
+
+    const forgedAuthorizer = boundaryAuthorizer(evidence)
+    assert.throws(
+      () =>
+        forgedAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+          {} as P2TRSignatureFraudIrreversibleBoundaryAuthorization,
+          binding,
+          NOW
+        ),
+      /forged, copied, or replayed/
+    )
+
+    for (const changed of [
+      // Stage-consistent on its own terms, so it reaches the binding
+      // comparison rather than tripping the stage invariant first.
+      {
+        ...binding,
+        stage: "replacement" as const,
+        replacedTransactionHash: hex32("9"),
+      },
+      { ...binding, attempt: binding.attempt + 1 },
+    ]) {
+      const authorizer = boundaryAuthorizer(evidence)
+      const authorization =
+        await authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+          binding
+        )
+      assert.throws(
+        () =>
+          authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+            authorization,
+            changed,
+            NOW
+          ),
+        /another durable attempt/
+      )
+    }
+
+    const staleAuthorizer = boundaryAuthorizer(evidence)
+    const stale =
+      await staleAuthorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        binding
+      )
+    assert.throws(
+      () =>
+        staleAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+          stale,
+          binding,
+          NOW + 6_000
+        ),
+      /stale|another attempt/
+    )
+  })
+
+  it("binds provenance, activation manifest, and exact broadcast bytes", async () => {
+    const preparedTransactionHash = hex32("9")
+    const fixture = makeProofFixture({
+      requestBinding: {
+        stage: "broadcast",
+        preparedTransactionHash,
+      },
+    })
+    const evidence = await makeVerifiedBoundaryEvidence(fixture)
+    const binding = irreversibleBinding(fixture)
+    const exactAuthorizer = boundaryAuthorizer(evidence)
+    const exact =
+      await exactAuthorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        binding
+      )
+    exactAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      exact,
+      binding,
+      NOW
+    )
+
+    for (const changed of [
+      { ...binding, provenanceFingerprint: hex32("8") },
+      { ...binding, activationManifestHash: hex32("7") },
+      { ...binding, preparedTransactionHash: hex32("6") },
+    ]) {
+      await assert.rejects(
+        boundaryAuthorizer(
+          evidence
+        ).authorizeP2TRSignatureFraudIrreversibleBoundary(changed),
+        /another durable outbox boundary|another attempt/
+      )
+    }
+    await assert.rejects(
+      boundaryAuthorizer(
+        evidence
+      ).authorizeP2TRSignatureFraudIrreversibleBoundary({
+        ...binding,
+        preparedTransactionHash: undefined,
+      }),
+      /Signer authorizations require an exact request digest|Only a broadcast authorization may name prepared transaction bytes|broadcast authorizations require exact prepared bytes/
+    )
+  })
+
+  it("covers every bound field in the request-binding digest itself", () => {
+    // The authorizer has a second, independent defence — a JSON.stringify
+    // comparison of the whole binding — so an authorization-level test cannot
+    // distinguish "in the digest" from "caught by that comparison". This
+    // asserts digest coverage directly: it is the digest a remote reconciler
+    // signs, and the only thing that travels between trust domains.
+    const base = makeProofFixture().challenge.requestBinding
+    const digest = computeP2TRReconcilerRequestBindingDigest(base)
+    const mutations: Partial<typeof base>[] = [
+      { laneID: "lane-b" },
+      { signerIdentity: "signer-b" },
+      { intentID: hex32("7") },
+      { routerAddress: `0x${"78".repeat(20)}` },
+      { intentValueWei: "2000000000000000000" },
+      { challengeValueWei: "2000000000000000000" },
+      { maxGasLimit: "600000" },
+      { maxFeePerGas: "50000000000" },
+      { maxPriorityFeePerGas: "3000000000" },
+      { maxTotalFeeWei: "30000000000000000" },
+    ]
+    for (const mutation of mutations) {
+      const [field] = Object.keys(mutation)
+      assert.notEqual(
+        computeP2TRReconcilerRequestBindingDigest({ ...base, ...mutation }),
+        digest,
+        `${field} is absent from the request-binding digest`
+      )
+    }
+
+    // The replacement hash is bound on the stage that carries it.
+    const replacement = {
+      ...base,
+      stage: "replacement" as const,
+      replacedTransactionHash: hex32("9"),
+    }
+    assert.notEqual(
+      computeP2TRReconcilerRequestBindingDigest({
+        ...replacement,
+        replacedTransactionHash: hex32("8"),
+      }),
+      computeP2TRReconcilerRequestBindingDigest(replacement),
+      "replacedTransactionHash is absent from the request-binding digest"
+    )
+  })
+
+  it("binds the lane, the intent, and the exact fee envelope", async () => {
+    const fixture = makeProofFixture()
+    const evidence = await makeVerifiedBoundaryEvidence(fixture)
+    const binding = irreversibleBinding(fixture)
+
+    const exactAuthorizer = boundaryAuthorizer(evidence)
+    const exact =
+      await exactAuthorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        binding
+      )
+    exactAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      exact,
+      binding,
+      NOW
+    )
+
+    // Each of these names something the signer is actually handed. Changing any
+    // one of them must stop matching evidence attested for the original
+    // request — otherwise the field is carried but not authenticated.
+    const mutations: Partial<P2TRSignatureFraudIrreversibleBoundaryBinding>[] =
+      [
+        { laneID: "lane-b" },
+        { signerIdentity: "signer-b" },
+        { intentID: hex32("7") },
+        { routerAddress: `0x${"78".repeat(20)}` },
+        { intentValueWei: "2000000000000000000" },
+        { challengeValueWei: "2000000000000000000" },
+        { maxGasLimit: "600000" },
+        { maxFeePerGas: "50000000000" },
+        { maxPriorityFeePerGas: "3000000000" },
+        { maxTotalFeeWei: "30000000000000000" },
+      ]
+    for (const mutation of mutations) {
+      const [field] = Object.keys(mutation)
+      await assert.rejects(
+        boundaryAuthorizer(
+          evidence
+        ).authorizeP2TRSignatureFraudIrreversibleBoundary({
+          ...binding,
+          ...mutation,
+        }),
+        /another durable outbox boundary|another attempt/,
+        `${field} is not bound by the authorized digest`
+      )
+    }
+  })
+
+  it("gives each boundary stage exactly one legal transaction-hash shape", async () => {
+    const replacementFixture = makeProofFixture({
+      requestBinding: {
+        stage: "replacement",
+        replacedTransactionHash: hex32("9"),
+      },
+    })
+    const replacementEvidence = await makeVerifiedBoundaryEvidence(
+      replacementFixture
+    )
+    const replacement = irreversibleBinding(replacementFixture)
+    const replacementAuthorizer = boundaryAuthorizer(replacementEvidence)
+    const authorization =
+      await replacementAuthorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        replacement
+      )
+    replacementAuthorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      authorization,
+      replacement,
+      NOW
+    )
+
+    const prepareFixture = makeProofFixture()
+    const prepareEvidence = await makeVerifiedBoundaryEvidence(prepareFixture)
+    const prepare = irreversibleBinding(prepareFixture)
+
+    for (const [invalid, pattern] of [
+      [
+        { ...prepare, replacedTransactionHash: hex32("9") },
+        /Only a replacement authorization may name the superseded transaction/,
+      ],
+      [
+        { ...prepare, preparedTransactionHash: hex32("9") },
+        /Only a broadcast authorization may name prepared transaction bytes/,
+      ],
+      [
+        { ...replacement, replacedTransactionHash: undefined },
+        /Only a replacement authorization may name the superseded transaction/,
+      ],
+      [
+        { ...replacement, preparedTransactionHash: hex32("6") },
+        /Only a broadcast authorization may name prepared transaction bytes/,
+      ],
+    ] as const) {
+      await assert.rejects(
+        boundaryAuthorizer(
+          invalid.stage === "replacement"
+            ? replacementEvidence
+            : prepareEvidence
+        ).authorizeP2TRSignatureFraudIrreversibleBoundary(
+          invalid as P2TRSignatureFraudIrreversibleBoundaryBinding
+        ),
+        pattern
+      )
+    }
+  })
+
+  it("rejects an older pending capability after a newer export fence", async () => {
+    const firstFixture = makeProofFixture({ exportFence: 7 })
+    const secondFixture = makeProofFixture({
+      exportFence: 8,
+      requestBinding: {
+        recordVersion: 5,
+        stage: "replacement",
+        replacedTransactionHash: hex32("8"),
+        attempt: 3,
+      },
+    })
+    const firstEvidence = await makeVerifiedBoundaryEvidence(firstFixture)
+    const secondEvidence = await makeVerifiedBoundaryEvidence(secondFixture)
+    const authorizer =
+      new P2TRSignatureFraudVerifiedIrreversibleBoundaryAuthorizer(
+        {
+          async acquireVerifiedP2TRSignatureFraudBoundaryEvidence(binding) {
+            return binding.recordVersion === 4 ? firstEvidence : secondEvidence
+          },
+        },
+        () => NOW
+      )
+    const firstBinding = irreversibleBinding(firstFixture)
+    const secondBinding = irreversibleBinding(secondFixture)
+    const first =
+      await authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        firstBinding
+      )
+    const second =
+      await authorizer.authorizeP2TRSignatureFraudIrreversibleBoundary(
+        secondBinding
+      )
+    assert.throws(
+      () =>
+        authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+          first,
+          firstBinding,
+          NOW
+        ),
+      /superseded/
+    )
+    authorizer.assertAndConsumeP2TRSignatureFraudIrreversibleBoundaryAuthorization(
+      second,
+      secondBinding,
+      NOW
+    )
   })
 })

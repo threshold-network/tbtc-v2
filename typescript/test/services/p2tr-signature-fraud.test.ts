@@ -1,9 +1,10 @@
 import fs from "fs"
 import path from "path"
+import { createHash } from "crypto"
 
 import { expect } from "chai"
 import { Transaction } from "bitcoinjs-lib"
-import { BigNumber, BigNumberish, constants, utils } from "ethers"
+import { BigNumber, BigNumberish, constants, utils, Wallet } from "ethers"
 
 import { BitcoinClient, BitcoinRawTx } from "../../src/lib/bitcoin"
 import {
@@ -11,6 +12,7 @@ import {
   computeP2TRKeyPathSighash,
   computeP2TRSignatureFraudBridgeChallengeIdentity,
   computeP2TRSignatureFraudBridgeChallengeKey,
+  computeP2TRSignatureFraudBoundNonceReservationID,
   computeP2TRSignatureFraudDraftChallengeIdentity,
   computeP2TRWalletInputWitnessObservationID,
   createP2TRWatchtowerChallengeRecord,
@@ -30,6 +32,15 @@ import {
   P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
   P2TR_SIGNATURE_FRAUD_BRIDGE_ACTION_SUBMIT,
   P2TR_SIGNATURE_FRAUD_BRIDGE_CHALLENGE_PAYLOAD_ABI_TYPE,
+  P2TR_SIGNATURE_FRAUD_NONCE_RESERVATION_DOMAIN,
+  P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL,
+  P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL_ID,
+  buildP2TRCompleteV2SignatureFraudChallengeEvidence,
+  buildP2TRSignatureFraudSubmissionIntent,
+  computeP2TRCompleteV2SignatureFraudChallengeIdentity,
+  computeP2TRSignatureFraudSubmissionIntentID,
+  encodeP2TRCompleteV2SignatureFraudChallengePayload,
+  encodeP2TRSignatureFraudRouterSubmitCalldata,
   P2TR_SIGHASH_ALL,
   P2TR_SIGHASH_DEFAULT,
   buildP2TRSignatureFraudBridgeChallengePayload,
@@ -62,7 +73,15 @@ import {
   summarizeP2TRWatchtowerChallengeRecords,
   validateP2TRSignatureFraudPayloadBounds,
   validateP2TRInputPrevouts,
+  validateP2TRSignatureFraudBoundNonceReservation,
+  validateP2TRSignatureFraudPreparedChallengeReplacementTransaction,
+  validateP2TRSignatureFraudPreparedEIP1559ChallengeTransaction,
+  validateP2TRSignatureFraudPreparedChallengeTransactionReservation,
+  validateP2TRSignatureFraudPreparedChallengeTransaction,
+  validateP2TRSignatureFraudPreparedNonceBurnTransaction,
+  validateP2TRCompleteV2SignatureFraudSubmissionIntent,
   validateP2TRSignatureFraudWitnessObservationConsistency,
+  recoverP2TRSignatureFraudSignedTransactionEnvelope,
 } from "../../src/services/maintenance/p2tr-signature-fraud"
 import { Hex } from "../../src/lib/utils"
 
@@ -164,6 +183,35 @@ const withInputWitness = (
   return { transactionHex: transaction.toHex() }
 }
 
+const withCompleteVectorWitnesses = (
+  vector: SignatureFraudVector,
+  corpus: SignatureFraudVector[]
+): BitcoinRawTx => {
+  const transaction = Transaction.fromHex(vector.unsignedTransactionHex)
+  for (let inputIndex = 0; inputIndex < transaction.ins.length; inputIndex++) {
+    const companion = corpus.find(
+      (candidate) =>
+        candidate.signedInputIndex === inputIndex &&
+        (candidate.annexHex === undefined || candidate.annexHex.length === 0)
+    )
+    if (companion === undefined) {
+      throw new Error(
+        `Missing COMPLETE_V2 companion vector for input ${inputIndex}`
+      )
+    }
+    transaction.ins[inputIndex].witness = [
+      Buffer.from(companion.witnessSignatureHex, "hex"),
+    ]
+  }
+  transaction.ins[vector.signedInputIndex].witness = [
+    Buffer.from(vector.witnessSignatureHex, "hex"),
+    ...(vector.annexHex === undefined || vector.annexHex.length === 0
+      ? []
+      : [Buffer.from(vector.annexHex, "hex")]),
+  ]
+  return { transactionHex: transaction.toHex() }
+}
+
 const toObservationPrevouts = (vector: SignatureFraudVector) =>
   vector.prevouts.map((prevout) => ({
     txid: prevout.txidHex,
@@ -261,6 +309,54 @@ const bridgeChallengeDomain = {
 
 const completeBridgeChallengeEvidenceAbiType =
   "tuple(bytes32 walletID,bytes32 signingKey,bytes32 bindingTxHash,uint32 bindingOutputIndex,bytes32 sighash,bytes32 nonceX,bytes32 signatureScalar)"
+
+const completeV2ReferenceDomain = {
+  chainID: 1,
+  bridgeAddress: "0x1111111111111111111111111111111111111111",
+}
+
+const abiWord = (value: number): string => value.toString(16).padStart(64, "0")
+
+const strip0x = (value: string): string => value.replace(/^0x/, "")
+
+const expectedCompleteV2Payload = (evidence: {
+  walletID: string
+  signingKey: string
+  bindingTxHash: string
+  bindingOutputIndex: number
+  sighash: string
+  signature: string
+}): string =>
+  `0x${strip0x(evidence.walletID)}${strip0x(evidence.signingKey)}${strip0x(
+    evidence.bindingTxHash
+  )}${abiWord(evidence.bindingOutputIndex)}${strip0x(
+    evidence.sighash
+  )}${strip0x(evidence.signature)}`
+
+const expectedCompleteV2DispatcherCalldata = (payload: string): string =>
+  `0xf1f87d85${abiWord(0)}${abiWord(0x60)}${abiWord(0x160)}${abiWord(
+    224
+  )}${strip0x(payload)}${abiWord(0)}`
+
+const expectedCompleteV2Identity = (identity: {
+  chainID: number
+  bridgeAddress: string
+  walletID: string
+  signingKey: string
+  sighash: string
+}): string =>
+  `0x${createHash("sha256")
+    .update(
+      Buffer.concat([
+        Buffer.from("tbtc-p2tr-signature-fraud-authorization-v3", "utf8"),
+        Buffer.from(abiWord(identity.chainID), "hex"),
+        Buffer.from(strip0x(identity.bridgeAddress), "hex"),
+        Buffer.from(strip0x(identity.walletID), "hex"),
+        Buffer.from(strip0x(identity.signingKey), "hex"),
+        Buffer.from(strip0x(identity.sighash), "hex"),
+      ])
+    )
+    .digest("hex")}`
 
 const createDraftApprovedP2TRWatchtower = (
   store: P2TRWatchtowerChallengeStore,
@@ -1833,6 +1929,1132 @@ describe("P2TR signature-fraud witness parsing", () => {
     expect(rejected.status).to.equal("rejected")
     expect(rejected.submissionAttempts).to.equal(1)
     expect(rejected.lastError).to.equal("bridge rejected")
+  })
+
+  it("matches COMPLETE_V2 Solidity identity, fixed evidence, and dispatcher calldata for every sighash mode", () => {
+    const completeVectors = loadFullSighashVectorCorpus().cases
+    expect(completeVectors).to.have.length(9)
+    for (const vector of completeVectors) {
+      const rawTransaction = withCompleteVectorWitnesses(
+        vector,
+        completeVectors
+      )
+      const prevouts = toObservationPrevouts(vector)
+      const walletObservation = extractP2TRSignatureFraudWitnessObservations(
+        rawTransaction,
+        prevouts,
+        [vector.walletIDHex],
+        undefined,
+        undefined,
+        undefined,
+        completeV2ReferenceDomain
+      ).find(({ inputIndex }) => inputIndex === vector.signedInputIndex)
+      if (walletObservation === undefined) {
+        throw new Error(
+          `Missing COMPLETE_V2 wallet observation for ${vector.id}`
+        )
+      }
+      const walletEvidence = buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+        walletObservation,
+        completeV2ReferenceDomain,
+        {
+          registeredWalletIDs: [vector.walletIDHex],
+          walletInputKeyBindings: [],
+        }
+      )
+      const walletPayload = expectedCompleteV2Payload({
+        walletID: vector.walletIDHex,
+        signingKey: vector.walletIDHex,
+        bindingTxHash: "00".repeat(32),
+        bindingOutputIndex: 0,
+        sighash: vector.expectedBip341SighashHex,
+        signature: vector.bip340SignatureHex,
+      })
+      const walletIdentity = expectedCompleteV2Identity({
+        chainID: completeV2ReferenceDomain.chainID,
+        bridgeAddress: completeV2ReferenceDomain.bridgeAddress,
+        walletID: vector.walletIDHex,
+        signingKey: vector.walletIDHex,
+        sighash: vector.expectedBip341SighashHex,
+      })
+
+      expect(
+        encodeP2TRCompleteV2SignatureFraudChallengePayload(walletEvidence),
+        vector.id
+      ).to.equal(walletPayload)
+      expect(
+        encodeP2TRSignatureFraudRouterSubmitCalldata(walletEvidence),
+        vector.id
+      ).to.equal(expectedCompleteV2DispatcherCalldata(walletPayload))
+      expect(
+        walletEvidence.bridgeChallengeIdentity.toPrefixedString()
+      ).to.equal(walletIdentity)
+      expect(walletEvidence.bridgeChallengeKey.toPrefixedString()).to.equal(
+        walletIdentity
+      )
+      expect(
+        computeP2TRCompleteV2SignatureFraudChallengeIdentity({
+          domainChainID: completeV2ReferenceDomain.chainID,
+          bridgeAddress: completeV2ReferenceDomain.bridgeAddress,
+          walletID: vector.walletIDHex,
+          signingKey: vector.walletIDHex,
+          sighash: vector.expectedBip341SighashHex,
+        }).toPrefixedString()
+      ).to.equal(walletIdentity)
+
+      const signedPrevout = prevouts[vector.signedInputIndex]
+      const signingKey = extractP2TRWalletIDFromScriptPubKey(
+        signedPrevout.scriptPubKey
+      )!
+      const tweakedWalletID = `0x${"aa".repeat(32)}`
+      const [tweakedObservation] = extractP2TRSignatureFraudWitnessObservations(
+        rawTransaction,
+        prevouts,
+        [tweakedWalletID],
+        undefined,
+        undefined,
+        undefined,
+        completeV2ReferenceDomain,
+        [
+          {
+            txid: signedPrevout.txid,
+            vout: signedPrevout.vout,
+            outputKey: signingKey,
+            walletID: tweakedWalletID,
+          },
+        ]
+      )
+      const tweakedEvidence =
+        buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+          tweakedObservation,
+          completeV2ReferenceDomain,
+          {
+            registeredWalletIDs: [tweakedWalletID],
+            walletInputKeyBindings: [
+              {
+                txid: signedPrevout.txid,
+                vout: signedPrevout.vout,
+                outputKey: signingKey,
+                walletID: tweakedWalletID,
+              },
+            ],
+          }
+        )
+      const tweakedPayload = expectedCompleteV2Payload({
+        walletID: tweakedWalletID,
+        signingKey: signingKey.toPrefixedString(),
+        bindingTxHash: Hex.from(signedPrevout.txid).reverse().toString(),
+        bindingOutputIndex: signedPrevout.vout,
+        sighash: vector.expectedBip341SighashHex,
+        signature: vector.bip340SignatureHex,
+      })
+      expect(tweakedEvidence.bindingTxHash.toPrefixedString()).to.equal(
+        utils.hexlify(
+          Transaction.fromHex(rawTransaction.transactionHex).ins[
+            vector.signedInputIndex
+          ].hash
+        )
+      )
+      const tweakedIdentity = expectedCompleteV2Identity({
+        chainID: completeV2ReferenceDomain.chainID,
+        bridgeAddress: completeV2ReferenceDomain.bridgeAddress,
+        walletID: tweakedWalletID,
+        signingKey: signingKey.toPrefixedString(),
+        sighash: vector.expectedBip341SighashHex,
+      })
+      expect(
+        encodeP2TRCompleteV2SignatureFraudChallengePayload(tweakedEvidence),
+        vector.id
+      ).to.equal(tweakedPayload)
+      expect(
+        encodeP2TRSignatureFraudRouterSubmitCalldata(tweakedEvidence),
+        vector.id
+      ).to.equal(expectedCompleteV2DispatcherCalldata(tweakedPayload))
+      expect(
+        tweakedEvidence.bridgeChallengeIdentity.toPrefixedString(),
+        vector.id
+      ).to.equal(tweakedIdentity)
+    }
+  })
+
+  it("rejects legacy BOUNDED_V1 evidence at the COMPLETE_V2 intent boundary", () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      completeV2ReferenceDomain
+    )
+    const evidence = buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+      observation,
+      completeV2ReferenceDomain,
+      { registeredWalletIDs: [vector.walletIDHex], walletInputKeyBindings: [] }
+    )
+    expect(evidence.protocol).to.equal(
+      P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL
+    )
+    expect(evidence.evidenceProtocolID.toPrefixedString()).to.equal(
+      P2TR_SIGNATURE_FRAUD_COMPLETE_V2_PROTOCOL_ID
+    )
+    expectWitnessError(
+      () =>
+        encodeP2TRSignatureFraudRouterSubmitCalldata({
+          ...evidence,
+          protocol: "BOUNDED_V1",
+        } as never),
+      "invalid-watchtower-state"
+    )
+  })
+
+  it("rejects a domainless observation from the COMPLETE_V2 evidence builder", () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex]
+    )
+
+    expect(observation.bridgeChallengeKey).to.equal(undefined)
+    expectWitnessError(
+      () =>
+        buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+          observation,
+          bridgeChallengeDomain,
+          {
+            registeredWalletIDs: [vector.walletIDHex],
+            walletInputKeyBindings: [],
+          }
+        ),
+      "invalid-watchtower-state"
+    )
+  })
+
+  it("builds a domain-bound durable submission intent and authenticates its signed raw transaction", async () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      bridgeChallengeDomain
+    )
+    const routerAddress = "0x2222222222222222222222222222222222222222"
+    const completeEvidence = buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+      observation,
+      bridgeChallengeDomain,
+      {
+        registeredWalletIDs: [vector.walletIDHex],
+        walletInputKeyBindings: [],
+      }
+    )
+    const intent = buildP2TRSignatureFraudSubmissionIntent(completeEvidence, {
+      domainChainID: bridgeChallengeDomain.chainID,
+      chainID: bridgeChallengeDomain.chainID,
+      bridgeAddress: bridgeChallengeDomain.bridgeAddress,
+      routerAddress,
+      challengeDepositAmount: 1234,
+    })
+    expect(() =>
+      validateP2TRCompleteV2SignatureFraudSubmissionIntent(intent)
+    ).not.to.throw()
+    const expectedCalldata =
+      encodeP2TRSignatureFraudRouterSubmitCalldata(completeEvidence)
+
+    expect(intent.observationID.toString()).to.equal(
+      observation.observationID.toString()
+    )
+    expect(intent.bridgeChallengeKey.toString()).to.equal(
+      completeEvidence.bridgeChallengeIdentity.toString()
+    )
+    expect(intent.bridgeChallengeKey.toString()).to.equal(
+      observation.bridgeChallengeKey?.toString()
+    )
+    expect(intent.calldata).to.equal(expectedCalldata)
+    expect(intent.value).to.equal("1234")
+    expect(intent.intentID.toString()).to.equal(
+      computeP2TRSignatureFraudSubmissionIntentID({
+        protocol: intent.protocol,
+        evidenceProtocolID: intent.evidenceProtocolID,
+        observationID: intent.observationID,
+        inputIndex: intent.inputIndex,
+        bridgeChallengeKey: intent.bridgeChallengeKey,
+        walletID: intent.walletID,
+        signingKey: intent.signingKey,
+        bindingTxHash: intent.bindingTxHash,
+        bindingOutputIndex: intent.bindingOutputIndex,
+        bridgeChallengeIdentity: intent.bridgeChallengeIdentity,
+        sighash: intent.sighash,
+        nonceX: intent.nonceX,
+        signatureScalar: intent.signatureScalar,
+        domainChainID: intent.domainChainID,
+        chainID: intent.chainID,
+        bridgeAddress: intent.bridgeAddress,
+        routerAddress: intent.routerAddress,
+        calldata: intent.calldata,
+        value: intent.value,
+      }).toString()
+    )
+    expectWitnessError(
+      () =>
+        validateP2TRCompleteV2SignatureFraudSubmissionIntent({
+          ...intent,
+          observationID: Hex.from(`0x${"ff".repeat(32)}`),
+        }),
+      "invalid-watchtower-state"
+    )
+
+    const wallet = new Wallet(`0x${"42".repeat(32)}`)
+    const signedRawTransaction = await wallet.signTransaction({
+      to: intent.routerAddress,
+      data: intent.calldata,
+      value: BigNumber.from(intent.value),
+      chainId: intent.chainID,
+      nonce: 7,
+      gasLimit: 1_000_000,
+      gasPrice: 2,
+    })
+    const parsed = utils.parseTransaction(signedRawTransaction)
+    const validated = validateP2TRSignatureFraudPreparedChallengeTransaction(
+      intent,
+      {
+        intentID: intent.intentID,
+        rawTransaction: signedRawTransaction,
+        transactionHash: Hex.from(parsed.hash!),
+        sender: wallet.address,
+        nonce: 7,
+      }
+    )
+
+    expect(validated.rawTransaction).to.equal(
+      signedRawTransaction.toLowerCase()
+    )
+    expect(validated.transactionHash.toPrefixedString()).to.equal(parsed.hash)
+    expect(validated.sender).to.equal(wallet.address)
+    expect(validated.nonce).to.equal(7)
+
+    const accessListRawTransaction = await wallet.signTransaction({
+      type: 2,
+      to: intent.routerAddress,
+      data: intent.calldata,
+      value: BigNumber.from(intent.value),
+      chainId: intent.chainID,
+      nonce: 7,
+      gasLimit: 1_000_000,
+      maxFeePerGas: 20,
+      maxPriorityFeePerGas: 2,
+      accessList: [
+        {
+          address: intent.routerAddress,
+          storageKeys: [`0x${"00".repeat(32)}`],
+        },
+      ],
+    })
+    const accessListParsed = utils.parseTransaction(accessListRawTransaction)
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedEIP1559ChallengeTransaction(intent, {
+          intentID: intent.intentID,
+          rawTransaction: accessListRawTransaction,
+          transactionHash: Hex.from(accessListParsed.hash!),
+          sender: wallet.address,
+          nonce: 7,
+        }),
+      "invalid-watchtower-state"
+    )
+  })
+
+  describe("prepared contested-nonce burns", () => {
+    const wallet = new Wallet(`0x${"44".repeat(32)}`)
+    const envelope = {
+      chainID: 11155111,
+      sender: wallet.address,
+      nonce: 17,
+      maxFeePerGas: "100",
+      maxPriorityFeePerGas: "10",
+    }
+    const reservation = {
+      reservationID: Hex.from(`0x${"81".repeat(32)}`),
+      outboxRecordID: Hex.from(`0x${"82".repeat(32)}`),
+      intentID: Hex.from(`0x${"83".repeat(32)}`),
+      generation: 0,
+      reservationEpoch: 1,
+      laneID: "lane-a",
+      signerIdentity: "signer-a",
+      sender: wallet.address,
+      nonce: envelope.nonce,
+      bindingSignature: `0x${"00".repeat(65)}`,
+    }
+    const build = async (overrides: {
+      accessList?: { address: string; storageKeys: string[] }[]
+      maxFeePerGas?: number
+      maxPriorityFeePerGas?: number
+    }) => {
+      const rawTransaction = await wallet.signTransaction({
+        type: 2,
+        to: wallet.address,
+        data: "0x",
+        value: 0,
+        chainId: envelope.chainID,
+        nonce: envelope.nonce,
+        gasLimit: 21_000,
+        maxFeePerGas: overrides.maxFeePerGas ?? 100,
+        maxPriorityFeePerGas: overrides.maxPriorityFeePerGas ?? 10,
+        accessList: overrides.accessList,
+      })
+      const parsed = utils.parseTransaction(rawTransaction)
+      return {
+        rawTransaction,
+        transactionHash: Hex.from(parsed.hash!),
+        sender: wallet.address,
+        nonce: parsed.nonce,
+        gasLimit: parsed.gasLimit.toString(),
+        maxFeePerGas: parsed.maxFeePerGas!.toString(),
+        maxPriorityFeePerGas: parsed.maxPriorityFeePerGas!.toString(),
+      }
+    }
+
+    it("refuses a nonce burn carrying a non-empty access list", async () => {
+      const prepared = await build({
+        accessList: [{ address: wallet.address, storageKeys: [] }],
+      })
+
+      expectWitnessError(
+        () =>
+          validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+            reservation,
+            envelope,
+            prepared
+          ),
+        "invalid-watchtower-state"
+      )
+
+      const clean = validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+        reservation,
+        envelope,
+        await build({})
+      )
+      expect(clean.gasLimit).to.equal("21000")
+    })
+
+    it("requires a nonce burn to use the exact requested fee caps", async () => {
+      for (const prepared of [
+        await build({ maxFeePerGas: 99 }),
+        await build({ maxPriorityFeePerGas: 9 }),
+        await build({ maxFeePerGas: 101 }),
+        await build({ maxPriorityFeePerGas: 11 }),
+      ]) {
+        expectWitnessError(
+          () =>
+            validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+              reservation,
+              envelope,
+              prepared
+            ),
+          "invalid-watchtower-state"
+        )
+      }
+
+      const exact = validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+        reservation,
+        envelope,
+        await build({})
+      )
+      expect(exact.maxFeePerGas).to.equal(envelope.maxFeePerGas)
+      expect(exact.maxPriorityFeePerGas).to.equal(envelope.maxPriorityFeePerGas)
+    })
+
+    it("authenticates nonce-burn bytes before rejecting malformed echo metadata", async () => {
+      const invocation = {
+        invocationID: Hex.from(`0x${"91".repeat(32)}`),
+        requestDigest: Hex.from(`0x${"92".repeat(32)}`),
+      }
+      const malformed = {
+        ...(await build({})),
+        invocation: {
+          invocationID: "not-a-bytes32",
+          requestDigest: "also-not-a-bytes32",
+        },
+      }
+
+      const authenticated =
+        validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+          reservation,
+          envelope,
+          malformed as never
+        )
+      expect(authenticated.rawTransaction).to.equal(
+        malformed.rawTransaction.toLowerCase()
+      )
+      expectWitnessError(
+        () =>
+          validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+            reservation,
+            envelope,
+            malformed as never,
+            invocation
+          ),
+        "invalid-watchtower-state"
+      )
+    })
+
+    it("strips untrusted fields from a valid nonce-burn echo", async () => {
+      const invocation = {
+        invocationID: Hex.from(`0x${"93".repeat(32)}`),
+        requestDigest: Hex.from(`0x${"94".repeat(32)}`),
+      }
+      const authenticated =
+        validateP2TRSignatureFraudPreparedNonceBurnTransaction(
+          reservation,
+          envelope,
+          {
+            ...(await build({})),
+            invocation: {
+              ...invocation,
+              untrustedProviderMetadata: "must-not-be-persisted",
+            },
+          } as never
+        )
+
+      expect(Object.keys(authenticated.invocation!)).to.deep.equal([
+        "invocationID",
+        "requestDigest",
+      ])
+    })
+  })
+
+  // A challenge is one fixed call to a known Router, so an access list buys it
+  // nothing while raising intrinsic gas. Under a fee-policy-capped gas limit a
+  // signer can use one to push the transaction out of gas on-chain, which still
+  // consumes the reserved nonce and submits no challenge.
+  it("refuses a prepared challenge transaction carrying an access list", async () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      bridgeChallengeDomain
+    )
+    const completeEvidence = buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+      observation,
+      bridgeChallengeDomain,
+      {
+        registeredWalletIDs: [vector.walletIDHex],
+        walletInputKeyBindings: [],
+      }
+    )
+    const intent = buildP2TRSignatureFraudSubmissionIntent(completeEvidence, {
+      domainChainID: bridgeChallengeDomain.chainID,
+      chainID: bridgeChallengeDomain.chainID,
+      bridgeAddress: bridgeChallengeDomain.bridgeAddress,
+      routerAddress: "0x2222222222222222222222222222222222222222",
+      challengeDepositAmount: 1234,
+    })
+
+    const wallet = new Wallet(`0x${"42".repeat(32)}`)
+    const build = async (accessList: unknown[]) => {
+      const raw = await wallet.signTransaction({
+        type: 2,
+        to: intent.routerAddress,
+        data: intent.calldata,
+        value: BigNumber.from(intent.value),
+        chainId: intent.chainID,
+        nonce: 7,
+        gasLimit: 1_000_000,
+        maxFeePerGas: 20,
+        maxPriorityFeePerGas: 2,
+        accessList: accessList as never,
+      })
+      return {
+        intentID: intent.intentID,
+        rawTransaction: raw,
+        transactionHash: Hex.from(utils.parseTransaction(raw).hash!),
+        sender: wallet.address,
+        nonce: 7,
+      }
+    }
+
+    const withAccessList = await build([
+      { address: intent.routerAddress, storageKeys: [`0x${"11".repeat(32)}`] },
+    ])
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedEIP1559ChallengeTransaction(
+          intent,
+          withAccessList
+        ),
+      "invalid-watchtower-state"
+    )
+
+    // The same envelope without the access list is accepted, so the rejection
+    // is attributable to the list and nothing else.
+    const clean = validateP2TRSignatureFraudPreparedEIP1559ChallengeTransaction(
+      intent,
+      await build([])
+    )
+    expect(clean.eip1559?.transactionType).to.equal(2)
+  })
+
+  it("accepts only strictly increasing same-nonce EIP-1559 replacements", async () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      bridgeChallengeDomain
+    )
+    const intent = buildP2TRSignatureFraudSubmissionIntent(
+      buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+        observation,
+        bridgeChallengeDomain,
+        {
+          registeredWalletIDs: [vector.walletIDHex],
+          walletInputKeyBindings: [],
+        }
+      ),
+      {
+        domainChainID: bridgeChallengeDomain.chainID,
+        chainID: bridgeChallengeDomain.chainID,
+        bridgeAddress: bridgeChallengeDomain.bridgeAddress,
+        routerAddress: "0x2222222222222222222222222222222222222222",
+        challengeDepositAmount: 1234,
+      }
+    )
+    const wallet = new Wallet(`0x${"42".repeat(32)}`)
+    const sign = async (
+      nonce: number,
+      maxFeePerGas: number,
+      maxPriorityFeePerGas: number
+    ) => {
+      const raw = await wallet.signTransaction({
+        type: 2,
+        to: intent.routerAddress,
+        data: intent.calldata,
+        value: BigNumber.from(intent.value),
+        chainId: intent.chainID,
+        nonce,
+        gasLimit: 1_000_000,
+        maxFeePerGas,
+        maxPriorityFeePerGas,
+      })
+      const parsed = utils.parseTransaction(raw)
+      return {
+        intentID: intent.intentID,
+        rawTransaction: raw,
+        transactionHash: Hex.from(parsed.hash!),
+        sender: wallet.address,
+        nonce,
+      }
+    }
+
+    const previous = await sign(7, 20, 2)
+    const replacement = await sign(7, 40, 4)
+    const validated =
+      validateP2TRSignatureFraudPreparedChallengeReplacementTransaction(
+        intent,
+        previous,
+        replacement,
+        1000
+      )
+    expect(validated.transactionHash.toString()).to.equal(
+      replacement.transactionHash.toString()
+    )
+
+    const unchangedPriorityFee = await sign(7, 40, 2)
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeReplacementTransaction(
+          intent,
+          previous,
+          unchangedPriorityFee,
+          1000
+        ),
+      "invalid-watchtower-state"
+    )
+    const changedNonce = await sign(8, 40, 4)
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeReplacementTransaction(
+          intent,
+          previous,
+          changedNonce,
+          1000
+        ),
+      "invalid-watchtower-state"
+    )
+    const underpricedPercentageBump = await sign(7, 21, 3)
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeReplacementTransaction(
+          intent,
+          previous,
+          underpricedPercentageBump,
+          1000
+        ),
+      "invalid-watchtower-state"
+    )
+  })
+
+  it("recovers the forensic lane and call from a signed EIP-7702 envelope", async () => {
+    const signer = new Wallet(`0x${"42".repeat(32)}`)
+    const authority = new Wallet(`0x${"43".repeat(32)}`)
+    const chainID = 11155111
+    const nonce = 7
+    const destination = "0x2222222222222222222222222222222222222222"
+    const quantity = (value: BigNumberish): string => {
+      const encoded = BigNumber.from(value)
+      return encoded.isZero()
+        ? "0x"
+        : utils.hexlify(utils.stripZeros(utils.arrayify(encoded)))
+    }
+    const authorizationUnsigned = [quantity(chainID), destination, quantity(0)]
+    const authorizationSignature = authority
+      ._signingKey()
+      .signDigest(
+        utils.keccak256(
+          utils.concat(["0x05", utils.RLP.encode(authorizationUnsigned)])
+        )
+      )
+    const authorization = [
+      ...authorizationUnsigned,
+      quantity(authorizationSignature.recoveryParam),
+      utils.hexlify(utils.stripZeros(utils.arrayify(authorizationSignature.r))),
+      utils.hexlify(utils.stripZeros(utils.arrayify(authorizationSignature.s))),
+    ]
+    const unsigned = [
+      quantity(chainID),
+      quantity(nonce),
+      quantity(2),
+      quantity(20),
+      quantity(100_000),
+      destination,
+      quantity(1234),
+      "0x1234",
+      [],
+      [authorization],
+    ]
+    const signature = signer
+      ._signingKey()
+      .signDigest(
+        utils.keccak256(utils.concat(["0x04", utils.RLP.encode(unsigned)]))
+      )
+    const rawTransaction = utils.hexConcat([
+      "0x04",
+      utils.RLP.encode([
+        ...unsigned,
+        quantity(signature.recoveryParam),
+        utils.hexlify(utils.stripZeros(utils.arrayify(signature.r))),
+        utils.hexlify(utils.stripZeros(utils.arrayify(signature.s))),
+      ]),
+    ])
+
+    const recovered =
+      recoverP2TRSignatureFraudSignedTransactionEnvelope(rawTransaction)
+    expect(recovered.rawTransaction).to.equal(rawTransaction.toLowerCase())
+    expect(recovered.transactionHash.toPrefixedString()).to.equal(
+      utils.keccak256(rawTransaction)
+    )
+    expect(recovered.chainID).to.equal(chainID)
+    expect(recovered.sender).to.equal(signer.address)
+    expect(recovered.nonce).to.equal(nonce)
+    expect(recovered.to).to.equal(utils.getAddress(destination))
+    expect(recovered.calldata).to.equal("0x1234")
+    expect(recovered.value).to.equal("1234")
+  })
+
+  it("authenticates nonce reservations against the exact record and signer lane", async () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      bridgeChallengeDomain
+    )
+    const intent = buildP2TRSignatureFraudSubmissionIntent(
+      buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+        observation,
+        bridgeChallengeDomain,
+        {
+          registeredWalletIDs: [vector.walletIDHex],
+          walletInputKeyBindings: [],
+        }
+      ),
+      {
+        domainChainID: bridgeChallengeDomain.chainID,
+        chainID: bridgeChallengeDomain.chainID,
+        bridgeAddress: bridgeChallengeDomain.bridgeAddress,
+        routerAddress: "0x2222222222222222222222222222222222222222",
+        challengeDepositAmount: 1234,
+      }
+    )
+    const signer = new Wallet(`0x${"42".repeat(32)}`)
+    const outboxRecordID = Hex.from(`0x${"71".repeat(32)}`)
+    const generation = 3
+    const reservationEpoch = 4
+    const nonce = 7
+    const lane = {
+      laneID: "lane-a",
+      signerIdentity: "signer-a",
+      transactionSender: signer.address,
+    }
+    const reservationID = computeP2TRSignatureFraudBoundNonceReservationID(
+      intent,
+      outboxRecordID,
+      generation,
+      reservationEpoch,
+      lane,
+      nonce
+    )
+    const bindingSignature = await signer._signTypedData(
+      {
+        name: "tBTC P2TR Fraud Outbox",
+        version: "1",
+        chainId: intent.chainID,
+        verifyingContract: intent.routerAddress,
+      },
+      {
+        NonceReservation: [
+          { name: "domain", type: "string" },
+          { name: "outboxRecordID", type: "bytes32" },
+          { name: "intentID", type: "bytes32" },
+          { name: "generation", type: "uint32" },
+          { name: "reservationEpoch", type: "uint32" },
+          { name: "laneIDHash", type: "bytes32" },
+          { name: "signerIdentityHash", type: "bytes32" },
+          { name: "sender", type: "address" },
+          { name: "nonce", type: "uint256" },
+        ],
+      },
+      {
+        domain: P2TR_SIGNATURE_FRAUD_NONCE_RESERVATION_DOMAIN,
+        outboxRecordID: outboxRecordID.toPrefixedString(),
+        intentID: intent.intentID.toPrefixedString(),
+        generation,
+        reservationEpoch,
+        laneIDHash: utils.id(lane.laneID),
+        signerIdentityHash: utils.id(lane.signerIdentity),
+        sender: signer.address,
+        nonce,
+      }
+    )
+    const reservation = {
+      reservationID,
+      outboxRecordID,
+      intentID: intent.intentID,
+      generation,
+      reservationEpoch,
+      laneID: lane.laneID,
+      signerIdentity: lane.signerIdentity,
+      sender: signer.address,
+      nonce,
+      bindingSignature,
+    }
+    const validatedReservation =
+      validateP2TRSignatureFraudBoundNonceReservation(
+        intent,
+        outboxRecordID,
+        generation,
+        reservationEpoch,
+        lane,
+        reservation
+      )
+    expect(validatedReservation.reservationID.toString()).to.equal(
+      reservationID.toString()
+    )
+    expect(validatedReservation.reservationEpoch).to.equal(reservationEpoch)
+
+    for (const tampered of [
+      { ...reservation, outboxRecordID: Hex.from(`0x${"72".repeat(32)}`) },
+      { ...reservation, generation: generation + 1 },
+      { ...reservation, reservationEpoch: reservationEpoch + 1 },
+      { ...reservation, laneID: "lane-b" },
+      { ...reservation, signerIdentity: "signer-b" },
+      {
+        ...reservation,
+        sender: new Wallet(`0x${"43".repeat(32)}`).address,
+      },
+      { ...reservation, nonce: nonce + 1 },
+      { ...reservation, bindingSignature: `0x${"00".repeat(65)}` },
+    ]) {
+      expectWitnessError(
+        () =>
+          validateP2TRSignatureFraudBoundNonceReservation(
+            intent,
+            outboxRecordID,
+            generation,
+            reservationEpoch,
+            lane,
+            tampered
+          ),
+        "invalid-watchtower-state"
+      )
+    }
+
+    const wrongNonceRaw = await signer.signTransaction({
+      type: 2,
+      to: intent.routerAddress,
+      data: intent.calldata,
+      value: intent.value,
+      chainId: intent.chainID,
+      nonce: nonce + 1,
+      gasLimit: 1_000_000,
+      maxFeePerGas: 20,
+      maxPriorityFeePerGas: 2,
+    })
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeTransactionReservation(
+          intent,
+          reservation,
+          {
+            intentID: intent.intentID,
+            rawTransaction: wrongNonceRaw,
+            transactionHash: Hex.from(utils.keccak256(wrongNonceRaw)),
+            sender: signer.address,
+            nonce: nonce + 1,
+          }
+        ),
+      "invalid-watchtower-state"
+    )
+  })
+
+  it("rejects prepared transactions that do not exactly match the durable intent", async () => {
+    const vector = vectorCorpus.cases[0]
+    const rawTransaction = withInputWitness(
+      vector.unsignedTransactionHex,
+      vector.signedInputIndex,
+      vector.witnessSignatureHex
+    )
+    const [observation] = extractP2TRSignatureFraudWitnessObservations(
+      rawTransaction,
+      toObservationPrevouts(vector),
+      [vector.walletIDHex],
+      undefined,
+      undefined,
+      undefined,
+      bridgeChallengeDomain
+    )
+    const intent = buildP2TRSignatureFraudSubmissionIntent(
+      buildP2TRCompleteV2SignatureFraudChallengeEvidence(
+        observation,
+        bridgeChallengeDomain,
+        {
+          registeredWalletIDs: [vector.walletIDHex],
+          walletInputKeyBindings: [],
+        }
+      ),
+      {
+        domainChainID: bridgeChallengeDomain.chainID,
+        chainID: bridgeChallengeDomain.chainID,
+        bridgeAddress: bridgeChallengeDomain.bridgeAddress,
+        routerAddress: "0x2222222222222222222222222222222222222222",
+        challengeDepositAmount: 1234,
+      }
+    )
+    const wallet = new Wallet(`0x${"43".repeat(32)}`)
+    const wrongRawTransaction = await wallet.signTransaction({
+      to: "0x3333333333333333333333333333333333333333",
+      data: intent.calldata,
+      value: BigNumber.from(intent.value),
+      chainId: intent.chainID,
+      nonce: 9,
+      gasLimit: 1_000_000,
+      gasPrice: 2,
+    })
+    const wrongParsed = utils.parseTransaction(wrongRawTransaction)
+
+    const recoveredUnexpectedEnvelope =
+      recoverP2TRSignatureFraudSignedTransactionEnvelope(wrongRawTransaction)
+    expect(
+      recoveredUnexpectedEnvelope.transactionHash.toPrefixedString()
+    ).to.equal(wrongParsed.hash)
+    expect(recoveredUnexpectedEnvelope.sender).to.equal(wallet.address)
+    expect(recoveredUnexpectedEnvelope.nonce).to.equal(9)
+    expect(recoveredUnexpectedEnvelope.chainID).to.equal(intent.chainID)
+    expect(recoveredUnexpectedEnvelope.to).to.equal(
+      "0x3333333333333333333333333333333333333333"
+    )
+    expect(recoveredUnexpectedEnvelope.calldata).to.equal(intent.calldata)
+    expect(recoveredUnexpectedEnvelope.value).to.equal(intent.value)
+
+    const contractCreationRawTransaction = await wallet.signTransaction({
+      data: "0x6000",
+      value: 0,
+      chainId: intent.chainID,
+      nonce: 10,
+      gasLimit: 1_000_000,
+      gasPrice: 2,
+    })
+    const recoveredContractCreation =
+      recoverP2TRSignatureFraudSignedTransactionEnvelope(
+        contractCreationRawTransaction
+      )
+    expect(recoveredContractCreation.sender).to.equal(wallet.address)
+    expect(recoveredContractCreation.chainID).to.equal(intent.chainID)
+    expect(recoveredContractCreation.nonce).to.equal(10)
+    expect(recoveredContractCreation.to).to.equal(undefined)
+    expect(recoveredContractCreation.calldata).to.equal("0x6000")
+
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeTransaction(intent, {
+          intentID: intent.intentID,
+          rawTransaction: wrongRawTransaction,
+          transactionHash: Hex.from(wrongParsed.hash!),
+          sender: wallet.address,
+          nonce: 9,
+        }),
+      "invalid-watchtower-state"
+    )
+
+    const correctRawTransaction = await wallet.signTransaction({
+      to: intent.routerAddress,
+      data: intent.calldata,
+      value: BigNumber.from(intent.value),
+      chainId: intent.chainID,
+      nonce: 9,
+      gasLimit: 1_000_000,
+      gasPrice: 2,
+    })
+    const correctParsed = utils.parseTransaction(correctRawTransaction)
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeTransaction(intent, {
+          intentID: intent.intentID,
+          rawTransaction: correctRawTransaction,
+          transactionHash: Hex.from(`0x${"11".repeat(32)}`),
+          sender: wallet.address,
+          nonce: 9,
+        }),
+      "invalid-watchtower-state"
+    )
+    expect(correctParsed.hash).to.not.equal(`0x${"11".repeat(32)}`)
+
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeTransaction(
+          { ...intent, value: "1235" },
+          {
+            intentID: intent.intentID,
+            rawTransaction: correctRawTransaction,
+            transactionHash: Hex.from(correctParsed.hash!),
+            sender: wallet.address,
+            nonce: 9,
+          }
+        ),
+      "invalid-watchtower-state"
+    )
+
+    const malformedEcho = {
+      invocationID: "not-a-bytes32",
+      requestDigest: "also-not-a-bytes32",
+    } as unknown as {
+      invocationID: Hex
+      requestDigest: Hex
+    }
+    const expectedInvocation = {
+      invocationID: Hex.from(`0x${"91".repeat(32)}`),
+      requestDigest: Hex.from(`0x${"92".repeat(32)}`),
+    }
+    const malformedEchoCandidate = {
+      intentID: intent.intentID,
+      rawTransaction: correctRawTransaction,
+      transactionHash: Hex.from(correctParsed.hash!),
+      sender: wallet.address,
+      nonce: 9,
+      invocation: malformedEcho,
+    }
+
+    // The outbox's authentication pass omits the expected invocation. It must
+    // retain valid signed bytes without first trying to parse untrusted echo
+    // metadata; the dispatcher classifies and quarantines that echo afterward.
+    const authenticated =
+      validateP2TRSignatureFraudPreparedChallengeTransaction(
+        intent,
+        malformedEchoCandidate
+      )
+    expect(authenticated.rawTransaction).to.equal(
+      correctRawTransaction.toLowerCase()
+    )
+    expect(authenticated.invocation).to.equal(malformedEcho)
+
+    const canonicalizedEcho =
+      validateP2TRSignatureFraudPreparedChallengeTransaction(intent, {
+        ...malformedEchoCandidate,
+        invocation: {
+          ...expectedInvocation,
+          untrustedProviderMetadata: "must-not-be-persisted",
+        },
+      } as never)
+    expect(Object.keys(canonicalizedEcho.invocation!)).to.deep.equal([
+      "invocationID",
+      "requestDigest",
+    ])
+
+    expect(() =>
+      validateP2TRSignatureFraudPreparedChallengeTransaction(
+        intent,
+        {
+          ...malformedEchoCandidate,
+          rawTransaction: "not-a-raw-transaction",
+        },
+        expectedInvocation
+      )
+    ).to.throw(
+      "Prepared challenge transaction must be a signed raw Ethereum transaction"
+    )
+    expectWitnessError(
+      () =>
+        validateP2TRSignatureFraudPreparedChallengeTransaction(
+          intent,
+          malformedEchoCandidate,
+          expectedInvocation
+        ),
+      "invalid-watchtower-state"
+    )
   })
 
   it("submits Bridge challenges and waits for configured finality", async () => {
