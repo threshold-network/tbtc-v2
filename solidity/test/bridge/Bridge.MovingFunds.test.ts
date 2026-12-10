@@ -1583,7 +1583,7 @@ describe("Bridge - Moving funds", () => {
 
                         it("should revert", async () => {
                           await expect(tx).to.be.revertedWith(
-                            "Output must be P2PKH or P2WPKH"
+                            "Output must be P2PKH or P2WPKH or P2TR"
                           )
                         })
                       }
@@ -3307,7 +3307,7 @@ describe("Bridge - Moving funds", () => {
             )
           })
 
-          context("when single output is neither P2PKH nor P2WPKH", () => {
+          context("when single output is P2SH", () => {
             const data: MovedFundsSweepTestData = MovedFundsSweepP2SHOutput
 
             before(async () => {
@@ -3320,7 +3320,7 @@ describe("Bridge - Moving funds", () => {
 
             it("should revert", async () => {
               await expect(runMovedFundsSweepScenario(data)).to.be.revertedWith(
-                "Output must be P2PKH or P2WPKH"
+                "Output must be P2PKH or P2WPKH or P2TR"
               )
             })
           })

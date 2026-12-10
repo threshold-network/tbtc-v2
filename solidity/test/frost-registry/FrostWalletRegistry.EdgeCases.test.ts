@@ -43,8 +43,8 @@ chai.use(smock.matchers)
 //      submitDkgResult → submission window elapses →
 //      notifyDkgTimeout() resets to IDLE.
 //   3. CHALLENGE SLASHING — request → beacon callback →
-//      submit a deliberately bad result (sub-threshold
-//      signatures) → challengeDkgResult succeeds, submitter
+//      submit a deliberately bad result (signatures over
+//      another seed) → challengeDkgResult succeeds, submitter
 //      slashed, state reset.
 //   4. MISBEHAVED-MEMBERS — happy path with non-empty
 //      misbehavedMembersIndices → wallet still registers,
@@ -73,6 +73,11 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
     AWAITING_RESULT: 2,
     CHALLENGE: 3,
   }
+
+  // Submission rejects an x-only key that does not lift to a curve point.
+  // The secp256k1 generator's x-coordinate always lifts.
+  const LIFTABLE_X_ONLY_OUTPUT_KEY =
+    "0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 
   // Compressed timeout values (production values are much
   // larger; compression keeps tests fast).
@@ -133,6 +138,7 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
           randomBeacon.address,
           reimbursementPoolFake.address,
           bridge.address,
+          "0x0000000000000000000000000000000000000000",
         ],
         factoryOpts: {
           signer: deployer,
@@ -206,7 +212,7 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
 
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     const wallets = await deriveFundedOperatorWallets(hre, FROST_GROUP_SIZE)
     await allowlistOperatorWallets(frostAllowlist, frostWalletRegistry, wallets)
@@ -308,7 +314,7 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
     )
   })
 
-  it("challenge slashing: submit sub-threshold result → challengeDkgResult slashes submitter, resets state", async function challengeSlashing() {
+  it("challenge slashing: submit wrongly signed result → challengeDkgResult slashes submitter, resets state", async function challengeSlashing() {
     this.timeout(120_000)
 
     // Drive to AWAITING_RESULT.
@@ -334,22 +340,17 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
       operators
     )
 
-    // Build a deliberately BAD result: only 1 signature (well
-    // below the FROST_GROUP_SIZE/2+1 = 51 threshold). The
-    // validator's sub-threshold check rejects this on the
-    // challenge path.
-    const xOnlyOutputKey =
-      "0x1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+    // Build a deliberately BAD result: well-formed, so submission
+    // accepts it, but signed over another seed. The validator's
+    // signature check rejects this on the challenge path.
     const badResult = await signFrostDkgResult(
       hre,
       groupMembers,
       bridge.address,
       frostWalletRegistry.address,
-      seed,
-      xOnlyOutputKey,
-      1, // submitterMemberIndex
-      [], // misbehaved
-      1 // SUB-THRESHOLD: only 1 signature (need 51)
+      seed.add(1), // WRONG SEED: the signatures do not verify
+      LIFTABLE_X_ONLY_OUTPUT_KEY,
+      1 // submitterMemberIndex
     )
 
     const submitter = groupMembers[0].signer
@@ -521,5 +522,122 @@ describe("FrostWalletRegistry DKG edge cases (B-1.5 slice 4)", () => {
     // additions.
     void computeFrostResultDigest
     void hardhatNetworkId
+  })
+
+  // Finding #12 (PR #971 remediation): the optimistic-DKG state
+  // machine has a `dkg.lockState()` guard inside `requestNewWallet`
+  // that reverts with `"Current state is not IDLE"` whenever the
+  // registry is mid-session. None of the sibling frost-registry
+  // tests exercise that revert; Bridge.Wallets.test.ts:415-419
+  // claims the guard is "covered at the FROST registry layer",
+  // which a repo-wide grep confirms it is not. Add cases that pin
+  // the guard against each non-IDLE state so a future refactor that
+  // relaxes `lockState()` (e.g. allowing back-to-back requests
+  // when only `submitterPrecedencePeriodLength` has elapsed) is
+  // caught immediately.
+  describe("requestNewWallet non-IDLE guard", () => {
+    it("reverts with 'Current state is not IDLE' while AWAITING_SEED", async function () {
+      this.timeout(60_000)
+
+      await ethers.provider.send("hardhat_impersonateAccount", [bridge.address])
+      const bridgeAsSigner = await ethers.getSigner(bridge.address)
+
+      // First call: IDLE → AWAITING_SEED.
+      await frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+      expect(await frostWalletRegistry.getWalletCreationState()).to.equal(
+        State.AWAITING_SEED
+      )
+
+      // Second call: state is not IDLE, must revert.
+      await expect(
+        frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+      ).to.be.revertedWith("Current state is not IDLE")
+    })
+
+    it("reverts with 'Current state is not IDLE' while AWAITING_RESULT", async function () {
+      this.timeout(60_000)
+
+      await ethers.provider.send("hardhat_impersonateAccount", [bridge.address])
+      const bridgeAsSigner = await ethers.getSigner(bridge.address)
+
+      await frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+
+      await ethers.provider.send("hardhat_impersonateAccount", [
+        randomBeacon.address,
+      ])
+      const beaconAsSigner = await ethers.getSigner(randomBeacon.address)
+      const seed = ethers.BigNumber.from(
+        ethers.utils.id("frost-nonidle-awaiting-result-seed")
+      )
+      await frostWalletRegistry
+        .connect(beaconAsSigner)
+        .__beaconCallback(seed, 0)
+
+      expect(await frostWalletRegistry.getWalletCreationState()).to.equal(
+        State.AWAITING_RESULT
+      )
+
+      await expect(
+        frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+      ).to.be.revertedWith("Current state is not IDLE")
+    })
+
+    it("reverts with 'Current state is not IDLE' while CHALLENGE", async function () {
+      this.timeout(120_000)
+
+      await ethers.provider.send("hardhat_impersonateAccount", [bridge.address])
+      const bridgeAsSigner = await ethers.getSigner(bridge.address)
+
+      await frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+
+      await ethers.provider.send("hardhat_impersonateAccount", [
+        randomBeacon.address,
+      ])
+      const beaconAsSigner = await ethers.getSigner(randomBeacon.address)
+      const seed = ethers.BigNumber.from(
+        ethers.utils.id("frost-nonidle-challenge-seed")
+      )
+      await frostWalletRegistry
+        .connect(beaconAsSigner)
+        .__beaconCallback(seed, 0)
+
+      // Drive into CHALLENGE by submitting a 51-signature
+      // result. `submitResult` checks the fields, group members,
+      // members hash and key liftability, not the signatures, and
+      // lands the state in CHALLENGE. Reuses the
+      // `selectFrostGroup` helper to keep group selection
+      // deterministic across the file.
+      const groupMembers = await selectFrostGroup(
+        hre,
+        frostWalletRegistry,
+        frostSortitionPool,
+        operators
+      )
+
+      // Build a 51-signature result so `submitResult` passes
+      // `validateFields` (the `groupThreshold` floor) with a
+      // liftable key. Landing the state in CHALLENGE is all the
+      // `requestNewWallet` revert assertion needs.
+      const result = await signFrostDkgResult(
+        hre,
+        groupMembers,
+        bridge.address,
+        frostWalletRegistry.address,
+        seed,
+        LIFTABLE_X_ONLY_OUTPUT_KEY,
+        1,
+        [],
+        51 // exactly groupThreshold; signatures are well-formed
+      )
+      const submitter = groupMembers[0].signer
+      await frostWalletRegistry.connect(submitter).submitDkgResult(result)
+      expect(await frostWalletRegistry.getWalletCreationState()).to.equal(
+        State.CHALLENGE
+      )
+
+      await expect(
+        frostWalletRegistry.connect(bridgeAsSigner).requestNewWallet()
+      ).to.be.revertedWith("Current state is not IDLE")
+    })
   })
 })

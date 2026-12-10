@@ -198,6 +198,60 @@ test("lists unique Esplora mempool P2TR wallet transactions", async () => {
   )
 })
 
+test("reports a full wallet mempool page and keeps scanning the other legs", async () => {
+  const firstAddress = deriveP2TRWalletAddress(walletID, BitcoinNetwork.Testnet)
+  const secondAddress = deriveP2TRWalletAddress(
+    secondWalletID,
+    BitcoinNetwork.Testnet
+  )
+  const fullPageTxids = Array.from({ length: 50 }, (_, index) =>
+    (index + 1).toString(16).padStart(64, "0")
+  )
+  const failures: P2TRDepositScanFailure[] = []
+  const source = new EsploraP2TRSignatureFraudTransactionSource(
+    "https://esplora.test",
+    BitcoinNetwork.Testnet,
+    [walletID, secondWalletID],
+    {
+      taprootDepositRevealSource: taprootDepositRevealSource([
+        taprootDepositEvent(),
+      ]),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
+      fetchFn: fakeFetch({
+        [addressMempoolPath(firstAddress)]: fullPageTxids.map((txid) => ({
+          txid,
+        })),
+        [addressMempoolPath(secondAddress)]: [{ txid: mempoolTxid }],
+        [depositOutspendPath(fundingTxid, 2)]: {
+          spent: true,
+          txid: secondMempoolTxid,
+          status: { confirmed: false },
+        },
+        ...Object.fromEntries(
+          fullPageTxids.map((txid) => [`/tx/${txid}/hex`, rawMempoolTx])
+        ),
+        [`/tx/${mempoolTxid}/hex`]: rawMempoolTx,
+        [`/tx/${secondMempoolTxid}/hex`]: secondRawMempoolTx,
+      }),
+    }
+  )
+
+  const transactions = await source.listMempoolTransactions()
+
+  assert.deepEqual(
+    transactions
+      .map((transaction) => transaction.bitcoinTxHash.toString())
+      .sort(),
+    [...fullPageTxids, mempoolTxid, secondMempoolTxid].sort()
+  )
+  assert.deepEqual(
+    failures.map(({ stage, walletAddress }) => ({ stage, walletAddress })),
+    [{ stage: "wallet-mempool", walletAddress: firstAddress }]
+  )
+})
+
 test("discovers mempool spends of revealed Taproot deposit outpoints", async () => {
   const address = deriveP2TRWalletAddress(walletID, BitcoinNetwork.Testnet)
   const requestedPaths: string[] = []
