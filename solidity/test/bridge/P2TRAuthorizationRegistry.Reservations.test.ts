@@ -1,5 +1,8 @@
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 
+import fs from "fs"
+import path from "path"
+
 import { BigNumber, Signer } from "ethers"
 import { ethers, helpers, network } from "hardhat"
 import { SignerWithAddress } from "@nomiclabs/hardhat-ethers/signers"
@@ -36,6 +39,30 @@ const transactionHash = (tx: ReturnType<typeof transaction>): string =>
       hexConcat([tx.version, tx.inputVector, tx.outputVector, tx.locktime])
     )
   )
+
+// Splits an unsigned, non-witness transaction into `BitcoinTx.Info` fields.
+// Every input carries an empty scriptSig, so each one is 41 bytes long.
+const splitUnsignedTransaction = (unsignedTransactionHex: string) => {
+  const raw = `0x${unsignedTransactionHex}`
+  const length = ethers.utils.hexDataLength(raw)
+  const inputCount = parseInt(unsignedTransactionHex.slice(8, 10), 16)
+  const outputsStart = 5 + inputCount * 41
+  return {
+    version: ethers.utils.hexDataSlice(raw, 0, 4),
+    inputVector: ethers.utils.hexDataSlice(raw, 4, outputsStart),
+    outputVector: ethers.utils.hexDataSlice(raw, outputsStart, length - 4),
+    locktime: ethers.utils.hexDataSlice(raw, length - 4),
+  }
+}
+
+type SighashVector = {
+  id: string
+  walletIDHex: string
+  unsignedTransactionHex: string
+  prevouts: { valueSats: number; scriptPubKeyHex: string }[]
+  sighashType: number
+  expectedBip341SighashHex: string
+}
 
 describe("P2TRAuthorizationRegistry pre-signing reservations", () => {
   let bridge: Bridge & BridgeStub
@@ -207,6 +234,66 @@ describe("P2TRAuthorizationRegistry pre-signing reservations", () => {
         signed.attestation
       )
   }
+
+  it("derives authorization roots from independent BIP-341 sighashes", async () => {
+    // In a single-input SIGHASH_DEFAULT vector, the bitcoinjs-derived
+    // sighash fixes the root's only challenge identity, so the expected
+    // root never comes from the registry under test. The corpus's
+    // flow-shaped cases come from a custom generator and are left out.
+    const independentVectorIDs = [
+      "bip341-keypath-sighash-default-single-input",
+      "bip341-keypath-sighash-default-nonuniform-txid",
+    ]
+    const corpus = JSON.parse(
+      fs.readFileSync(
+        path.resolve(
+          __dirname,
+          "../../../docs/test-vectors/p2tr-signature-fraud-v0.json"
+        ),
+        "utf8"
+      )
+    ) as { cases: SighashVector[] }
+    const vectors = corpus.cases.filter((vector) =>
+      independentVectorIDs.includes(vector.id)
+    )
+    expect(vectors).to.have.lengthOf(independentVectorIDs.length)
+
+    const { chainId } = await ethers.provider.getNetwork()
+    // eslint-disable-next-line no-restricted-syntax
+    for (const vector of vectors) {
+      const vectorWalletID = `0x${vector.walletIDHex}`
+      // The prevout script is OP_1 OP_PUSHBYTES_32 <x-only key>.
+      const signingKey = `0x${vector.prevouts[0].scriptPubKeyHex.slice(4)}`
+      const identity = sha256(
+        ethers.utils.solidityPack(
+          ["string", "uint256", "address", "bytes32", "bytes32", "bytes32"],
+          [
+            "tbtc-p2tr-signature-fraud-authorization-v3",
+            chainId,
+            bridge.address,
+            vectorWalletID,
+            signingKey,
+            `0x${vector.expectedBip341SighashHex}`,
+          ]
+        )
+      )
+
+      expect(
+        // eslint-disable-next-line no-await-in-loop
+        await registry.authorizationRoot(
+          vectorWalletID,
+          splitUnsignedTransaction(vector.unsignedTransactionHex),
+          [vector.prevouts[0].valueSats],
+          [signingKey]
+        ),
+        vector.id
+      ).to.equal(
+        keccak256(
+          ethers.utils.defaultAbiCoder.encode(["bytes32[]"], [[identity]])
+        )
+      )
+    }
+  })
 
   for (const retainedGroupSize of [99, 51]) {
     it(`accepts a legitimate retained ${retainedGroupSize}-member FROST group`, async () => {

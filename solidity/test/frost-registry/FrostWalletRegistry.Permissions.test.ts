@@ -170,11 +170,25 @@ describe("FrostWalletRegistry permissions (B-1.5 final-slice subset)", () => {
     // step hands governance off the deployer (Codex P1), so the
     // `onlyGovernance` registry calls in this block are sent by
     // `governance`, not `deployer`.
+    //
+    // Governance cannot clear the lifecycle owner, so the unwired state a
+    // fresh deployment starts in is restored directly in storage, at the
+    // `lifecycleOwner` slot the archive layout test pins.
+    const LIFECYCLE_OWNER_SLOT = 263
+
+    async function clearLifecycleOwner(): Promise<void> {
+      await ethers.provider.send("hardhat_setStorageAt", [
+        frostWalletRegistry.address,
+        ethers.utils.hexValue(LIFECYCLE_OWNER_SLOT),
+        ethers.constants.HashZero,
+      ])
+      // Mine so the write is applied before the next call reads it.
+      await ethers.provider.send("evm_mine", [])
+    }
+
     before(async () => {
       await createSnapshot()
-      await frostWalletRegistry
-        .connect(governance)
-        .updateLifecycleOwner(ethers.constants.AddressZero)
+      await clearLifecycleOwner()
     })
 
     after(async () => {
@@ -244,15 +258,21 @@ describe("FrostWalletRegistry permissions (B-1.5 final-slice subset)", () => {
       const bridgeSigner = await ethers.getSigner(bridge.address)
       // At this point in the suite, prior tests may have
       // configured lifecycleOwner. Reset it to zero for this
-      // assertion (registry governance is the `governance` account
-      // after the deploy chain's governance handoff — Codex P1).
-      await frostWalletRegistry
-        .connect(governance)
-        .updateLifecycleOwner(ethers.constants.AddressZero)
+      // assertion.
+      await clearLifecycleOwner()
 
       await expectCustomError(
         frostWalletRegistry.connect(bridgeSigner).requestNewWallet(),
         "LifecycleOwnerNotSet"
+      )
+    })
+
+    it("updateLifecycleOwner rejects the zero address", async () => {
+      await expectCustomError(
+        frostWalletRegistry
+          .connect(governance)
+          .updateLifecycleOwner(ethers.constants.AddressZero),
+        "OwnerAddressCannotBeZero"
       )
     })
 

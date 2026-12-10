@@ -69,9 +69,9 @@ const EIP1967_IMPLEMENTATION_SLOT =
 // external-library link locations are zeroed. Update only alongside the source,
 // compiler/settings test, and an explicit bytecode-size review.
 export const EXPECTED_UNLINKED_REGISTRY_RUNTIME_HASH =
-  "0xa9d528cb66af83df56d9b96a895f5e71f6d2c567d3d97e15809af6983215b570"
+  "0xe129d7d889894279416552e176290e635935ad075fb0edbf12561e46055d4851"
 export const EXPECTED_NORMALIZED_FROST_INACTIVITY_RUNTIME_HASH =
-  "0xbdff70c830c201fdf35d15d0c6e343c4a6205ef3b82be17333fcc3d692198309"
+  "0x129a8bee35d0b3c32db13d3ff299c6bcb076c76044e76cd58bab9bb2330a409c"
 
 export interface LogPosition {
   blockNumber: number

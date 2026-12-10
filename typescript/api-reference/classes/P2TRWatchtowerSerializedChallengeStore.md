@@ -12,17 +12,21 @@
 
 ### Properties
 
+- [activeFlush](P2TRWatchtowerSerializedChallengeStore.md#activeflush)
+- [pendingRecords](P2TRWatchtowerSerializedChallengeStore.md#pendingrecords)
 - [persistence](P2TRWatchtowerSerializedChallengeStore.md#persistence)
+- [queuedFlush](P2TRWatchtowerSerializedChallengeStore.md#queuedflush)
 - [records](P2TRWatchtowerSerializedChallengeStore.md#records)
-- [saveQueue](P2TRWatchtowerSerializedChallengeStore.md#savequeue)
 
 ### Methods
 
+- [flushPendingRecords](P2TRWatchtowerSerializedChallengeStore.md#flushpendingrecords)
 - [getChallengeRecord](P2TRWatchtowerSerializedChallengeStore.md#getchallengerecord)
 - [listChallengeRecords](P2TRWatchtowerSerializedChallengeStore.md#listchallengerecords)
 - [loadRecords](P2TRWatchtowerSerializedChallengeStore.md#loadrecords)
 - [persistRecords](P2TRWatchtowerSerializedChallengeStore.md#persistrecords)
 - [saveChallengeRecord](P2TRWatchtowerSerializedChallengeStore.md#savechallengerecord)
+- [scheduleFlush](P2TRWatchtowerSerializedChallengeStore.md#scheduleflush)
 
 ## Constructors
 
@@ -42,9 +46,36 @@
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4124](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4124)
+[src/services/maintenance/p2tr-signature-fraud.ts:4435](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4435)
 
 ## Properties
+
+### activeFlush
+
+• `Private` **activeFlush**: `Promise`\<`void`\>
+
+Settled-either-way tail of the flush currently writing, if any.
+
+#### Defined in
+
+[src/services/maintenance/p2tr-signature-fraud.ts:4433](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4433)
+
+___
+
+### pendingRecords
+
+• `Private` **pendingRecords**: `Map`\<`string`, [`P2TRWatchtowerChallengeRecord`](../README.md#p2trwatchtowerchallengerecord)\>
+
+Records mutated since the last flush began, keyed by observation ID.
+Accumulating here lets the many per-observation mutations produced in one
+watchtower cycle collapse into a single full-collection write instead of
+one fsync'd write per observation.
+
+#### Defined in
+
+[src/services/maintenance/p2tr-signature-fraud.ts:4429](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4429)
+
+___
 
 ### persistence
 
@@ -52,7 +83,19 @@
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4125](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4125)
+[src/services/maintenance/p2tr-signature-fraud.ts:4436](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4436)
+
+___
+
+### queuedFlush
+
+• `Private` `Optional` **queuedFlush**: `Promise`\<`void`\>
+
+Flush that is scheduled but has not started writing yet.
+
+#### Defined in
+
+[src/services/maintenance/p2tr-signature-fraud.ts:4431](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4431)
 
 ___
 
@@ -62,19 +105,23 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4121](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4121)
+[src/services/maintenance/p2tr-signature-fraud.ts:4422](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4422)
 
-___
+## Methods
 
-### saveQueue
+### flushPendingRecords
 
-• `Private` **saveQueue**: `Promise`\<`void`\>
+▸ **flushPendingRecords**(): `Promise`\<`void`\>
+
+#### Returns
+
+`Promise`\<`void`\>
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4122](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4122)
+[src/services/maintenance/p2tr-signature-fraud.ts:4489](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4489)
 
-## Methods
+___
 
 ### getChallengeRecord
 
@@ -96,7 +143,7 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4128](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4128)
+[src/services/maintenance/p2tr-signature-fraud.ts:4439](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4439)
 
 ___
 
@@ -114,7 +161,7 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4154](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4154)
+[src/services/maintenance/p2tr-signature-fraud.ts:4517](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4517)
 
 ___
 
@@ -128,7 +175,7 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4160](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4160)
+[src/services/maintenance/p2tr-signature-fraud.ts:4523](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4523)
 
 ___
 
@@ -148,7 +195,7 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4186](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4186)
+[src/services/maintenance/p2tr-signature-fraud.ts:4549](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4549)
 
 ___
 
@@ -172,4 +219,25 @@ ___
 
 #### Defined in
 
-[src/services/maintenance/p2tr-signature-fraud.ts:4138](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4138)
+[src/services/maintenance/p2tr-signature-fraud.ts:4449](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4449)
+
+___
+
+### scheduleFlush
+
+▸ **scheduleFlush**(): `Promise`\<`void`\>
+
+Joins the next flush that has not started writing yet, creating one if
+needed. Mutations arriving while a write is in flight ride the following
+flush rather than each forcing its own full-collection write.
+
+#### Returns
+
+`Promise`\<`void`\>
+
+A promise that resolves once the joined flush has persisted every
+         record pending when it started writing.
+
+#### Defined in
+
+[src/services/maintenance/p2tr-signature-fraud.ts:4467](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/maintenance/p2tr-signature-fraud.ts#L4467)

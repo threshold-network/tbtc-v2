@@ -198,6 +198,60 @@ test("lists unique Esplora mempool P2TR wallet transactions", async () => {
   )
 })
 
+test("reports a full wallet mempool page and keeps scanning the other legs", async () => {
+  const firstAddress = deriveP2TRWalletAddress(walletID, BitcoinNetwork.Testnet)
+  const secondAddress = deriveP2TRWalletAddress(
+    secondWalletID,
+    BitcoinNetwork.Testnet
+  )
+  const fullPageTxids = Array.from({ length: 50 }, (_, index) =>
+    (index + 1).toString(16).padStart(64, "0")
+  )
+  const failures: P2TRDepositScanFailure[] = []
+  const source = new EsploraP2TRSignatureFraudTransactionSource(
+    "https://esplora.test",
+    BitcoinNetwork.Testnet,
+    [walletID, secondWalletID],
+    {
+      taprootDepositRevealSource: taprootDepositRevealSource([
+        taprootDepositEvent(),
+      ]),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
+      fetchFn: fakeFetch({
+        [addressMempoolPath(firstAddress)]: fullPageTxids.map((txid) => ({
+          txid,
+        })),
+        [addressMempoolPath(secondAddress)]: [{ txid: mempoolTxid }],
+        [depositOutspendPath(fundingTxid, 2)]: {
+          spent: true,
+          txid: secondMempoolTxid,
+          status: { confirmed: false },
+        },
+        ...Object.fromEntries(
+          fullPageTxids.map((txid) => [`/tx/${txid}/hex`, rawMempoolTx])
+        ),
+        [`/tx/${mempoolTxid}/hex`]: rawMempoolTx,
+        [`/tx/${secondMempoolTxid}/hex`]: secondRawMempoolTx,
+      }),
+    }
+  )
+
+  const transactions = await source.listMempoolTransactions()
+
+  assert.deepEqual(
+    transactions
+      .map((transaction) => transaction.bitcoinTxHash.toString())
+      .sort(),
+    [...fullPageTxids, mempoolTxid, secondMempoolTxid].sort()
+  )
+  assert.deepEqual(
+    failures.map(({ stage, walletAddress }) => ({ stage, walletAddress })),
+    [{ stage: "wallet-mempool", walletAddress: firstAddress }]
+  )
+})
+
 test("discovers mempool spends of revealed Taproot deposit outpoints", async () => {
   const address = deriveP2TRWalletAddress(walletID, BitcoinNetwork.Testnet)
   const requestedPaths: string[] = []
@@ -561,7 +615,9 @@ test("rejects a partial confirmed view when a raw transaction is unavailable", a
       taprootDepositRevealSource: taprootDepositRevealSource([
         taprootDepositEvent(),
       ]),
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({
         [addressConfirmedPath(address)]: [
           confirmedSummary(confirmedTxid, blockHash, 123),
@@ -613,7 +669,9 @@ test("reports every deposit binding when a shared raw transaction is unavailable
           fundingOutputIndex: 3,
         }),
       ]),
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch(
         {
           [addressMempoolPath(address)]: [{ txid: mempoolTxid }],
@@ -668,7 +726,9 @@ test("rejects raw transaction failures for wallet-only candidates", async () => 
     [walletID],
     {
       taprootDepositRevealSource: emptyTaprootDepositRevealSource,
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({
         [addressMempoolPath(address)]: [
           { txid: mempoolTxid },
@@ -701,7 +761,7 @@ test("rejects a failed deposit request after scanning honest siblings", async ()
     fundingOutputIndex: 3,
   })
   const failures: P2TRDepositScanFailure[] = []
-  const revealSource: P2TRTaprootDepositRevealSource = {
+  const revealSource: TestEsploraOptions["taprootDepositRevealSource"] = {
     async getTaprootDepositRevealedEvents() {
       return [firstEvent, secondEvent] as never[]
     },
@@ -725,7 +785,9 @@ test("rejects a failed deposit request after scanning honest siblings", async ()
     [walletID],
     {
       taprootDepositRevealSource: revealSource,
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({
         [addressMempoolPath(address)]: [],
         [depositOutspendPath(secondFundingTxid, 3)]: {
@@ -771,7 +833,9 @@ test("rejects a failed deposit commitment read", async () => {
           throw new Error("unexpected deposit request read")
         },
       },
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({
         [addressMempoolPath(address)]: [{ txid: mempoolTxid }],
         [`/tx/${mempoolTxid}/hex`]: rawMempoolTx,
@@ -819,7 +883,9 @@ test("rejects a fulfilled reveal-history omission against the independent source
       confirmedHistoryCursorStore: new MemoryConfirmedHistoryCursorStore(),
       taprootDepositRevealChainID: "31337",
       taprootDepositRevealBridgeAddress: `0x${"11".repeat(20)}`,
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({ [addressMempoolPath(address)]: [] }, requestedPaths),
     }
   )
@@ -901,7 +967,9 @@ test("rejects the transaction view when reveal-history retrieval fails", async (
           throw new Error("unexpected deposit read")
         },
       },
-      onDepositScanFailure: (failure) => failures.push(failure),
+      onDepositScanFailure: (failure) => {
+        failures.push(failure)
+      },
       fetchFn: fakeFetch({
         [addressMempoolPath(address)]: [{ txid: mempoolTxid }],
         [`/tx/${mempoolTxid}/hex`]: rawMempoolTx,

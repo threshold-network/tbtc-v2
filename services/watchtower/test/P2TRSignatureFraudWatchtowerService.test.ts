@@ -25,6 +25,8 @@ import {
   P2TRSignatureFraudWitnessObservation,
   P2TRSignatureFraudWatchtowerBridgeLifecycleEvent,
   P2TRSignatureFraudWatchtowerBridgeLifecycleEventSource,
+  P2TRSignatureFraudSpendType,
+  P2TRWatchtowerChallengeRecord,
   P2TRSignatureFraudWatchtowerTransactionSource,
   P2TRWatchtowerConfirmedTransaction,
   P2TRWatchtowerChallengeRecordJSON,
@@ -214,7 +216,7 @@ class FakeSubmitter
   readonly p2trSignatureFraudWatchtowerIdempotentSubmissions = true
   readonly submissionTrustDomainID = "submitter.test"
   readonly reconciliationTrustDomainID = "reconciler.test"
-  readonly finalityConfirmationBlocks = 12
+  readonly finalityConfirmationBlocks = 64
   submissionCount = 0
   private readonly submittedChallenges = new Map<string, string>()
 
@@ -248,7 +250,7 @@ class FakeSubmitter
 const acceptedChallengeBroadcastReconciler: P2TRSignatureFraudChallengeBroadcastReconciler =
   {
     reconciliationTrustDomainID: "reconciler.test",
-    finalityConfirmationBlocks: 12,
+    finalityConfirmationBlocks: 64,
     async reconcileSignatureFraudChallengeBroadcast() {
       return { status: "accepted" }
     },
@@ -308,6 +310,7 @@ const emptyCycleReport = (): P2TRSignatureFraudWatchtowerCycleReport => ({
       byStatus: {
         observed: 0,
         submitting: 0,
+        "broadcast-pending": 0,
         submitted: 0,
         rejected: 0,
         "defeat-eligible": 0,
@@ -353,6 +356,34 @@ const emptyCycleReport = (): P2TRSignatureFraudWatchtowerCycleReport => ({
   },
 })
 
+/**
+ * The service discovers each of these structurally rather than requiring it on
+ * the dependency interface, so a double that offers one has to widen its own
+ * type -- otherwise the excess-property check rejects the literal.
+ */
+type CommittingBridgeLifecycleEventSource =
+  P2TRSignatureFraudWatchtowerBridgeLifecycleEventSource & {
+    commitBridgeLifecycleScan(): Promise<void>
+  }
+
+type IdempotentChallengeSubmitter = P2TRSignatureFraudChallengeSubmitter & {
+  p2trSignatureFraudWatchtowerIdempotentSubmissions: true
+}
+
+/**
+ * Attaches a capability probe the dependency interface deliberately omits. The
+ * spread keeps the base type, so only the probe is added -- and the result is
+ * no longer a fresh literal, which is what the excess-property check trips on.
+ */
+const withCapabilityProbe = <Base, Probe extends object>(
+  base: Base,
+  probe: Probe
+): Base & Probe => ({ ...base, ...probe })
+
+const committingBridgeLifecycleSource = (
+  source: CommittingBridgeLifecycleEventSource
+): CommittingBridgeLifecycleEventSource => source
+
 test("persists watchtower records to an operator state file atomically", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
@@ -372,6 +403,36 @@ test("persists watchtower records to an operator state file atomically", async (
     assert.equal(storedRecord.status, "observed")
     assert.equal(storedRecord.submissionAttempts, 0)
     assert.equal(JSON.parse(await readFile(statePath, "utf8")).length, 1)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("rejects a corrupted challenge-record state file with an actionable error", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
+  const statePath = join(directory, "records.json")
+
+  try {
+    // Simulates external truncation or a partially-written file: valid UTF-8
+    // that is not valid JSON at all, which must not surface as an opaque
+    // `SyntaxError: Unexpected token` from inside the load path.
+    await writeFile(statePath, '[{"observationID": "0x11", "sta')
+
+    const persistence = new FileBackedP2TRWatchtowerChallengeRecordPersistence(
+      statePath
+    )
+
+    await assert.rejects(
+      () => persistence.loadChallengeRecords(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /is not valid JSON/)
+        // The operator must be told which file to act on and what to do.
+        assert.ok(error.message.includes(statePath))
+        assert.match(error.message, /Restore it from a backup or remove it/)
+        return true
+      }
+    )
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -712,7 +773,7 @@ test("keeps mutated persisted observations inert while automatic submission is d
       })),
       [vector.walletIDHex]
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -785,7 +846,7 @@ test("keeps stored rejected challenges inert during observation-only restart cyc
       draftPayloadBounds,
       draftBridgeChallengeDomain
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -886,13 +947,15 @@ test("keeps rejected challenges inert when lifecycle verification fails", async 
       },
       {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: {
-          p2trSignatureFraudWatchtowerIdempotentSubmissions: true,
-          async submitSignatureFraudChallenge() {
-            submissionCount++
-            throw new Error("temporary submitter outage")
+        challengeSubmitter: withCapabilityProbe(
+          {
+            async submitSignatureFraudChallenge() {
+              submissionCount++
+              throw new Error("temporary submitter outage")
+            },
           },
-        },
+          { p2trSignatureFraudWatchtowerIdempotentSubmissions: true as const }
+        ),
         transactionSource: emptyTransactionSource,
         bridgeLifecycleEventSource: {
           async listBridgeLifecycleEvents() {
@@ -945,7 +1008,7 @@ test("wires observation-only file-backed runtime config into service and loop op
       draftPayloadBounds,
       draftBridgeChallengeDomain
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -1039,7 +1102,7 @@ test("defaults service cycles to observation-only submission policy", async () =
       })),
       [vector.walletIDHex]
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation,
       status: "rejected" as const,
@@ -1280,14 +1343,14 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
             return { transactions: confirmedTransactions, complete: true }
           },
         },
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return lifecycleEvents
           },
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence,
       }
     )
@@ -1398,7 +1461,7 @@ test("reconciles honest-spend proofs after metadata-only confirmations", async (
         bitcoinClient: {} as BitcoinClient,
         challengeSubmitter: new FakeSubmitter(),
         transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return [
               {
@@ -1411,7 +1474,7 @@ test("reconciles honest-spend proofs after metadata-only confirmations", async (
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence,
       }
     )
@@ -1579,11 +1642,13 @@ test("hard-disables automatic submission before checking spend policy", () => {
 })
 
 test("hard-disables automatic submission for every unresolved spend type", () => {
-  ;[
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_UNCLASSIFIED,
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_HEARTBEAT,
-  ].forEach((spendType) => {
+  ;(
+    [
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_UNCLASSIFIED,
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_HEARTBEAT,
+    ] as P2TRSignatureFraudSpendType[]
+  ).forEach((spendType) => {
     assert.throws(
       () =>
         new P2TRSignatureFraudWatchtowerService(
@@ -1859,11 +1924,10 @@ test("requires transactional-production dependencies for the production indexing
     () =>
       new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        transactionSource: {
-          ...emptyTransactionSource,
+        transactionSource: withCapabilityProbe(emptyTransactionSource, {
           p2trSignatureFraudWatchtowerStoreProfile:
             "single-process-rehearsal" as const,
-        },
+        }),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
         transactionCoordinator: transactionalCoordinator(),
@@ -1904,10 +1968,10 @@ test("requires transactional-production dependencies for the production indexing
         bitcoinClient: {} as BitcoinClient,
         transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
-        persistence: {
-          ...transactionalChallengeRecordPersistence(),
-          p2trSignatureFraudWatchtowerTransactionalStoreID: undefined,
-        },
+        persistence: withCapabilityProbe(
+          transactionalChallengeRecordPersistence(),
+          { p2trSignatureFraudWatchtowerTransactionalStoreID: undefined }
+        ),
         transactionCoordinator: transactionalCoordinator(),
         alertSink: noopAlertSink,
       }),
@@ -1918,10 +1982,10 @@ test("requires transactional-production dependencies for the production indexing
     () =>
       new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        transactionSource: {
-          ...transactionalConfirmedTransactionSource(),
-          p2trSignatureFraudWatchtowerTransactionalStoreID: undefined,
-        },
+        transactionSource: withCapabilityProbe(
+          transactionalConfirmedTransactionSource(),
+          { p2trSignatureFraudWatchtowerTransactionalStoreID: undefined }
+        ),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
         transactionCoordinator: transactionalCoordinator(),
@@ -2335,7 +2399,7 @@ test("does not retain rolled-back production lifecycle records across cycles", a
     draftPayloadBounds,
     draftBridgeChallengeDomain
   )
-  const rejectedRecord = {
+  const rejectedRecord: P2TRWatchtowerChallengeRecord = {
     ...createP2TRWatchtowerChallengeRecord(observation.observationID),
     observation: {
       ...observation,
@@ -2434,7 +2498,7 @@ test("applies Bridge lifecycle events and reports cycle metrics", async () => {
       ),
     ])
     let committedBridgeLifecycleScan = false
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2481,7 +2545,7 @@ test("commits Bridge lifecycle scans that only contain unrelated proof events", 
 
   try {
     let committedBridgeLifecycleScan = false
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2558,7 +2622,7 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
         logs.push({ level: "error", message, fields })
       },
     }
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2971,7 +3035,7 @@ test("does not commit Bridge lifecycle scan cursor after event failures", async 
         bitcoinClient: {} as BitcoinClient,
         challengeSubmitter: new FakeSubmitter(),
         transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return [
               {
@@ -2983,7 +3047,7 @@ test("does not commit Bridge lifecycle scan cursor after event failures", async 
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence: new FileBackedP2TRWatchtowerChallengeRecordPersistence(
           statePath
         ),
@@ -3019,7 +3083,9 @@ test("runs watchtower loop cycles sequentially with report callbacks", async () 
       pollIntervalMs: 1,
       maxCycles: 3,
       delay: async () => {},
-      onCycleReport: (report) => reports.push(report),
+      onCycleReport: (report) => {
+        reports.push(report)
+      },
     }
   )
 
@@ -3082,7 +3148,9 @@ test("makes watchtower loop cycle failure policy explicit", async () => {
       maxCycles: 2,
       continueOnError: true,
       delay: async () => {},
-      onCycleError: (error) => failures.push((error as Error).message),
+      onCycleError: (error) => {
+        failures.push((error as Error).message)
+      },
     }
   )
 

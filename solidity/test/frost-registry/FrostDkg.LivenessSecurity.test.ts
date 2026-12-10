@@ -59,16 +59,39 @@ describe("FrostDkg liveness security", () => {
   let pool: any
   let harness: any
 
+  // Submission rejects malformed results, so each result here is well formed
+  // (liftable key, threshold-sized signature set, matching members hash) but
+  // signed by a key outside the group, which keeps every challenge justified.
+  const GROUP_THRESHOLD = 51
+  const forgedSignature = ethers.utils.joinSignature(
+    new ethers.utils.SigningKey(
+      ethers.utils.id("frost-dkg-liveness-forger")
+    ).signDigest(ethers.utils.id("frost-dkg-liveness-digest"))
+  )
+
   const resultFor = (submitterMemberIndex: number, members: number[]) => ({
     submitterMemberIndex,
-    xOnlyOutputKey: ethers.utils.id(
-      `frost-dkg-liveness-${submitterMemberIndex}-${members[0]}`
+    xOnlyOutputKey: ethers.utils.hexDataSlice(
+      ethers.utils.computePublicKey(
+        ethers.utils.id(
+          `frost-dkg-liveness-${submitterMemberIndex}-${members[0]}`
+        ),
+        true
+      ),
+      1
     ),
     misbehavedMembersIndices: [],
-    signatures: "0x",
-    signingMembersIndices: [],
+    signatures: ethers.utils.hexConcat(
+      Array(GROUP_THRESHOLD).fill(forgedSignature)
+    ),
+    signingMembersIndices: Array.from(
+      { length: GROUP_THRESHOLD },
+      (_, index) => index + 1
+    ),
     members,
-    membersHash: ethers.constants.HashZero,
+    membersHash: ethers.utils.keccak256(
+      ethers.utils.defaultAbiCoder.encode(["uint32[]"], [members])
+    ),
   })
 
   beforeEach(async () => {
