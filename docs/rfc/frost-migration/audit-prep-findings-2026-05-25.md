@@ -25,6 +25,7 @@ Sweep of the merged FROST migration surface
 `solidity/test/frost-registry/`, `solidity/test/integration/utils/`,
 `docs/rfc/frost-migration/`) for residual hygiene issues prior to
 external audit. Categorized by load-bearingness.
+
 - grep for `EcdsaRetired`/`finalizeEcdsaRetirement`/
   `seedEcdsaWalletCount`/`requestNewWalletOfScheme` to verify
   references match shipped reality after the D-2.2 emit-drop

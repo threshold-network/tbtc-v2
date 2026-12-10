@@ -495,11 +495,7 @@ describe("Bridge - legacy fraud challenge migration", () => {
 
     const tx = await ecdsaFraudRouter
       .connect(thirdParty)
-      .defeatFraudChallenge(
-        fraudWallet.publicKey,
-        data.preimage,
-        data.witness
-      )
+      .defeatFraudChallenge(fraudWallet.publicKey, data.preimage, data.witness)
 
     await expect(tx)
       .to.emit(ecdsaFraudRouter, "FraudChallengeDefeated")

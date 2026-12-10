@@ -436,8 +436,8 @@ contract P2TRSignatureFraudRouter {
     }
 
     function _defeat(
-        CheckBitcoinP2TRSignatureFraud.BridgeChallengeIdentityPayload memory
-        payload
+        CheckBitcoinP2TRSignatureFraud.BridgeChallengeIdentityPayload
+            memory payload
     ) internal {
         // BOUNDED_V1 cannot prove that an accepted Bitcoin authorization is
         // identical to the challenged BIP-341 authorization. A Bitcoin txid
@@ -506,7 +506,7 @@ contract P2TRSignatureFraudRouter {
         // `fraudChallengeDepositAmount`) once FROST authorization is
         // backed by slashable collateral; until then the challenger
         // retains their original deposit as their compensation.
-        /* solhint-disable-next-line avoid-low-level-calls */
+        /* solhint-disable avoid-low-level-calls */
         // slither-disable-next-line low-level-calls,unchecked-lowlevel,arbitrary-send-eth
         challenge.challenger.call{gas: 100000, value: challenge.depositAmount}(
             ""

@@ -237,10 +237,7 @@ contract FrostAllowlist is IFrostAuthorizationSource, Ownable2StepUpgradeable {
     ///      fast DAO lever without touching any orchestrator-owned
     ///      function (the allowlist's `reportMaliciousBehavior`
     ///      remains event-only by design).
-    function ejectStakingProvider(address stakingProvider)
-        external
-        onlyOwner
-    {
+    function ejectStakingProvider(address stakingProvider) external onlyOwner {
         if (stakingProvider == address(0)) {
             revert ZeroAddress();
         }

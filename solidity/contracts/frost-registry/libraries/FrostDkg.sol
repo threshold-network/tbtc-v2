@@ -512,7 +512,6 @@ library FrostDkg {
                 self.bridge,
                 address(this)
             )
-
         returns (
             // slither-disable-next-line uninitialized-local,variable-scope
             bool isValid,
@@ -593,7 +592,6 @@ library FrostDkg {
                 self.bridge,
                 address(this)
             );
-
     }
 
     /// @notice Set setSeedTimeout parameter.

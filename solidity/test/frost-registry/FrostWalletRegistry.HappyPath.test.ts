@@ -115,6 +115,7 @@ describe("FrostWalletRegistry full-cycle DKG happy path (B-1.5 slice 3)", () => 
           randomBeacon.address,
           reimbursementPoolFake.address,
           bridge.address,
+          "0x0000000000000000000000000000000000000000",
         ],
         factoryOpts: {
           signer: deployer,
@@ -197,7 +198,7 @@ describe("FrostWalletRegistry full-cycle DKG happy path (B-1.5 slice 3)", () => 
 
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     // 100 operators allowlisted + funded + registered + joined the pool.
     const wallets = await deriveFundedOperatorWallets(hre, FROST_GROUP_SIZE)

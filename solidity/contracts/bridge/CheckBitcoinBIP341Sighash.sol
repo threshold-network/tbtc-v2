@@ -353,10 +353,12 @@ library CheckBitcoinBIP341Sighash {
             // only exercised on the residual 0..31 bytes at the end of
             // each part, keeping the gas profile proportional to the
             // number of full words and not the total byte count.
+            // solhint-disable-next-line no-inline-assembly
             assembly {
                 src := add(part, 0x20)
             }
             while (len >= 0x20) {
+                // solhint-disable-next-line no-inline-assembly
                 assembly {
                     mstore(add(serialized, add(offset, 0x20)), mload(src))
                     src := add(src, 0x20)
@@ -366,7 +368,7 @@ library CheckBitcoinBIP341Sighash {
             }
             uint256 tail = len;
             for (uint256 j = 0; j < tail; j++) {
-                serialized[offset] = part[j];
+                serialized[offset] = part[part.length - tail + j];
                 offset++;
             }
         }

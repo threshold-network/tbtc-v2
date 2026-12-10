@@ -158,8 +158,8 @@ paired with either:
 - A `migrate_legacy_fraud_challenges.ts` deploy script that takes
   the approved classification manifest as input, dry-runs against a
   forked state, emits the exact batch calldata, and asserts the
-  post-conditions `EcdsaFraudRouter.openFraudChallengeCount() == 0`
-  + `P2TRSignatureFraudRouter.openChallengeCount() == 0` after each
+  post-conditions `EcdsaFraudRouter.openFraudChallengeCount() == 0` +
+  `P2TRSignatureFraudRouter.openChallengeCount() == 0` after each
   batch; **or**
 - A documented, peer-reviewed runbook template with a
   machine-checkable classification manifest format (JSON schema +
@@ -170,6 +170,7 @@ paired with either:
 Until one of these is shipped, the activation runbook should
 treat the migration-batches step as **not ready** even if every
 other activation step has been completed.
+
 ## Phase B-1 design
 
 RFC #437 (v4.1, frozen) selects **sortition-attested DKG result**:
@@ -287,11 +288,11 @@ existing #435/#434 retargeting work and the #439-added surface:
       **Merged 2026-05-24 as `00e0838d1e`**.
 - [x] Phase B-1 trust-model design + RFC. **RFC #437 v4.1 frozen.**
 - [x] Phase B-1 implementation (port the on-chain
-     `FrostWalletRegistry` per RFC #437). **Shipped in PR #971;
-     see `solidity/contracts/frost-registry/FrostWalletRegistry.sol`
-     (1,545-line contract). Activation still blocked on the
-     lifecycle router + B-2 wiring per the row above and the
-     "Phase A" row.**
+      `FrostWalletRegistry` per RFC #437). **Shipped in PR #971;
+      see `solidity/contracts/frost-registry/FrostWalletRegistry.sol`
+      (1,545-line contract). Activation still blocked on the
+      lifecycle router + B-2 wiring per the row above and the
+      "Phase A" row.**
 - [ ] Phase B-2 implementation (keep-core Go-side DKG coordinator
       that produces the threshold-attested transcript B-1's
       registry verifies).

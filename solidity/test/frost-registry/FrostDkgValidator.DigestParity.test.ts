@@ -230,9 +230,9 @@ describe("FrostDkgValidator digest parity (B-1.5 helper invariant)", () => {
       // loop trips on `signingMembersIndices[50] >=
       //  signingMembersIndices[51]` (51 >= 51).
       signingMembersIndices.push(51)
-      const signatures = "0x" + "00".repeat(
+      const signatures = `0x${"00".repeat(
         signingMembersIndices.length * SIGNATURE_BYTE_SIZE
-      )
+      )}`
 
       const result = {
         submitterMemberIndex: 1,
@@ -260,12 +260,14 @@ describe("FrostDkgValidator digest parity (B-1.5 helper invariant)", () => {
       // `signingMembersIndices[49] >= signingMembersIndices[50]`
       // (51 >= 50).
       signingMembersIndices.push(52)
-      const swap = signingMembersIndices[49]
-      signingMembersIndices[49] = signingMembersIndices[50]
-      signingMembersIndices[50] = swap
-      const signatures = "0x" + "00".repeat(
+      // eslint-disable-next-line @typescript-eslint/no-extra-semi
+      ;[signingMembersIndices[49], signingMembersIndices[50]] = [
+        signingMembersIndices[50],
+        signingMembersIndices[49],
+      ]
+      const signatures = `0x${"00".repeat(
         signingMembersIndices.length * SIGNATURE_BYTE_SIZE
-      )
+      )}`
 
       const result = {
         submitterMemberIndex: 1,

@@ -111,7 +111,7 @@ Bitcoin address corresponding to this deposit script.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:389](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L389)
+[src/services/deposits/deposit.ts:392](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L392)
 
 ___
 
@@ -136,7 +136,7 @@ Output script not prepended with length.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:432](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L432)
+[src/services/deposits/deposit.ts:435](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L435)
 
 ___
 
@@ -152,7 +152,7 @@ Hashed deposit script as Buffer.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:269](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L269)
+[src/services/deposits/deposit.ts:272](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L272)
 
 ___
 
@@ -168,7 +168,7 @@ Plain-text deposit script as a hex string.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:285](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L285)
+[src/services/deposits/deposit.ts:288](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L288)
 
 ___
 
@@ -184,7 +184,7 @@ TapLeaf hash of the Taproot refund script.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:358](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L358)
+[src/services/deposits/deposit.ts:361](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L361)
 
 ___
 
@@ -200,7 +200,7 @@ Taproot merkle root for this deposit's script tree.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:365](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L365)
+[src/services/deposits/deposit.ts:368](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L368)
 
 ___
 
@@ -216,7 +216,7 @@ X-only Taproot output key committing to the refund script.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:372](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L372)
+[src/services/deposits/deposit.ts:375](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L375)
 
 ___
 
@@ -232,7 +232,7 @@ Tapscript refund leaf for a Taproot-native deposit.
 
 #### Defined in
 
-[src/services/deposits/deposit.ts:327](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L327)
+[src/services/deposits/deposit.ts:330](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposit.ts#L330)
 
 ___
 

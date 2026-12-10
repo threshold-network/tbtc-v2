@@ -222,9 +222,7 @@ contract FrostDkgValidator {
         view
         returns (bool)
     {
-        (bool lifted, ) = CheckBitcoinBIP340Sigs.liftX(
-            uint256(xOnlyOutputKey)
-        );
+        (bool lifted, ) = CheckBitcoinBIP340Sigs.liftX(uint256(xOnlyOutputKey));
         return lifted;
     }
 

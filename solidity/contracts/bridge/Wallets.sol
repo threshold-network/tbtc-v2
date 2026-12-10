@@ -1014,12 +1014,16 @@ library Wallets {
     /// @dev Requirements:
     ///      - The wallet must be in the `Live`, `MovingFunds`, `Closing`,
     ///        `Closed`, or `Terminated` state.
+    ///
+    ///      External so that Bridge delegates to the linked library instead
+    ///      of inlining both seize paths, which keeps Bridge's runtime within
+    ///      the EIP-170 headroom the upgrade scripts require.
     function notifyWalletFraudChallengeDefeatTimeout(
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash,
         uint32[] calldata walletMembersIDs,
         address challenger
-    ) internal {
+    ) external {
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
         WalletState walletState = wallet.state;
 

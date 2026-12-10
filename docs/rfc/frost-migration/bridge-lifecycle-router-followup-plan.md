@@ -119,8 +119,8 @@ The shipped router meets each row as follows:
   - zero FROST registry,
   - missing walletID,
   - registry lifecycle owner mismatch.
-  ✅ Covered in the shipped test file; re-verify by reading the
-  test suite before sign-off.
+    ✅ Covered in the shipped test file; re-verify by reading the
+    test suite before sign-off.
 - Deployment test/runbook showing `Bridge.lifecycleRouter` and
   `FrostWalletRegistry.lifecycleOwner` are the same router address
   before any FROST wallet creation can start.

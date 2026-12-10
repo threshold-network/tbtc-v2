@@ -1377,6 +1377,63 @@ test("rejects stale Bridge lifecycle cursor block hashes before querying logs", 
   assert.deepEqual(contract.queries, [])
 })
 
+for (const { cursorOverlapBlocks, rewoundBlock, replayFromBlock } of [
+  { cursorOverlapBlocks: 10, rewoundBlock: 110, replayFromBlock: 101 },
+  // Without an overlap the rewind still steps back one block, so the block
+  // whose hash changed is scanned again.
+  { cursorOverlapBlocks: 0, rewoundBlock: 119, replayFromBlock: 120 },
+]) {
+  test(`recovers from a Bridge lifecycle cursor reorg with overlap ${cursorOverlapBlocks}`, async () => {
+    const cursorStore = new InMemoryBridgeLifecycleScanCursorStore({
+      lastScannedBlock: 120,
+      lastScannedBlockHash: txHash("aa"),
+    })
+    const contract = new FakeBridgeLifecycleContract({}, 150, {
+      // Block 120 was reorged away from the hash the cursor recorded.
+      120: txHash("bb"),
+      [rewoundBlock]: txHash("cc"),
+      138: txHash("dd"),
+    })
+    const source = new EthersP2TRSignatureFraudBridgeLifecycleEventSource(
+      contract,
+      {
+        confirmationDepth: 12,
+        maxBlockRange: 40,
+        cursorOverlapBlocks,
+        requireCursorBlockHash: true,
+        scanCursorStore: cursorStore,
+      }
+    )
+
+    await assert.rejects(
+      source.listBridgeLifecycleEvents(),
+      new RegExp(
+        `cursor rewound: lastScannedBlock 120 -> ${rewoundBlock} ` +
+          `\\(overlap ${cursorOverlapBlocks}\\)`
+      )
+    )
+    assert.deepEqual(contract.queries, [])
+    assert.deepEqual(cursorStore.cursor, {
+      lastScannedBlock: rewoundBlock,
+      lastScannedBlockHash: txHash("cc"),
+    })
+
+    // The next cycle validates the rewound cursor and replays the reorged
+    // range instead of detecting the same mismatch again.
+    await source.listBridgeLifecycleEvents()
+    assert.deepEqual(
+      contract.queries,
+      expectedLifecycleQueries(replayFromBlock, 138)
+    )
+
+    await source.commitBridgeLifecycleScan()
+    assert.deepEqual(cursorStore.cursor, {
+      lastScannedBlock: 138,
+      lastScannedBlockHash: txHash("dd"),
+    })
+  })
+}
+
 test("rejects unsafe Bridge lifecycle block range options", async () => {
   const contract = new FakeBridgeLifecycleContract({})
   for (const canonicalLogVerificationConcurrency of [
@@ -2225,6 +2282,26 @@ class FakeBridgeLifecycleScanCursorStore
     cursor: P2TRBridgeLifecycleScanCursor
   ): Promise<void> {
     this.savedCursor = cursor
+  }
+}
+
+// Unlike the fake above, loads return the last saved cursor, as a durable
+// store does across watchtower cycles.
+class InMemoryBridgeLifecycleScanCursorStore
+  implements P2TRBridgeLifecycleScanCursorStore
+{
+  constructor(public cursor?: P2TRBridgeLifecycleScanCursor) {}
+
+  async loadBridgeLifecycleScanCursor(): Promise<
+    P2TRBridgeLifecycleScanCursor | undefined
+  > {
+    return this.cursor
+  }
+
+  async saveBridgeLifecycleScanCursor(
+    cursor: P2TRBridgeLifecycleScanCursor
+  ): Promise<void> {
+    this.cursor = cursor
   }
 }
 

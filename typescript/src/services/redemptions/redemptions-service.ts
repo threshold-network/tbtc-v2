@@ -841,7 +841,9 @@ export class RedemptionsService {
           value: walletTransaction.outputs[outputIndex].value,
         }
 
-        if (mainUtxoHash.equals(this.tbtcContracts.bridge.buildUtxoHash(utxo))) {
+        if (
+          mainUtxoHash.equals(this.tbtcContracts.bridge.buildUtxoHash(utxo))
+        ) {
           return utxo
         }
       }

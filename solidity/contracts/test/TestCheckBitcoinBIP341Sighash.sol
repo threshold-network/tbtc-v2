@@ -32,4 +32,8 @@ contract TestCheckBitcoinBIP341Sighash {
                 annex
             );
     }
+
+    function concat(bytes[] memory parts) external pure returns (bytes memory) {
+        return CheckBitcoinBIP341Sighash.concat(parts);
+    }
 }

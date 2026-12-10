@@ -495,6 +495,8 @@ library BitcoinTx {
             // reads exactly bytes 11..42, the full 32-byte x-only key.
             return (WalletScriptType.P2TR, output.slice32(11));
         }
+
+        revert("Output must be P2PKH or P2WPKH or P2TR");
     }
 
     /// @notice Extracts the payload from a standard length-prefixed output
