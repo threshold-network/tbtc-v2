@@ -11,6 +11,13 @@ import {
   type P2TRPostgresTransactionSession,
   type P2TRReadinessExportAcknowledgementVerification,
 } from "../src/PostgresP2TRCanonicalIndexStore.js"
+import {
+  P2TRProductionActivationGate,
+  P2TRProductionCandidateEnqueueRetryExhaustedError,
+  assertP2TRProductionRuntimeAlertHealth,
+  computeP2TRProductionCandidateDigest,
+  type P2TRProductionActivationDependencies,
+} from "../src/P2TRProductionActivation.js"
 import { PostgresP2TRProductionActivationStore } from "../src/PostgresP2TRProductionActivationStore.js"
 
 const postgresURL = process.env.P2TR_WATCHTOWER_TEST_POSTGRES_URL
@@ -527,12 +534,405 @@ describe(
         await admin.end()
       }
     })
+
+    it("keeps a recovered guard whose authority newer canonical state superseded", async () => {
+      const require = createRequire(import.meta.url)
+      const { Pool } = require("pg") as {
+        Pool: new (options: Record<string, unknown>) => IntegrationPool
+      }
+      const schema = `p2tr_activation_${process.pid}_${randomBytes(6).toString(
+        "hex"
+      )}`
+      const admin = new Pool({ connectionString: postgresURL })
+      let database: IntegrationPool | undefined
+      try {
+        await admin.query(`CREATE SCHEMA "${schema}"`)
+        database = new Pool({
+          connectionString: postgresURL,
+          options: `-c search_path=${schema}`,
+        })
+        await applyMigrations(database, [
+          "001_p2tr_canonical_index.sql",
+          "002_p2tr_canonical_ethereum.sql",
+          "003_p2tr_signature_fraud_challenge_outbox.sql",
+          "004_p2tr_candidate_enqueue_retry_alerts.sql",
+          "005_p2tr_deposit_binding_byte_order.sql",
+        ])
+        const manifestHash = WORD("11")
+        await database.query(
+          `INSERT INTO p2tr_watchtower_activation_manifest
+             (singleton, activation_sequence, manifest_hash,
+              trusted_signer_key_hash, payload, envelope)
+           VALUES (true, 1, $1, $2, $3::jsonb, '{}'::jsonb)`,
+          [
+            bytes(manifestHash),
+            bytes(WORD("12")),
+            JSON.stringify({
+              outbox: {
+                maxActiveOutboxRecords: 16,
+                maxRecoveryBacklog: 16,
+                routerAddress: "0x1234567890abcdef1234567890abcdef12345678",
+              },
+              ethereum: { chainID: 31337 },
+            }),
+          ]
+        )
+        const canonicalPoint = await seedCanonicalReadinessPoint(database)
+        const { coordinator, stateStore, session } = activationStores(database)
+
+        const tokenID = WORD("51")
+        const candidate = {
+          txid: "55".repeat(32),
+          wtxid: "56".repeat(32),
+          blockHeight: 0,
+          blockHash: "33".repeat(32),
+          inputIndex: 0,
+          observationID: WORD("53"),
+          challengeKey: WORD("54"),
+        }
+        const candidateDigest = computeP2TRProductionCandidateDigest(candidate)
+        await coordinator.runInP2TRSignatureFraudWatchtowerTransaction(
+          async () => {
+            const outboxRevalidation = await stateStore.readOutboxRevalidation(
+              manifestHash,
+              Date.now()
+            )
+            const certificate = await stateStore.mintReadinessCertificate(
+              readinessCertificateInput(manifestHash, outboxRevalidation)
+            )
+            await session().query(
+              `INSERT INTO p2tr_candidate_enqueue_authorizations (
+                   token_id, manifest_hash, candidate_digest, observation_id,
+                   challenge_key, txid, wtxid, input_index,
+                   bitcoin_block_height, bitcoin_block_hash,
+                   verified_bitcoin_height, verified_bitcoin_hash,
+                   verified_ethereum_block, verified_ethereum_hash,
+                   funding_block_hash, funding_txid, funding_vout,
+                   input_wallet_id, input_output_key, input_binding_kind,
+                   input_binding_source_event_id,
+                   candidate_provenance_generation, provenance_fingerprint,
+                   readiness_certificate_id,
+                   readiness_certificate_generation, expires_at
+                 ) VALUES (
+                   $1, $2, $3, $4, $5, $6, $7, 0, 0, $8, 0, $8,
+                   500, $9, $10, $11, 0, $12, $13,
+                   'registered-wallet-output', $14, 1, $15, $16, $17,
+                   clock_timestamp() + interval '1 minute'
+                 )`,
+              [
+                bytes(tokenID),
+                bytes(manifestHash),
+                bytes(candidateDigest),
+                bytes(candidate.observationID),
+                bytes(candidate.challengeKey),
+                bytes(candidate.txid),
+                bytes(candidate.wtxid),
+                bytes(WORD("33")),
+                bytes(WORD("35")),
+                bytes(WORD("58")),
+                bytes(WORD("59")),
+                bytes(WORD("5a")),
+                bytes(WORD("5b")),
+                bytes(WORD("5c")),
+                bytes(WORD("5d")),
+                bytes(certificate.certificateID),
+                certificate.generation,
+              ]
+            )
+            await stateStore.armCandidateEnqueueTransactionGuard({
+              tokenID,
+              manifestHash,
+              candidateDigest,
+              maxAttemptCount: 3,
+            })
+          }
+        )
+        await applyMigrations(database, [
+          "006_p2tr_candidate_enqueue_generation_authority.sql",
+          "007_p2tr_candidate_enqueue_recovery_hardening.sql",
+          "008_p2tr_candidate_enqueue_challenge_series.sql",
+          "009_p2tr_candidate_enqueue_capacity_authority.sql",
+          "010_p2tr_candidate_enqueue_transient_retries.sql",
+          "011_p2tr_candidate_enqueue_manifest_rotation_disposition.sql",
+          "012_p2tr_provenance_alert_retirement.sql",
+          "013_p2tr_fee_policy_feasibility.sql",
+          "014_p2tr_candidate_enqueue_rotation_resolution.sql",
+          "015_p2tr_candidate_enqueue_transport_exhaustion.sql",
+        ])
+        await coordinator.runInP2TRSignatureFraudWatchtowerTransaction(() =>
+          stateStore.lockCandidateAuthorization(
+            tokenID,
+            candidateDigest,
+            manifestHash
+          )
+        )
+
+        // The process stopped after arming; the indexer kept committing.
+        await commitCanonicalGeneration(database, canonicalPoint)
+        let enqueueCalls = 0
+        const candidateEnqueuer =
+          coordinator.createP2TRSignatureFraudWatchtowerTransactionalAdapter(
+            () => ({
+              p2trSignatureFraudWatchtowerTransactionalStoreID:
+                "activation.integration",
+              async enqueueReconciledCandidate(): Promise<never> {
+                enqueueCalls++
+                throw new Error("superseded authority must not enqueue")
+              },
+            })
+          )
+        const gate = Object.create(
+          P2TRProductionActivationGate.prototype
+        ) as P2TRProductionActivationGate
+        Object.assign(gate, {
+          dependencies: {
+            stateStore,
+            candidateEnqueuer,
+            transactionCoordinator: coordinator,
+          } as unknown as P2TRProductionActivationDependencies,
+          manifestHash,
+          candidateEnqueueTransactionMaxAttempts: 3,
+        })
+
+        await assert.rejects(
+          gate.recoverCandidateEnqueueTransactionGuards(),
+          (error: unknown) => {
+            assert.ok(error instanceof Error)
+            assert.match(
+              error.message,
+              /activation-blocking candidate enqueue alerts/
+            )
+            assert.ok(error.cause instanceof AggregateError)
+            const [exhausted] = error.cause.errors
+            assert.ok(
+              exhausted instanceof
+                P2TRProductionCandidateEnqueueRetryExhaustedError
+            )
+            assert.equal(
+              exhausted.alert.lastAbortReason,
+              "candidate-authority-superseded"
+            )
+            return true
+          }
+        )
+        assert.equal(enqueueCalls, 0)
+        const journal = await database.query<{
+          failures: number
+          alerts: number
+          reason: string | null
+          attempts: number | null
+        }>(
+          `SELECT (SELECT count(*)::int
+                     FROM p2tr_candidate_enqueue_non_retryable_failure)
+                    AS failures,
+                  (SELECT count(*)::int
+                     FROM p2tr_candidate_enqueue_retry_exhaustion_alert)
+                    AS alerts,
+                  (SELECT last_abort_reason
+                     FROM p2tr_candidate_enqueue_retry_exhaustion_alert)
+                    AS reason,
+                  (SELECT attempt_count
+                     FROM p2tr_candidate_enqueue_retry_exhaustion_alert)
+                    AS attempts`
+        )
+        assert.deepEqual(journal.rows[0], {
+          failures: 0,
+          alerts: 1,
+          reason: "candidate-authority-superseded",
+          attempts: 3,
+        })
+        await coordinator.runInP2TRSignatureFraudWatchtowerTransaction(
+          async () => {
+            const health = await stateStore.readRuntimeAlertHealth()
+            assert.deepEqual(health, {
+              manifestHash,
+              unresolvedCandidateEnqueueTransactionGuardCount: 0,
+              candidateEnqueueRetryExhaustionCount: 1,
+            })
+            assert.throws(
+              () =>
+                assertP2TRProductionRuntimeAlertHealth(health, manifestHash),
+              /activation-blocking candidate enqueue alerts/
+            )
+          }
+        )
+        // The alert is the guard's terminal disposition, so the lock now
+        // reports a terminal guard rather than superseded authority.
+        await assert.rejects(
+          coordinator.runInP2TRSignatureFraudWatchtowerTransaction(() =>
+            stateStore.lockCandidateAuthorization(
+              tokenID,
+              candidateDigest,
+              manifestHash
+            )
+          ),
+          /Candidate authorization is absent, terminal, used, or mismatched/
+        )
+        await coordinator.runInP2TRSignatureFraudWatchtowerTransaction(
+          async () => {
+            await stateStore.resolveCandidateEnqueueRetryExhaustionAlert({
+              tokenID,
+              manifestHash,
+              candidateDigest,
+              resolutionDigest: WORD("62"),
+              reason: "operator re-drove the superseded candidate",
+              resolvedAtUnixMs: 10_000,
+            })
+            assert.equal(
+              (await stateStore.readRuntimeAlertHealth())
+                .candidateEnqueueRetryExhaustionCount,
+              0
+            )
+          }
+        )
+      } finally {
+        await database?.end()
+        await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+        await admin.end()
+      }
+    })
   }
 )
 
+async function applyMigrations(
+  database: IntegrationPool,
+  filenames: readonly string[]
+): Promise<void> {
+  for (const filename of filenames) {
+    const migration = await readFile(
+      new URL(`../migrations/${filename}`, import.meta.url),
+      "utf8"
+    )
+    await database.query(`BEGIN;\n${migration}\nCOMMIT;`)
+  }
+}
+
+function activationStores(database: IntegrationPool) {
+  const coordinator = new PostgresP2TRCanonicalIndexStore(database, {
+    storeID: "activation.integration",
+    maxJournalBlocks: 10,
+    maxJournalTransactions: 10,
+    maxJournalInputs: 10,
+    maxJournalOutputs: 10,
+    maxWalletBindings: 10,
+    maxPendingDepositReveals: 10,
+    maxUnmatchedProofs: 10,
+    maxProofMutationBatchSize: 10,
+    maxProofPageSize: 10,
+    maxProofPayloadBytes: 4096,
+    authorizationDomain: {
+      chainID: "31337",
+      bridgeAddress: "12".repeat(20),
+    },
+    sourceIdentity: {
+      clusterID: "activation-cluster",
+      operatorID: "activation-operator",
+      bitcoinIdentityDigest: "21".repeat(32),
+      ethereumIdentityDigest: "22".repeat(32),
+    },
+    readinessExportSigner: {
+      keyID: "activation-readiness-signer",
+      async signPayloadDigest(payloadDigest: string) {
+        return createHash("sha256").update(payloadDigest, "hex").digest("hex")
+      },
+    },
+    readinessExportAcknowledgementVerifier: {
+      async verify(_value: P2TRReadinessExportAcknowledgementVerification) {
+        return true
+      },
+    },
+  })
+  let current: P2TRPostgresTransactionSession | undefined
+  const stateStore =
+    coordinator.createP2TRSignatureFraudWatchtowerTransactionalAdapter(
+      (transactionSession) => {
+        current = transactionSession
+        return new PostgresP2TRProductionActivationStore(transactionSession, {
+          storeID: "activation.integration",
+          maxEventHistoryRecords: 100,
+        })
+      }
+    )
+  const session = (): P2TRPostgresTransactionSession => {
+    if (current === undefined) {
+      throw new Error("No activation store transaction is open")
+    }
+    return current
+  }
+  return { coordinator, stateStore, session }
+}
+
+function readinessCertificateInput(
+  manifestHash: string,
+  outboxRevalidation: {
+    configuredSignerLaneCount: number
+    configuredSignerLaneSetHash: string
+  }
+) {
+  return {
+    manifestHash,
+    verifiedBitcoin: { height: 0, hash: WORD("33") },
+    verifiedEthereum: { blockNumber: 500, blockHash: WORD("35") },
+    bitcoinIndex: {
+      storeID: "bitcoin.integration",
+      configurationFingerprint: WORD("41"),
+      network: "regtest" as const,
+      checkpoint: { height: 0, hash: WORD("33") },
+      current: { height: 0, hash: WORD("33") },
+      canonicalBlockCount: 1,
+      pendingCandidates: 0,
+      pendingDepositReveals: 0,
+      unmatchedProofs: 0,
+      liveCandidateAuthorizations: 0,
+      unbackfilledFrostWalletBindings: 0,
+      failureGeneration: 0,
+      clearedFailureGeneration: 0,
+    },
+    ethereumJournal: {
+      storeID: "ethereum.integration",
+      chainID: 31337,
+      configurationFingerprint: WORD("42"),
+      descriptorSetHash: WORD("43"),
+      checkpoint: { blockNumber: 499, blockHash: WORD("44") },
+      scanStartBlock: 500,
+      current: { blockNumber: 500, blockHash: WORD("35") },
+      requiredEventHistoryDigest: WORD("45"),
+      requiredEventCount: 0,
+      requiredEventCoverage: {
+        blockCount: 1,
+        transactionCount: 0,
+        receiptCount: 0,
+        logCount: 0,
+      },
+      failureGeneration: 0,
+      clearedFailureGeneration: 0,
+    },
+    payload: {
+      schema: "tbtc-p2tr-production-readiness-certificate/v1",
+      manifestHash,
+      outboxHandshake: {
+        state: {
+          configuredSignerLaneCount:
+            outboxRevalidation.configuredSignerLaneCount,
+          configuredSignerLaneSetHash:
+            outboxRevalidation.configuredSignerLaneSetHash,
+        },
+      },
+    },
+  }
+}
+
+type CanonicalReadinessPoint = {
+  domainDigest: Buffer
+  bitcoinHash: Buffer
+  headerDigest: Buffer
+  ethereumHash: Buffer
+  bitcoinChainRoot: Buffer
+}
+
 async function seedCanonicalReadinessPoint(
   database: IntegrationPool
-): Promise<void> {
+): Promise<CanonicalReadinessPoint> {
   const zero = Buffer.alloc(32)
   const header = Buffer.alloc(80)
   const domain = await database.query<{ domain_digest: Buffer }>(
@@ -633,6 +1033,23 @@ async function seedCanonicalReadinessPoint(
      )`,
     [bytes(WORD("42")), bytes(WORD("43")), bytes(WORD("44")), ethereumHash]
   )
+  const point = {
+    domainDigest: domain.rows[0].domain_digest,
+    bitcoinHash,
+    headerDigest: headerEvidence.rows[0].object_digest,
+    ethereumHash,
+    bitcoinChainRoot,
+  }
+  await commitCanonicalGeneration(database, point)
+  return point
+}
+
+// Commits one more canonical generation at the same Bitcoin and Ethereum
+// point, as the indexer does on routine progress.
+async function commitCanonicalGeneration(
+  database: IntegrationPool,
+  point: CanonicalReadinessPoint
+): Promise<void> {
   const readinessRoots = await database.query<{
     projection_root: Buffer
     semantic_root: Buffer
@@ -651,11 +1068,11 @@ async function seedCanonicalReadinessPoint(
               $1, 0, $2, $3, 500, $4, $5, $6, $7
             )::text AS generation_id`,
     [
-      domain.rows[0].domain_digest,
-      bitcoinHash,
-      headerEvidence.rows[0].object_digest,
-      ethereumHash,
-      bitcoinChainRoot,
+      point.domainDigest,
+      point.bitcoinHash,
+      point.headerDigest,
+      point.ethereumHash,
+      point.bitcoinChainRoot,
       readinessRoots.rows[0].projection_root,
       readinessRoots.rows[0].semantic_root,
     ]

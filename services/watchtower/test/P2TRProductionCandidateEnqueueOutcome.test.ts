@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import { describe, it } from "node:test"
 import {
   P2TRProductionActivationGate,
+  P2TRProductionCandidateAuthoritySupersededError,
   P2TRProductionCandidateEnqueueRejectedError,
   P2TRProductionCandidateEnqueueRetryExhaustedError,
   assertP2TRProductionRuntimeAlertHealth,
@@ -787,6 +788,123 @@ describe("production candidate enqueue outcomes", () => {
     assert.doesNotThrow(() =>
       assertP2TRProductionRuntimeAlertHealth(healthFor(journal), MANIFEST_HASH)
     )
+  })
+
+  it("keeps a recovered guard whose authority was superseded as an activation blocker", async () => {
+    const coordinator = new RollbackAwareCoordinator()
+    const journal = emptyCandidateJournal()
+    const recoveries: P2TRProductionCandidateEnqueueTransactionRecovery[] = []
+    const stateStore = candidateStateStore(
+      coordinator,
+      [],
+      journal,
+      undefined,
+      recoveries
+    )
+    let lockAttempts = 0
+    stateStore.lockCandidateAuthorization = async () => {
+      lockAttempts++
+      throw new P2TRProductionCandidateAuthoritySupersededError()
+    }
+    let enqueueAttempts = 0
+    const candidateEnqueuer = {
+      p2trSignatureFraudWatchtowerTransactionalStoreID: STORE_ID,
+      async enqueueReconciledCandidate(): Promise<P2TRProductionCandidateEnqueueOutcome> {
+        enqueueAttempts++
+        throw new Error("superseded authority must not reach the enqueue")
+      },
+    }
+    const { gate, token } = gateForCandidate(
+      coordinator,
+      stateStore,
+      candidateEnqueuer
+    )
+    const record = (
+      gate as unknown as {
+        candidateTokens: WeakMap<
+          object,
+          { receipt: P2TRProductionCandidateAuthorizationReceipt }
+        >
+      }
+    ).candidateTokens.get(token)!
+    const guard = {
+      tokenID: record.receipt.tokenID,
+      manifestHash: record.receipt.manifestHash,
+      candidateDigest: record.receipt.candidateDigest,
+      maxAttemptCount: 3,
+    }
+    journal.guards.push(guard)
+    recoveries.push({ guard, authorization: record.receipt })
+
+    await assert.rejects(
+      gate.recoverCandidateEnqueueTransactionGuards(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(
+          error.message,
+          /activation-blocking candidate enqueue alerts/
+        )
+        assert.ok(error.cause instanceof AggregateError)
+        const [exhausted] = error.cause.errors
+        assert.ok(
+          exhausted instanceof P2TRProductionCandidateEnqueueRetryExhaustedError
+        )
+        assert.match(exhausted.message, /superseded its authority/)
+        assert.ok(
+          exhausted.cause instanceof
+            P2TRProductionCandidateAuthoritySupersededError
+        )
+        return true
+      }
+    )
+    assert.equal(lockAttempts, 3)
+    assert.equal(enqueueAttempts, 0)
+    assert.equal(journal.nonRetryableFailures.length, 0)
+    assert.equal(journal.exhaustionAlerts.length, 1)
+    assert.equal(
+      journal.exhaustionAlerts[0].lastAbortReason,
+      "candidate-authority-superseded"
+    )
+    assert.equal(journal.exhaustionAlerts[0].attemptCount, 3)
+    assert.match(
+      journal.exhaustionAlerts[0].failureDigest ?? "",
+      /^0x[0-9a-f]{64}$/
+    )
+    assert.throws(
+      () =>
+        assertP2TRProductionRuntimeAlertHealth(
+          healthFor(journal),
+          MANIFEST_HASH
+        ),
+      /activation-blocking candidate enqueue alerts/
+    )
+  })
+
+  it("leaves a live caller's superseded authority to a fresh reconciliation", async () => {
+    const coordinator = new RollbackAwareCoordinator()
+    const journal = emptyCandidateJournal()
+    const stateStore = candidateStateStore(coordinator, [], journal)
+    stateStore.lockCandidateAuthorization = async () => {
+      throw new P2TRProductionCandidateAuthoritySupersededError()
+    }
+    const candidateEnqueuer = {
+      p2trSignatureFraudWatchtowerTransactionalStoreID: STORE_ID,
+      async enqueueReconciledCandidate(): Promise<P2TRProductionCandidateEnqueueOutcome> {
+        throw new Error("superseded authority must not reach the enqueue")
+      },
+    }
+    const { gate, token, candidate } = gateForCandidate(
+      coordinator,
+      stateStore,
+      candidateEnqueuer
+    )
+
+    await assert.rejects(
+      gate.consumeCandidateAuthorization(token, candidate),
+      P2TRProductionCandidateAuthoritySupersededError
+    )
+    assert.equal(journal.exhaustionAlerts.length, 0)
+    assert.equal(journal.nonRetryableFailures.length, 1)
   })
 
   it("attaches guard recovery failures to the activation blocker", async () => {

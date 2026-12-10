@@ -693,8 +693,10 @@ export type P2TRProductionCandidateEnqueueRetryExhaustionAlert = {
     }
   | {
       lastSQLState?: never
-      lastAbortReason: "pre-commit-transport-abort"
-      /** Bounded, one-way digest of the final transport failure. */
+      lastAbortReason:
+        | "pre-commit-transport-abort"
+        | "candidate-authority-superseded"
+      /** Bounded, one-way digest of the final failure. */
       failureDigest: string
     }
 )
@@ -862,6 +864,23 @@ export class P2TRProductionCandidateEnqueueRejectedError extends Error {
   }
 }
 
+/**
+ * An unresolved guard still owns its unused authorization for the current
+ * manifest, but the issuing certificate, the canonical generation, the cursors,
+ * outbox health or the expected outbox authority no longer match it. The
+ * candidate itself may still need a challenge.
+ */
+export class P2TRProductionCandidateAuthoritySupersededError extends Error {
+  readonly code = "candidate-authority-superseded" as const
+
+  constructor() {
+    super(
+      "Candidate authorization is superseded by newer canonical or outbox state"
+    )
+    this.name = "P2TRProductionCandidateAuthoritySupersededError"
+  }
+}
+
 export class P2TRProductionCandidateEnqueueRetryExhaustedError extends Error {
   readonly code = "candidate-enqueue-transaction-retry-exhausted" as const
   readonly activationBlocking = true as const
@@ -871,9 +890,11 @@ export class P2TRProductionCandidateEnqueueRetryExhaustedError extends Error {
     options?: ErrorOptions
   ) {
     const finalFailure =
-      alert.lastSQLState === undefined
-        ? "a confirmed pre-COMMIT transport abort"
-        : `PostgreSQL ${alert.lastSQLState}`
+      alert.lastSQLState !== undefined
+        ? `PostgreSQL ${alert.lastSQLState}`
+        : alert.lastAbortReason === "candidate-authority-superseded"
+        ? "newer canonical or outbox state superseded its authority"
+        : "a confirmed pre-COMMIT transport abort"
     super(
       `Candidate authorization and enqueue transaction exhausted ${alert.attemptCount} transaction attempts after ${finalFailure}`,
       options
@@ -1400,7 +1421,8 @@ export class P2TRProductionActivationGate {
         await this.runCandidateEnqueueTransactionWithRetry(
           recovery.authorization,
           recovery.authorization.candidate,
-          recovery.guard.maxAttemptCount
+          recovery.guard.maxAttemptCount,
+          true
         )
       } catch (error) {
         recoveryErrors.push(error)
@@ -1505,7 +1527,8 @@ export class P2TRProductionActivationGate {
   private async runCandidateEnqueueTransactionWithRetry(
     receipt: P2TRProductionCandidateAuthorizationReceipt,
     candidate: P2TRProductionBitcoinCandidate,
-    maxAttemptCount = this.candidateEnqueueTransactionMaxAttempts
+    maxAttemptCount = this.candidateEnqueueTransactionMaxAttempts,
+    resumingAfterRestart = false
   ): Promise<P2TRProductionCandidateEnqueueOutcome> {
     for (
       let attemptCount = 1;
@@ -1603,6 +1626,37 @@ export class P2TRProductionActivationGate {
             attemptCount,
             lastAbortReason: "pre-commit-transport-abort",
             failureDigest: candidateEnqueueTransportAbortFailureDigest(error),
+          }
+          await this.dependencies.transactionCoordinator.runInP2TRSignatureFraudWatchtowerTransaction(
+            () =>
+              this.dependencies.stateStore.saveCandidateEnqueueRetryExhaustionAlert(
+                alert
+              )
+          )
+          throw new P2TRProductionCandidateEnqueueRetryExhaustedError(alert, {
+            cause: error,
+          })
+        }
+        if (
+          resumingAfterRestart &&
+          error instanceof P2TRProductionCandidateAuthoritySupersededError
+        ) {
+          // After a restart no caller holds this candidate any more, and
+          // routine canonical progress or an outbox blocker supersedes its
+          // issuing authority without showing the candidate is invalid. Keep
+          // it as an activation blocker for operator review: a non-retryable
+          // failure would drop the confirmed candidate behind clean health.
+          if (attemptCount < maxAttemptCount) {
+            await this.applyCandidateEnqueueRetryBackoff(attemptCount)
+            continue
+          }
+          const alert: P2TRProductionCandidateEnqueueRetryExhaustionAlert = {
+            tokenID: receipt.tokenID,
+            manifestHash: receipt.manifestHash,
+            candidateDigest: receipt.candidateDigest,
+            attemptCount,
+            lastAbortReason: "candidate-authority-superseded",
+            failureDigest: candidateEnqueueSupersededAuthorityDigest(error),
           }
           await this.dependencies.transactionCoordinator.runInP2TRSignatureFraudWatchtowerTransaction(
             () =>
@@ -1933,6 +1987,15 @@ function candidateEnqueueTransportAbortFailureDigest(error: unknown): string {
   return `0x${createHash("sha256")
     .update("tbtc-p2tr-candidate-enqueue-transport-abort/v1\0", "utf8")
     .update(detail.slice(0, 4_096), "utf8")
+    .digest("hex")}`
+}
+
+function candidateEnqueueSupersededAuthorityDigest(
+  error: P2TRProductionCandidateAuthoritySupersededError
+): string {
+  return `0x${createHash("sha256")
+    .update("tbtc-p2tr-candidate-enqueue-superseded-authority/v1\0", "utf8")
+    .update(`${error.name}\0${error.message}`.slice(0, 4_096), "utf8")
     .digest("hex")}`
 }
 

@@ -2,6 +2,8 @@
 -- the bounded retry budget must not abandon its confirmed fraud candidate.
 -- Record it as a distinct variant of the append-only, activation-blocking
 -- retry-exhaustion journal so the existing operator resolution flow applies.
+-- Restart recovery records a guard whose issuing authority newer canonical or
+-- outbox state superseded the same way, since no caller holds that candidate.
 INSERT INTO p2tr_watchtower_schema_version (component, version)
 VALUES ('candidate-enqueue-transport-exhaustion', 1);
 
@@ -21,6 +23,11 @@ ALTER TABLE p2tr_candidate_enqueue_retry_exhaustion_alert
         OR (
             last_sqlstate IS NULL
             AND last_abort_reason = 'pre-commit-transport-abort'
+            AND failure_digest IS NOT NULL
+        )
+        OR (
+            last_sqlstate IS NULL
+            AND last_abort_reason = 'candidate-authority-superseded'
             AND failure_digest IS NOT NULL
         )
     );

@@ -19,6 +19,7 @@ import {
   type P2TRProductionReadinessCertificateReference,
   type P2TRProductionRuntimeAlertHealth,
   type P2TRProductionStateStore,
+  P2TRProductionCandidateAuthoritySupersededError,
   computeP2TRProductionCandidateDigest,
 } from "./P2TRProductionActivation.js"
 import {
@@ -1208,6 +1209,16 @@ export class PostgresP2TRProductionActivationStore
       [hexBuffer(tokenID, "candidate token")]
     )
     if (
+      result.rows.length === 0 &&
+      (await this.candidateGuardStillOwnsAuthorization(
+        tokenID,
+        candidateDigest,
+        manifestHash
+      ))
+    ) {
+      throw new P2TRProductionCandidateAuthoritySupersededError()
+    }
+    if (
       result.rows.length !== 1 ||
       bytes32(result.rows[0].candidate_digest, "stored candidate digest") !==
         bytes32(candidateDigest, "candidate digest") ||
@@ -1221,6 +1232,57 @@ export class PostgresP2TRProductionActivationStore
         "Candidate authorization is absent, terminal, used, or mismatched"
       )
     }
+  }
+
+  // The lock above also fails when only its authority moved on: a newer
+  // canonical generation, a replaced certificate, an outbox blocker or a new
+  // outbox head. Tell that apart from a candidate whose guard or authorization
+  // is gone, so recovery can keep the candidate instead of dropping it.
+  private async candidateGuardStillOwnsAuthorization(
+    tokenID: string,
+    candidateDigest: string,
+    manifestHash: string
+  ): Promise<boolean> {
+    const result = await this.session.query(
+      `SELECT 1
+         FROM p2tr_candidate_enqueue_authorizations authz
+         JOIN p2tr_candidate_enqueue_transaction_guard guard_row
+           ON guard_row.manifest_hash = authz.manifest_hash
+          AND guard_row.token_id = authz.token_id
+          AND guard_row.candidate_digest = authz.candidate_digest
+         JOIN p2tr_watchtower_activation_manifest manifest
+           ON manifest.singleton = true
+          AND manifest.manifest_hash = authz.manifest_hash
+        WHERE authz.token_id = $1
+          AND authz.candidate_digest = $2
+          AND authz.manifest_hash = $3
+          AND authz.consumed_at IS NULL
+          AND authz.invalidated_at IS NULL
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM p2tr_candidate_enqueue_transaction_resolution resolution
+                 WHERE resolution.manifest_hash = guard_row.manifest_hash
+                   AND resolution.token_id = guard_row.token_id
+              )
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM p2tr_candidate_enqueue_retry_exhaustion_alert alert
+                 WHERE alert.manifest_hash = guard_row.manifest_hash
+                   AND alert.token_id = guard_row.token_id
+              )
+          AND NOT EXISTS (
+                SELECT 1
+                  FROM p2tr_candidate_enqueue_non_retryable_failure failure
+                 WHERE failure.manifest_hash = guard_row.manifest_hash
+                   AND failure.token_id = guard_row.token_id
+              )`,
+      [
+        hexBuffer(tokenID, "candidate token"),
+        hexBuffer(candidateDigest, "candidate digest"),
+        hexBuffer(manifestHash, "expected manifest hash"),
+      ]
+    )
+    return result.rows.length === 1
   }
   // Despite the `outboxIntentID` parameter name and the `outbox_intent_id`
   // column it writes, the value IS the outbox RECORD id — a 32-byte FK to
@@ -1865,10 +1927,7 @@ export class PostgresP2TRProductionActivationStore
     const failureDigest =
       normalized.failureDigest === undefined
         ? null
-        : hexBuffer(
-            normalized.failureDigest,
-            "retry alert transport failure digest"
-          )
+        : hexBuffer(normalized.failureDigest, "retry alert failure digest")
     const inserted = await this.session.query(
       `INSERT INTO p2tr_candidate_enqueue_retry_exhaustion_alert
          (manifest_hash, token_id, candidate_digest, attempt_count,
@@ -2658,19 +2717,19 @@ function normalizeCandidateEnqueueRetryExhaustionAlert(
       "retry alert attempt count"
     ),
   }
-  if (alert.lastAbortReason === "pre-commit-transport-abort") {
+  if (
+    alert.lastAbortReason === "pre-commit-transport-abort" ||
+    alert.lastAbortReason === "candidate-authority-superseded"
+  ) {
     if (alert.lastSQLState !== undefined || alert.failureDigest === undefined) {
       throw new Error(
-        "Candidate enqueue transport retry alert detail is inconsistent"
+        "Candidate enqueue abort retry alert detail is inconsistent"
       )
     }
     return {
       ...common,
       lastAbortReason: alert.lastAbortReason,
-      failureDigest: bytes32(
-        alert.failureDigest,
-        "retry alert transport failure digest"
-      ),
+      failureDigest: bytes32(alert.failureDigest, "retry alert failure digest"),
     }
   }
   if (
