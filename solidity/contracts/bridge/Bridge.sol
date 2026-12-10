@@ -32,6 +32,8 @@ import "./EcdsaLib.sol";
 import "./Wallets.sol";
 import "./Fraud.sol";
 import "./MovingFunds.sol";
+import "./P2TRPreSigning.sol";
+import "./P2TRReservation.sol";
 // P2TRSignatureFraudLifecycle removed -- the P2TR signature-fraud
 // lifecycle now lives in its own sidecar (P2TRSignatureFraudRouter),
 // peer to EcdsaFraudRouter.
@@ -66,6 +68,16 @@ contract Bridge is
     Initializable,
     IReceiveBalanceApproval
 {
+    error CallerNotSpvMaintainer();
+    error CallerNotEcdsaFraudRouter();
+    error CallerNotP2TRFraudRouter();
+    error CallerNotBank();
+    /// @dev Independent signer/contract that must authorize the historical
+    ///      Taproot coverage commitment before governance can initialize it.
+    ///      Zero permanently disables COMPLETE_V2 activation for this
+    ///      implementation.
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    address private immutable p2trCoverageAuthority;
     // Shared custom error for the five initialize() zero-address guards.
     // Converted from individual require strings to a single 4-byte
     // selector to keep the Bridge implementation under the 24 KiB
@@ -196,6 +208,65 @@ contract Bridge is
         bytes20 indexed walletPubKeyHash
     );
 
+    event WalletQuarantinedForP2TRFraud(
+        bytes20 indexed walletPubKeyHash,
+        Wallets.WalletState previousState
+    );
+
+    event WalletP2TRFraudQuarantineLifted(
+        bytes20 indexed walletPubKeyHash,
+        Wallets.WalletState restoredState
+    );
+
+    // Mirror of the Wallets library declaration so the event appears in
+    // the Bridge contract ABI. Consumers (indexers, tests) resolve event
+    // types from the Bridge artifact, not the library artifact.
+    event WalletMisbehaviorReported(
+        bytes20 indexed walletPubKeyHash,
+        bytes32 indexed reason,
+        address indexed notifier
+    );
+
+    event WalletRecoveryRequired(bytes20 indexed walletPubKeyHash);
+
+    event TaprootOutputKeyCoverageInitialized(
+        bytes32 indexed inventoryRoot,
+        uint64 inventoryCount
+    );
+
+    event TaprootOutputKeyCoverageAuthorized(
+        bytes32 indexed authorizationDigest,
+        address indexed authority,
+        address indexed fraudRouter,
+        uint64 historyStartBlock,
+        uint64 snapshotBlock,
+        bytes32 snapshotBlockHash,
+        bytes32 sourceCheckpointCommitment,
+        bytes32 linkedLibrariesCommitment
+    );
+
+    event TaprootOutputKeyCoverageLeafMigrated(
+        uint64 indexed leafIndex,
+        uint256 indexed depositKey,
+        bytes32 indexed walletID,
+        bytes32 outputKey,
+        uint64 migratedCount
+    );
+
+    event TaprootOutputKeyCoverageRebuildCheckpointsAuthorized(
+        bytes32 indexed sourceCheckpointCommitment,
+        bytes32 indexed sourceCheckpoint1,
+        bytes32 indexed sourceCheckpoint2
+    );
+
+    event TaprootOutputKeyCoverageLeafTerminallyResolved(
+        uint64 indexed leafIndex,
+        uint256 indexed depositKey,
+        bytes32 indexed walletID,
+        bytes32 outputKey,
+        uint64 migratedCount
+    );
+
     event WalletTerminated(
         bytes32 indexed ecdsaWalletID,
         bytes20 indexed walletPubKeyHash
@@ -273,6 +344,31 @@ contract Bridge is
     // in the Bridge contract ABI.
     event EcdsaFraudRouterSet(address ecdsaFraudRouter);
 
+    /// @notice Emitted when governance pins the current router and starts the
+    ///         fail-closed challenge drain required before replacement.
+    event EcdsaFraudRouterDrainStarted(address indexed ecdsaFraudRouter);
+
+    /// @notice Emitted when an old router is permanently disabled after drain.
+    event EcdsaFraudRouterRetired(address indexed ecdsaFraudRouter);
+
+    /// @notice Emitted by the atomic drained-router replacement.
+    event EcdsaFraudRouterReplaced(
+        address indexed previousEcdsaFraudRouter,
+        address indexed newEcdsaFraudRouter
+    );
+
+    event EcdsaFraudRouterCodeHashApproved(
+        address indexed ecdsaFraudRouter,
+        bytes32 indexed runtimeCodeHash
+    );
+    event EcdsaFraudRouterMigrationPrepared(
+        address indexed previousEcdsaFraudRouter,
+        address indexed newEcdsaFraudRouter,
+        bytes32 indexed challengeSetHash,
+        uint256 challengeCount,
+        uint256 totalEscrow
+    );
+
     // Mirror of the BridgeState library declaration so the event appears
     // in the Bridge contract ABI.
     event P2TRFraudRouterSet(address p2trFraudRouter);
@@ -281,14 +377,17 @@ contract Bridge is
     // appears in the Bridge contract ABI.
     event LifecycleRouterSet(address lifecycleRouter);
 
-    // Declared for ABI back-compat. D-2.2 slice 3 removed the
-    // scheme setter so this event never fires post-slice-3;
-    // the declaration stays so out-of-tree tooling registered
-    // for the topic doesn't see a missing entry.
+    /// @notice ABI-back-compat stub. D-2.2 slice 3 removed the
+    ///         scheme setter so this event never fires post-slice-3;
+    ///         the declaration is kept so out-of-tree tooling
+    ///         registered for the topic does not see a missing entry.
     event NewWalletSchemeSet(BridgeState.WalletScheme indexed scheme);
 
-    // Mirror of the BridgeState library declaration so the D-2
-    // hard-retirement event appears in the Bridge contract ABI.
+    /// @notice ABI-back-compat stub. D-2.2 dropped the `emit EcdsaRetired()`
+    ///         call so this event never fires; the declaration is kept
+    ///         so the D-2 hard-retirement event appears in the Bridge
+    ///         contract ABI for historical indexing. Off-chain consumers
+    ///         should query `Bridge.ecdsaRetired()` instead.
     event EcdsaRetired();
 
     /// @notice Emitted once for every legacy fraud challenge migrated
@@ -304,16 +403,15 @@ contract Bridge is
 
     event RebateStakingSet(address rebateStaking);
 
+    error EcdsaFraudRouterRetiredCaller();
+
     /// @notice Emitted when a deposit's vault field is corrected via governance.
     /// @dev This event is used for transparency when fixing deposits that were
     ///      revealed with incorrect vault targets.
     event DepositVaultFixed(uint256 indexed depositKey, address newVault);
 
     modifier onlySpvMaintainer() {
-        require(
-            self.isSpvMaintainer[msg.sender],
-            "Caller is not SPV maintainer"
-        );
+        if (!self.isSpvMaintainer[msg.sender]) revert CallerNotSpvMaintainer();
         _;
     }
 
@@ -323,11 +421,10 @@ contract Bridge is
     ///         function performs the wallet termination + stake seizure
     ///         side-effect on the router's behalf.
     modifier onlyEcdsaFraudRouter() {
-        require(
-            self.ecdsaFraudRouter != address(0) &&
-                msg.sender == self.ecdsaFraudRouter,
-            "Caller is not ECDSA fraud router"
-        );
+        if (
+            self.ecdsaFraudRouter == address(0) ||
+            msg.sender != self.ecdsaFraudRouter
+        ) revert CallerNotEcdsaFraudRouter();
         _;
     }
 
@@ -338,16 +435,16 @@ contract Bridge is
     ///         separate modifiers so a compromise of one cannot
     ///         impersonate the other.
     modifier onlyP2TRFraudRouter() {
-        require(
-            self.p2trFraudRouter != address(0) &&
-                msg.sender == self.p2trFraudRouter,
-            "Caller is not P2TR fraud router"
-        );
+        if (
+            self.p2trFraudRouter == address(0) ||
+            msg.sender != self.p2trFraudRouter
+        ) revert CallerNotP2TRFraudRouter();
         _;
     }
 
     /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {
+    constructor(address _p2trCoverageAuthority) {
+        p2trCoverageAuthority = _p2trCoverageAuthority;
         _disableInitializers();
     }
 
@@ -441,23 +538,7 @@ contract Bridge is
     ///      - fundingTxHash (little-endian): 0x7ee3fcd03309745af5f35f07572b68affb3f551d8de70b194773644a47c9bb9c
     ///      - fundingOutputIndex: 1
     function initializeV2_FixVaultZeroDeposit() external reinitializer(2) {
-        // Deposit key: keccak256(fundingTxHash || fundingOutputIndex)
-        uint256 depositKey = 0xf3bc9cd6f46f4c206bc8711e40bb5692e8fe5f0ac4d4da0a709dc71bb751c98a;
-
-        // Target vault: TBTCVault on mainnet
-        address tbtcVault = 0x9C070027cdC9dc8F82416B2e5314E11DFb4FE3CD;
-
-        // Safety checks
-        Deposit.DepositRequest storage deposit = self.deposits[depositKey];
-        require(deposit.revealedAt != 0, "Deposit not revealed");
-        require(deposit.vault == address(0), "Vault already set");
-        require(deposit.sweptAt == 0, "Deposit already swept");
-
-        // Fix the vault
-        deposit.vault = tbtcVault;
-
-        // Emit event for transparency
-        emit DepositVaultFixed(depositKey, tbtcVault);
+        self.initializeV2FixVaultZeroDeposit();
     }
 
     /// @notice Used by the depositor to reveal information about their P2(W)SH
@@ -739,7 +820,7 @@ contract Bridge is
         uint256 amount,
         bytes calldata redemptionData
     ) external override {
-        require(msg.sender == address(self.bank), "Caller is not the bank");
+        if (msg.sender != address(self.bank)) revert CallerNotBank();
 
         self.requestRedemption(
             balanceOwner,
@@ -1173,6 +1254,19 @@ contract Bridge is
         self.registerNewFrostWallet(xOnlyOutputKey);
     }
 
+    /// @notice A callback function that is called by the FROST Wallet Registry
+    ///         once a wallet heartbeat failure is detected.
+    /// @param xOnlyOutputKey Wallet's 32-byte x-only Taproot output key.
+    /// @dev Requirements:
+    ///      - The only caller authorized to call this function is the
+    ///        registered FROST wallet registry,
+    ///      - Wallet must be in Live state.
+    function __frostWalletHeartbeatFailedCallback(bytes32 xOnlyOutputKey)
+        external
+    {
+        self.notifyFrostWalletHeartbeatFailed(xOnlyOutputKey);
+    }
+
     /// @notice A callback function that is called by the ECDSA Wallet Registry
     ///         once a wallet heartbeat failure is detected.
     /// @param publicKeyX Wallet's public key's X coordinate.
@@ -1223,147 +1317,21 @@ contract Bridge is
         self.notifyWalletClosingPeriodElapsed(walletPubKeyHash);
     }
 
-    /// @notice Submits a fraud challenge indicating that a UTXO being under
-    ///         wallet control was unlocked by the wallet but was not used
-    ///         according to the protocol rules. That means the wallet signed
-    ///         a transaction input pointing to that UTXO and there is a unique
-    ///         sighash and signature pair associated with that input. This
-    ///         function uses those parameters to create a fraud accusation that
-    ///         proves a given transaction input unlocking the given UTXO was
-    ///         actually signed by the wallet. This function cannot determine
-    ///         whether the transaction was actually broadcast and the input was
-    ///         consumed in a fraudulent way so it just opens a challenge period
-    ///         during which the wallet can defeat the challenge by submitting
-    ///         proof of a transaction that consumes the given input according
-    ///         to protocol rules. To prevent spurious allegations, the caller
-    ///         must deposit ETH that is returned back upon justified fraud
-    ///         challenge or confiscated otherwise.
-    /// @param walletPublicKey The public key of the wallet in the uncompressed
-    ///        and unprefixed format (64 bytes).
-    /// @param preimageSha256 The hash that was generated by applying SHA-256
-    ///        one time over the preimage used during input signing. The preimage
-    ///        is a serialized subset of the transaction and its structure
-    ///        depends on the transaction input (see BIP-143 for reference).
-    ///        Notice that applying SHA-256 over the `preimageSha256` results
-    ///        in `sighash`.  The path from `preimage` to `sighash` looks like
-    ///        this:
-    ///        preimage -> (SHA-256) -> preimageSha256 -> (SHA-256) -> sighash.
-    /// @param signature Bitcoin signature in the R/S/V format.
-    /// @dev Requirements:
-    ///      - Wallet behind `walletPublicKey` must be in Live or MovingFunds
-    ///        or Closing state,
-    ///      - The challenger must send appropriate amount of ETH used as
-    ///        fraud challenge deposit,
-    ///      - The signature (represented by r, s and v) must be generated by
-    ///        the wallet behind `walletPubKey` during signing of `sighash`
-    ///        which was calculated from `preimageSha256`,
-    ///      - Wallet can be challenged for the given signature only once.
     // submitFraudChallenge: moved to EcdsaFraudRouter (sidecar).
     // Consumers must call the router contract directly. The router's
     // address is set via Bridge.setEcdsaFraudRouter and is available
     // via Bridge.ecdsaFraudRouter().
 
-    /// @notice Allows to defeat a pending fraud challenge against a wallet if
-    ///         the transaction that spends the UTXO follows the protocol rules.
-    ///         In order to defeat the challenge the same `walletPublicKey` and
-    ///         signature (represented by `r`, `s` and `v`) must be provided as
-    ///         were used to calculate the sighash during input signing.
-    ///         The fraud challenge defeat attempt will only succeed if the
-    ///         inputs in the preimage are considered honestly spent by the
-    ///         wallet. Therefore the transaction spending the UTXO must be
-    ///         proven in the Bridge before a challenge defeat is called.
-    ///         If successfully defeated, the fraud challenge is marked as
-    ///         resolved and the amount of ether deposited by the challenger is
-    ///         sent to the treasury.
-    /// @param walletPublicKey The public key of the wallet in the uncompressed
-    ///        and unprefixed format (64 bytes).
-    /// @param preimage The preimage which produces sighash used to generate the
-    ///        ECDSA signature that is the subject of the fraud claim. It is a
-    ///        serialized subset of the transaction. The exact subset used as
-    ///        the preimage depends on the transaction input the signature is
-    ///        produced for. See BIP-143 for reference.
-    /// @param witness Flag indicating whether the preimage was produced for a
-    ///        witness input. True for witness, false for non-witness input.
-    /// @dev Requirements:
-    ///      - `walletPublicKey` and `sighash` calculated as `hash256(preimage)`
-    ///        must identify an open fraud challenge,
-    ///      - the preimage must be a valid preimage of a transaction generated
-    ///        according to the protocol rules and already proved in the Bridge,
-    ///      - before a defeat attempt is made the transaction that spends the
-    ///        given UTXO must be proven in the Bridge.
     // defeatFraudChallenge: moved to EcdsaFraudRouter (sidecar).
 
-    /// @notice Allows to defeat a pending fraud challenge against a wallet by
-    ///         proving the sighash and signature were produced for an off-chain
-    ///         wallet heartbeat message following a strict format.
-    ///         In order to defeat the challenge the same `walletPublicKey` and
-    ///         signature (represented by `r`, `s` and `v`) must be provided as
-    ///         were used to calculate the sighash during heartbeat message
-    ///         signing. The fraud challenge defeat attempt will only succeed if
-    ///         the signed message follows a strict format required for
-    ///         heartbeat messages. If successfully defeated, the fraud
-    ///         challenge is marked as resolved and the amount of ether
-    ///         deposited by the challenger is sent to the treasury.
-    /// @param walletPublicKey The public key of the wallet in the uncompressed
-    ///        and unprefixed format (64 bytes).
-    /// @param heartbeatMessage Off-chain heartbeat message meeting the heartbeat
-    ///        message format requirements which produces sighash used to
-    ///        generate the ECDSA signature that is the subject of the fraud
-    ///        claim.
-    /// @dev Requirements:
-    ///      - `walletPublicKey` and `sighash` calculated as
-    ///        `hash256(heartbeatMessage)` must identify an open fraud challenge,
-    ///      - `heartbeatMessage` must follow a strict format of heartbeat
-    ///        messages.
     // defeatFraudChallengeWithHeartbeat: moved to EcdsaFraudRouter
     // (sidecar).
 
-    /// @notice Notifies about defeat timeout for the given fraud challenge.
-    ///         Can be called only if there was a fraud challenge identified by
-    ///         the provided `walletPublicKey` and `sighash` and it was not
-    ///         defeated on time. The amount of time that needs to pass after
-    ///         a fraud challenge is reported is indicated by the
-    ///         `challengeDefeatTimeout`. After a successful fraud challenge
-    ///         defeat timeout notification the fraud challenge is marked as
-    ///         resolved, the stake of each operator is slashed, the ether
-    ///         deposited is returned to the challenger and the challenger is
-    ///         rewarded.
-    /// @param walletPublicKey The public key of the wallet in the uncompressed
-    ///        and unprefixed format (64 bytes).
-    /// @param walletMembersIDs Identifiers of the wallet signing group members.
-    /// @param preimageSha256 The hash that was generated by applying SHA-256
-    ///        one time over the preimage used during input signing. The preimage
-    ///        is a serialized subset of the transaction and its structure
-    ///        depends on the transaction input (see BIP-143 for reference).
-    ///        Notice that applying SHA-256 over the `preimageSha256` results
-    ///        in `sighash`.  The path from `preimage` to `sighash` looks like
-    ///        this:
-    ///        preimage -> (SHA-256) -> preimageSha256 -> (SHA-256) -> sighash.
-    /// @dev Requirements:
-    ///      - The wallet must be in the Live or MovingFunds or Closing or
-    ///        Terminated state,
-    ///      - The `walletPublicKey` and `sighash` calculated from
-    ///        `preimageSha256` must identify an open fraud challenge,
-    ///      - The expression `keccak256(abi.encode(walletMembersIDs))` must
-    ///        be exactly the same as the hash stored under `membersIdsHash`
-    ///        for the given `walletID`. Those IDs are not directly stored
-    ///        in the contract for gas efficiency purposes but they can be
-    ///        read from appropriate `DkgResultSubmitted` and `DkgResultApproved`
-    ///        events of the `WalletRegistry` contract,
-    ///      - The amount of time indicated by `challengeDefeatTimeout` must pass
-    ///        after the challenge was reported.
     // notifyFraudChallengeDefeatTimeout: moved to EcdsaFraudRouter
     // (sidecar). The router calls back into
     // Bridge.slashWalletForFraud (gated by `onlyEcdsaFraudRouter`)
     // to perform the wallet termination + stake seizure side-effect.
 
-    /// @notice Processes a P2TR signature-fraud challenge lifecycle action.
-    /// @param action Lifecycle action to process: submit, defeat, or timeout.
-    /// @param payload ABI-encoded structured transaction, prevout, and
-    ///        witness-signature fields used to reconstruct and verify the
-    ///        BIP-341/BIP-340 signature evidence.
-    /// @param walletMembersIDs Identifiers of the wallet signing group members.
-    ///        Used only by the timeout action.
     // processP2TRSignatureFraudChallenge: moved to its own sidecar
     // (P2TRSignatureFraudRouter). The router holds the P2TR
     // signature-fraud challenge state, escrows ETH directly, and
@@ -2183,7 +2151,16 @@ contract Bridge is
             uint32 fraudNotifierRewardMultiplier
         )
     {
-        fraudChallengeDepositAmount = self.fraudChallengeDepositAmount;
+        if (self.retiredEcdsaFraudRouters[msg.sender]) {
+            revert EcdsaFraudRouterRetiredCaller();
+        }
+
+        // Legacy routers read the deposit and timeout through the same view.
+        // During drain, make new submissions economically impossible without
+        // disabling timeout resolution of challenges already in flight.
+        fraudChallengeDepositAmount = msg.sender == self.ecdsaFraudRouterInDrain
+            ? type(uint96).max
+            : self.fraudChallengeDepositAmount;
         fraudChallengeDefeatTimeout = self.fraudChallengeDefeatTimeout;
         fraudSlashingAmount = self.fraudSlashingAmount;
         fraudNotifierRewardMultiplier = self.fraudNotifierRewardMultiplier;
@@ -2446,11 +2423,11 @@ contract Bridge is
     ///      `setRedemptionWatchtower` and `setFrostWalletRegistry`).
     ///      After being set, the router becomes the only address
     ///      permitted to invoke `slashWalletForFraud` on this Bridge.
-    function setEcdsaFraudRouter(address ecdsaFraudRouter)
-        external
-        onlyGovernance
-    {
-        self.setEcdsaFraudRouter(ecdsaFraudRouter);
+    function setEcdsaFraudRouter(
+        address ecdsaFraudRouter,
+        bytes32 expectedCodeHash
+    ) external onlyGovernance {
+        self.configureEcdsaFraudRouter(ecdsaFraudRouter, expectedCodeHash);
     }
 
     /// @notice Returns the address of the EcdsaFraudRouter sidecar.
@@ -2458,6 +2435,40 @@ contract Bridge is
     ///         `setEcdsaFraudRouter`.
     function ecdsaFraudRouter() external view returns (address) {
         return self.ecdsaFraudRouter;
+    }
+
+    /// @notice Returns the governance-approved runtime bytecode hash of the
+    ///         authoritative ECDSA fraud router.
+    function ecdsaFraudRouterCodeHash() external view returns (bytes32) {
+        return self.ecdsaFraudRouterCodeHash;
+    }
+
+    /// @notice Returns the router pinned by an in-progress fail-closed drain,
+    ///         or address(0) when no cutover is in progress.
+    function ecdsaFraudRouterInDrain() external view returns (address) {
+        return self.ecdsaFraudRouterInDrain;
+    }
+
+    /// @notice Returns whether a replaced router is permanently retired.
+    function isEcdsaFraudRouterRetired(address ecdsaFraudRouter)
+        external
+        view
+        returns (bool)
+    {
+        return self.retiredEcdsaFraudRouters[ecdsaFraudRouter];
+    }
+
+    /// @notice Governance-only dispatcher for the delayed ECDSA router
+    ///         cutover. Action 0 begins drain, 1 migrates the committed
+    ///         inventory, and 2 finalizes after independent reconciliation.
+    /// @dev Typed workflow methods live on BridgeGovernance. Keeping one
+    ///      Bridge selector and decoding in linked Fraud bytecode preserves
+    ///      EIP-170 margin for the combined upgrade stack.
+    function processEcdsaFraudRouterCutover(
+        uint8 action,
+        bytes calldata payload
+    ) external onlyGovernance {
+        self.processEcdsaFraudRouterCutover(action, payload);
     }
 
     /// @notice Privileged callback the EcdsaFraudRouter invokes to
@@ -2486,31 +2497,21 @@ contract Bridge is
         );
     }
 
-    /// @notice Governance helper transferring unresolved legacy fraud
-    ///         challenges and their aggregate ETH escrow to a router sidecar.
-    /// @param challengeKeys Identifiers of legacy challenges (from
-    ///        `BridgeState.fraudChallenges`) to migrate.
-    /// @dev Requirements:
-    ///      - Caller must be governance,
-    ///      - `routerKind` must be 0 (ECDSA) or 1 (P2TR),
-    ///      - The selected router must be set,
-    ///      - Every key must reference an unresolved legacy challenge.
-    function migrateLegacyFraudChallenges(
-        uint8 routerKind,
-        uint256[] calldata challengeKeys
-    ) external onlyGovernance {
-        self.migrateLegacyFraudChallenges(routerKind, challengeKeys);
-    }
-
-    /// @notice Sets the P2TRSignatureFraudRouter sidecar address.
-    /// @dev Same one-time-setter pattern as `setEcdsaFraudRouter`.
-    ///      The router and Bridge are deployed together at the
-    ///      cutover; the two sidecars are wired independently.
-    function setP2TRFraudRouter(address p2trFraudRouter)
+    /// @notice Initializes, migrates, or reads the one-shot historical
+    ///         Taproot output-key coverage inventory. See P2TRReservation for
+    ///         the versioned action payloads.
+    function processTaprootOutputKeyCoverage(bytes calldata payload)
         external
-        onlyGovernance
+        returns (bytes memory)
     {
-        self.setP2TRFraudRouter(p2trFraudRouter);
+        return
+            P2TRReservation.processTaprootOutputKeyCoverage(
+                self,
+                payload,
+                msg.sender == governance,
+                p2trCoverageAuthority,
+                governance
+            );
     }
 
     /// @notice Returns the address of the P2TRSignatureFraudRouter
@@ -2520,22 +2521,57 @@ contract Bridge is
         return self.p2trFraudRouter;
     }
 
-    /// @notice Privileged callback the P2TRSignatureFraudRouter
-    ///         invokes from its timeout path. Functionally identical
-    ///         to `slashWalletForFraud`; declared separately so the
-    ///         two router callbacks are gated by independent
-    ///         modifiers and a compromise of one router cannot
-    ///         impersonate the other.
-    function slashWalletForP2TRFraud(
-        bytes20 walletPubKeyHash,
-        uint32[] calldata walletMembersIDs,
-        address challenger
-    ) external onlyP2TRFraudRouter {
-        self.notifyWalletFraudChallengeDefeatTimeout(
-            walletPubKeyHash,
-            walletMembersIDs,
-            challenger
-        );
+    /// @notice Returns the address of the configured FROST wallet
+    ///         registry, or address(0) until governance calls
+    ///         `setFrostWalletRegistry`.
+    /// @dev Read directly from BridgeState so operators can verify
+    ///      the FROST activation wiring without falling back to
+    ///      log-scanning the `FrostWalletRegistrySet` event.
+    function frostWalletRegistry() external view returns (address) {
+        return self.frostWalletRegistry;
+    }
+
+    /// @notice Returns the address of the configured BridgeLifecycleRouter,
+    ///         or address(0) until governance calls `setLifecycleRouter`.
+    /// @dev Read directly from BridgeState so operators can verify
+    ///      the FROST activation wiring without falling back to
+    ///      log-scanning the `LifecycleRouterSet` event.
+    function lifecycleRouter() external view returns (address) {
+        return self.lifecycleRouter;
+    }
+
+    /// @notice Builds the immutable COMPLETE_V2 reservation digest before
+    ///         wallet seats attest it. The returned Bitcoin transaction hash
+    ///         uses raw/internal Bitcoin byte order, not RPC display order.
+    /// @dev Action payloads are defined by P2TRPreSigning. This view runs the
+    ///      existing proposal validator plus exact transaction validation but
+    ///      does not reserve resources or authorize a signature.
+    function previewP2TRTransactionAuthorization(bytes calldata payload)
+        external
+        view
+        returns (bytes memory)
+    {
+        return P2TRPreSigning.preview(self, payload);
+    }
+
+    /// @notice Reserves Bridge resources and permanently authorizes one exact
+    ///         DEFAULT/no-annex P2TR transaction variant after 51 sorted wallet
+    ///         seats attest the current preview digest.
+    function authorizeP2TRTransaction(bytes calldata payload)
+        external
+        returns (bytes memory)
+    {
+        return P2TRPreSigning.authorize(self, payload);
+    }
+
+    /// @notice Compact COMPLETE_V2 callback used for quarantine, restoration,
+    ///         and recovery-required timeout transitions.
+    function processP2TRWalletLifecycle(bytes calldata payload)
+        external
+        onlyP2TRFraudRouter
+        returns (bytes memory)
+    {
+        return P2TRReservation.processWalletLifecycle(self, payload);
     }
 
     // Note: `migrateLegacyFraudChallenges(routerKind, keys)` above

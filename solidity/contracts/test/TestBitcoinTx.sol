@@ -22,22 +22,6 @@ contract TestBitcoinTx {
         emit ProofValidated(BitcoinTx.validateProof(self, txInfo, proof));
     }
 
-    function extractPubKeyHash(bytes calldata output)
-        external
-        view
-        returns (bytes20)
-    {
-        return BitcoinTx.extractPubKeyHash(self, output);
-    }
-
-    function extractWalletID(bytes calldata output)
-        external
-        view
-        returns (bytes32)
-    {
-        return BitcoinTx.extractWalletID(self, output);
-    }
-
     function extractWalletPubKeyHash(bytes calldata output)
         external
         view
@@ -58,6 +42,13 @@ contract TestBitcoinTx {
         bytes32 walletID
     ) external {
         self.walletIDByWalletPubKeyHash[walletPubKeyHash] = walletID;
+    }
+
+    function setWalletEcdsaWalletID(
+        bytes20 walletPubKeyHash,
+        bytes32 ecdsaWalletID
+    ) external {
+        self.registeredWallets[walletPubKeyHash].ecdsaWalletID = ecdsaWalletID;
     }
 
     function deriveWalletPubKeyHashFromXOnly(bytes32 xOnlyKey)

@@ -114,19 +114,18 @@ contract FrostWalletRegistry is
     ///         which protects against claim replay.
     mapping(bytes32 => uint256) public inactivityClaimNonce; // walletID -> nonce
 
-    /// @notice RFC v4 delta #4: defensive guard against duplicate
-    ///         FROST wallet registration. Set in `approveDkgResult`
-    ///         when a wallet is successfully registered; re-checked
-    ///         at the top of `submitDkgResult` to fail fast (and
-    ///         to prevent a griefing attack where a malicious
-    ///         operator submits a valid-but-already-registered
-    ///         result, which would otherwise consume the challenge
-    ///         window without yielding a new wallet — leaving the
-    ///         DKG state machine locked until timeout).
-    ///         Layered on top of the Bridge's own collision check
-    ///         in `Wallets.registerNewFrostWallet`; mirrors the
-    ///         pattern PR #435 uses for `fraudChallenges`.
-    mapping(bytes32 => bool) public registered; // xOnlyOutputKey -> true
+    /// @notice RFC v4 delta #4: permanent tombstone of every wallet_id that has
+    ///         ever been registered. Set in `approveDkgResult` when a wallet
+    ///         is successfully registered and never cleared (the registry's
+    ///         `membership` namespace is what `isWalletRegistered` reads and
+    ///         that namespace is cleared by `closeWallet`).
+    ///         Layered on top of the Bridge's own collision check in
+    ///         `Wallets.registerNewFrostWallet`; mirrors the pattern PR #435
+    ///         uses for `fraudChallenges`.
+    /// @dev Keys exclusively represent permanently registered wallet IDs.
+    ///      Migration metadata is kept in dedicated wallet storage and must
+    ///      never enter this namespace because DKG submission consults it.
+    mapping(bytes32 => bool) public registered; // wallet ID -> true (ever-registered)
 
     // Address that initiates wallet CREATION on the FROST registry.
     // Set to Bridge at initialize() time. Bridge calls
@@ -156,12 +155,15 @@ contract FrostWalletRegistry is
 
     /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
     SortitionPool public immutable sortitionPool;
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    address internal immutable archiveMigrationImplementation;
     IRandomBeacon public randomBeacon;
 
     /// @notice Contract providing FROST operator authorization weights. The
     ///         current production source is `FrostAllowlist`, but the registry
     ///         only depends on this neutral interface. Source migration is
-    ///         upgrade-only because `initializeV2` is intentionally one-shot.
+    ///         restricted to governance calls while the DKG state machine is
+    ///         IDLE (see `updateAuthorizationSource`).
     IFrostAuthorizationSource public authorizationSource;
 
     // Events
@@ -197,10 +199,28 @@ contract FrostWalletRegistry is
 
     event WalletClosed(bytes32 indexed walletID);
 
-    event DkgMaliciousResultSlashed(
+    /// @notice Emitted when governance restores the membership commitment of
+    ///         a wallet closed before archive tombstones were introduced.
+    event WalletMembershipBackfilled(
+        bytes32 indexed walletID,
+        bytes32 membersIdsHash
+    );
+
+    event WalletArchiveMigrationCompleted(bytes32 indexed manifestHash);
+
+    /// @notice Emitted when a proven-malicious DKG result has been reported to
+    ///         the configured authorization source.
+    /// @dev Deliberately does NOT assert that value was seized. The
+    ///      permissioned `FrostAllowlist` source is event-only by design and
+    ///      seizes nothing, so `requestedSlashingAmount` is the penalty this
+    ///      contract asked for, not a settled amount. A bonded authorization
+    ///      source emits its own settlement events; consumers that need to
+    ///      know what was actually seized must read those, never this.
+    event DkgMaliciousResultReported(
         bytes32 indexed resultHash,
-        uint256 slashingAmount,
-        address maliciousSubmitter
+        address indexed maliciousSubmitter,
+        address indexed notifier,
+        uint256 requestedSlashingAmount
     );
 
     event DkgMaliciousResultSlashingFailed(
@@ -255,6 +275,19 @@ contract FrostWalletRegistry is
     ///         Custom error (not require string) so it survives
     ///         all JSON-RPC node decoding paths.
     error LifecycleOwnerNotSet();
+
+    /// @notice Raised when `updateWalletOwner` or `updateLifecycleOwner`
+    ///         is called with the zero address. Set by governance; the
+    ///         zero address would make `requestNewWallet()`/`closeWallet()`
+    ///         revert forever.
+    error OwnerAddressCannotBeZero();
+
+    /// @notice Raised when `updateWalletOwner` or `updateLifecycleOwner`
+    ///         is called while DKG is in any state other than IDLE.
+    ///         Reassigning wallet/lifecycle ownership mid-DKG can wedge
+    ///         the in-flight session against a new owner that never
+    ///         requested the wallet.
+    error DkgNotIdle();
 
     event OperatorRegistered(
         address indexed stakingProvider,
@@ -336,6 +369,15 @@ contract FrostWalletRegistry is
         _;
     }
 
+    /// @dev Freezes every DKG state transition while an upgraded proxy still
+    ///      lacks its validated archive manifest. This also stops a request
+    ///      that raced the proxy upgrade from advancing after the upgrade.
+    modifier onlyAfterArchiveMigration() {
+        // solhint-disable-next-line reason-string
+        require(wallets.isArchiveReady());
+        _;
+    }
+
     modifier onlyReimbursableAdmin() override {
         require(governance == msg.sender, "Caller is not the governance");
         _;
@@ -346,129 +388,109 @@ contract FrostWalletRegistry is
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor(SortitionPool _sortitionPool) {
         sortitionPool = _sortitionPool;
+        archiveMigrationImplementation = address(this);
 
         _disableInitializers();
     }
 
     /// @dev Initializes upgradable contract on deployment.
+    /// @param _frostDkgValidator FROST DKG result validator (RFC v4 digest).
     /// @param _bridge Bridge address — serves two distinct roles:
-    ///        (a) wired into the DKG result digest for
-    ///            cross-deployment replay safety (RFC v4); and
-    ///        (b) set as the registry's `walletOwner`, so the
-    ///            `onlyWalletOwner` modifier on `requestNewWallet` /
-    ///            `closeWallet` / etc. resolves correctly when
-    ///            Bridge's scheme-aware dispatcher (post-C-2)
-    ///            routes wallet-creation requests here. Without
-    ///            this, the registry would be deployed-but-dead
-    ///            even AFTER `setFrostWalletRegistry` wires it
-    ///            to Bridge, because every entry would revert
-    ///            with `Caller is not the Wallet Owner`.
-    ///            (Per PR #441 review.)
+    ///        (a) wired into the DKG result digest for cross-deployment
+    ///            replay safety (RFC v4); and (b) set as the registry's
+    ///        `walletOwner`, so the `onlyWalletOwner` modifier on
+    ///        `requestNewWallet` / `closeWallet` / etc. resolves correctly
+    ///        when Bridge's scheme-aware dispatcher (post-C-2) routes
+    ///        wallet-creation requests here.
+    /// @param _authorizationSource Initial FROST authorization source
+    ///        (DAO-managed allowlist under the shipped configuration).
+    ///        May be `address(0)` — when the production wiring deploys
+    ///        the registry before the allowlist contract exists (current
+    ///        hardhat-deploy order), governance calls
+    ///        `updateAuthorizationSource` to set the source. Passing a
+    ///        non-zero address here lets deploy scripts that DO deploy
+    ///        the allowlist first bind it atomically, eliminating the
+    ///        fail-closed window in `_currentAuthorizationSource()` for
+    ///        those deploys. The address is never read until governance
+    ///        sets the source explicitly, so both flows stay valid.
     function initialize(
-        DKGValidator _ecdsaDkgValidator,
+        DKGValidator _frostDkgValidator,
         IRandomBeacon _randomBeacon,
         ReimbursementPool _reimbursementPool,
-        address _bridge
+        address _bridge,
+        IFrostAuthorizationSource _authorizationSource
     ) external initializer {
         randomBeacon = _randomBeacon;
         reimbursementPool = _reimbursementPool;
-        // Wire walletOwner = Bridge at init time. The
-        // `updateWalletOwner` external still exists for
-        // governance to retarget in a future deploy where
-        // Bridge ownership is moved (e.g., to a router or
-        // lifecycle-dispatch contract).
         walletOwner = IFrostWalletOwner(_bridge);
         emit WalletOwnerUpdated(_bridge);
 
         _transferGovernance(msg.sender);
 
-        //
-        // All parameters set in the constructor are initial ones, used at the
-        // moment contracts were deployed for the first time. Parameters are
-        // governable and values assigned in the constructor do not need to
-        // reflect the current ones.
-        //
-
-        // Minimum authorization is 40k T.
-        //
-        // Authorization decrease delay is 45 days.
-        //
-        // Authorization decrease change period is 45 days. It means pending
-        // authorization decrease can be overwritten all the time.
         authorization.setMinimumAuthorization(40_000e18);
         authorization.setAuthorizationDecreaseDelay(3_888_000);
         authorization.setAuthorizationDecreaseChangePeriod(3_888_000);
 
-        // Malicious DKG result slashing amount is set initially to 1% of the
-        // minimum authorization (400 T). This values needs to be increased
-        // significantly once the system is fully launched.
-        //
-        // Notifier multiplier kept at 100 for compatibility with the
-        // authorization-source hook. The FROST allowlist hook is event-only.
-        //
-        // Inactive operators are set as ineligible for rewards for 2 weeks.
         _maliciousDkgResultSlashingAmount = 400e18;
         _maliciousDkgResultNotificationRewardMultiplier = 100;
         _sortitionPoolRewardsBanDuration = 2 weeks;
 
-        // DKG seed timeout is set to 48h assuming 15s block time. The same
-        // value is used by the Random Beacon as a relay entry hard timeout.
-        //
-        // DKG result challenge period length is set to 48h as well, assuming
-        // 15s block time.
-        //
-        // DKG result submission timeout covers:
-        // - 20 blocks required to confirm the DkgStarted event off-chain
-        // - 1 attempt of the off-chain protocol that takes 216 blocks at most
-        // - 3 blocks to submit the result for each of the 100 members
-        // That gives: 20 + (1 * 216) + (3 * 100) = 536
-        //
-        //
-        // The original DKG result submitter has 20 blocks to approve it before
-        // anyone else can do that.
-        //
-        // With these parameters, the happy path takes no more than 104 hours.
-        // In practice, it should take about 48 hours (just the challenge time).
-        // Optimization noted during PR #441 review: `registry`
-        // address is no longer passed at init time — FrostDkg's
-        // internal library functions execute in this contract's
-        // context, so `address(this)` at the validate call site
-        // evaluates to the registry address directly.
-        dkg.init(sortitionPool, _ecdsaDkgValidator, _bridge);
+        dkg.init(sortitionPool, _frostDkgValidator, _bridge);
         dkg.setSeedTimeout(11_520);
         dkg.setResultChallengePeriodLength(11_520);
         dkg.setResultChallengeExtraGas(50_000);
         dkg.setResultSubmissionTimeout(536);
         dkg.setSubmitterPrecedencePeriodLength(20);
 
-        // DKG result submission recreates the 100-member group selected for the
-        // current seed. The reimbursement includes headroom over the measured
-        // cost of that validation against a populated sortition pool.
         _dkgResultSubmissionGas = 1_500_000;
-
-        // The remaining gas parameters were adjusted based on Ethereum state in
-        // April 2022. If the cost of EVM opcodes changes over time, these
-        // parameters will have to be updated.
         _dkgResultApprovalGasOffset = 72_000;
         _notifyOperatorInactivityGasOffset = 93_000;
         _notifySeedTimeoutGasOffset = 7_250;
         _notifyDkgTimeoutNegativeGasOffset = 2_300;
+
+        // Atomic source binding when available; otherwise governance must
+        // call `updateAuthorizationSource` before any function that reads
+        // `_currentAuthorizationSource()`.
+        if (address(_authorizationSource) != address(0)) {
+            authorizationSource = _authorizationSource;
+            emit AuthorizationSourceUpdated(address(_authorizationSource));
+        }
+
+        Inactivity.initializeFreshArchive(wallets);
     }
 
-    /// @notice Wires the FROST operator authorization source. Authorization
-    ///         callbacks and authorization weight reads are disabled until this
-    ///         method is called.
-    function initializeV2(address _authorizationSource)
-        external
-        reinitializer(2)
-    {
-        require(governance == msg.sender, "Caller is not the governance");
+    /// @notice Updates the FROST authorization source. The current production
+    ///         source is `FrostAllowlist`, but governance may rotate to a
+    ///         future bonded or permissionless source. Reverts while a DKG
+    ///         is in any state other than IDLE to avoid swapping the
+    ///         authorization-checking surface mid-session.
+    function updateAuthorizationSource(
+        IFrostAuthorizationSource _authorizationSource
+    ) external onlyGovernance {
         require(
-            _authorizationSource != address(0),
+            address(_authorizationSource) != address(0),
             "Authorization source address cannot be zero"
         );
-        authorizationSource = IFrostAuthorizationSource(_authorizationSource);
-        emit AuthorizationSourceUpdated(_authorizationSource);
+        require(
+            dkg.currentState() == DKG.State.IDLE,
+            "Current state is not IDLE"
+        );
+        authorizationSource = _authorizationSource;
+        emit AuthorizationSourceUpdated(address(_authorizationSource));
+    }
+
+    /// @notice Enters the frozen archive phase atomically with the proxy
+    ///         upgrade. This call is authorized against the EIP-1967 admin.
+    function initializeArchiveMigration(bytes calldata encodedStart)
+        external
+        reinitializer(3)
+    {
+        Inactivity.beginArchiveMigration(
+            wallets,
+            governance,
+            archiveMigrationImplementation,
+            encodedStart
+        );
     }
 
     /// @notice Withdraws application rewards for the given staking provider.
@@ -657,6 +679,12 @@ contract FrostWalletRegistry is
         external
         onlyGovernance
     {
+        if (address(_walletOwner) == address(0)) {
+            revert OwnerAddressCannotBeZero();
+        }
+        if (dkg.currentState() != DKG.State.IDLE) {
+            revert DkgNotIdle();
+        }
         walletOwner = _walletOwner;
         emit WalletOwnerUpdated(address(_walletOwner));
     }
@@ -684,6 +712,12 @@ contract FrostWalletRegistry is
         external
         onlyGovernance
     {
+        if (_lifecycleOwner == address(0)) {
+            revert OwnerAddressCannotBeZero();
+        }
+        if (dkg.currentState() != DKG.State.IDLE) {
+            revert DkgNotIdle();
+        }
         lifecycleOwner = _lifecycleOwner;
         emit LifecycleOwnerUpdated(_lifecycleOwner);
     }
@@ -812,13 +846,12 @@ contract FrostWalletRegistry is
         _notifyOperatorInactivityGasOffset = notifyOperatorInactivityGasOffset;
         _notifySeedTimeoutGasOffset = notifySeedTimeoutGasOffset;
         _notifyDkgTimeoutNegativeGasOffset = notifyDkgTimeoutNegativeGasOffset;
-
         emit GasParametersUpdated(
             dkgResultSubmissionGas,
             dkgResultApprovalGasOffset,
             notifyOperatorInactivityGasOffset,
-            _notifySeedTimeoutGasOffset,
-            _notifyDkgTimeoutNegativeGasOffset
+            notifySeedTimeoutGasOffset,
+            notifyDkgTimeoutNegativeGasOffset
         );
     }
 
@@ -840,9 +873,16 @@ contract FrostWalletRegistry is
     ///      fast here forces the activation sequence to wire
     ///      lifecycle ownership BEFORE any FROST wallets exist.
     ///      (Per PR #441 follow-up review.)
-    function requestNewWallet() external onlyWalletOwner {
+    function requestNewWallet()
+        external
+        onlyWalletOwner
+        onlyAfterArchiveMigration
+    {
         if (lifecycleOwner == address(0)) {
             revert LifecycleOwnerNotSet();
+        }
+        if (address(walletOwner) == address(0)) {
+            revert OwnerAddressCannotBeZero();
         }
         dkg.lockState();
 
@@ -866,11 +906,12 @@ contract FrostWalletRegistry is
     ///         generated. It starts the DKG process.
     /// @dev Can be called only by the random beacon contract.
     /// @param relayEntry Relay entry.
-    function __beaconCallback(uint256 relayEntry, uint256) external {
-        require(
-            msg.sender == address(randomBeacon),
-            "Caller is not the Random Beacon"
-        );
+    function __beaconCallback(uint256 relayEntry, uint256)
+        external
+        onlyAfterArchiveMigration
+    {
+        // solhint-disable-next-line reason-string
+        require(msg.sender == address(randomBeacon));
 
         dkg.start(relayEntry);
     }
@@ -903,20 +944,11 @@ contract FrostWalletRegistry is
     ///      `address registry` parameters so the digest binds correctly
     ///      across deployments.
     /// @param dkgResult DKG result.
-    function submitDkgResult(DKG.Result calldata dkgResult) external {
-        // RFC v4 delta #4: fail-fast on already-registered keys.
-        // Without this top-of-function check, a valid-but-stale
-        // result could enter the challenge window and lock the
-        // DKG state machine until timeout (the result is "valid"
-        // per the validator so there's no challenge basis, but
-        // `approveDkgResult` would revert downstream on
-        // `wallets.validateXOnlyOutputKey`).
-        require(
-            !registered[dkgResult.xOnlyOutputKey],
-            "FROST wallet already registered"
-        );
-        wallets.validateXOnlyOutputKey(dkgResult.xOnlyOutputKey);
-        dkg.submitResult(dkgResult);
+    function submitDkgResult(DKG.Result calldata dkgResult)
+        external
+        onlyAfterArchiveMigration
+    {
+        Inactivity.submitDkgResult(dkg, wallets, registered, dkgResult);
     }
 
     /// @notice Approves DKG result. Can be called when the challenge period for
@@ -929,7 +961,10 @@ contract FrostWalletRegistry is
     ///         A new wallet based on the DKG result details.
     /// @param dkgResult Result to approve. Must match the submitted result
     ///        stored during `submitDkgResult`.
-    function approveDkgResult(DKG.Result calldata dkgResult) external {
+    function approveDkgResult(DKG.Result calldata dkgResult)
+        external
+        onlyAfterArchiveMigration
+    {
         // Defense-in-depth: `requestNewWallet` already checks
         // `lifecycleOwner != 0` before locking DKG, so by the
         // time a result is approved, lifecycle should be wired.
@@ -941,50 +976,27 @@ contract FrostWalletRegistry is
         if (lifecycleOwner == address(0)) {
             revert LifecycleOwnerNotSet();
         }
-        uint256 gasStart = gasleft();
-        uint32[] memory misbehavedMembers = dkg.approveResult(dkgResult);
-
-        bytes32 walletID = wallets.addWallet(
-            dkgResult.membersHash,
-            dkgResult.xOnlyOutputKey
-        );
-
-        // RFC v4 delta #4: set the defensive-guard flag at the
-        // same time the wallet is added to storage; subsequent
-        // `submitDkgResult` calls for the same key fail-fast.
-        registered[dkgResult.xOnlyOutputKey] = true;
-
-        emit WalletCreated(walletID, keccak256(abi.encode(dkgResult)));
-
-        if (misbehavedMembers.length > 0) {
-            sortitionPool.setRewardIneligibility(
-                misbehavedMembers,
-                // solhint-disable-next-line not-rely-on-time
-                block.timestamp + _sortitionPoolRewardsBanDuration
-            );
+        if (address(walletOwner) == address(0)) {
+            revert OwnerAddressCannotBeZero();
         }
-
-        // RFC v4 delta #3: FROST callback shape. The Bridge callback
-        // receives only the x-only output key; the FROST DKG output has
-        // no y-coordinate and the walletID is the key itself (see
-        // `IFrostWalletOwner.__frostWalletCreatedCallback`).
-        walletOwner.__frostWalletCreatedCallback(dkgResult.xOnlyOutputKey);
-
-        dkg.complete();
-
-        // Refund msg.sender's ETH for DKG result submission and result approval
-        reimbursementPool.refund(
-            _dkgResultSubmissionGas +
-                (gasStart - gasleft()) +
-                _dkgResultApprovalGasOffset,
-            msg.sender
+        Inactivity.approveDkgResult(
+            dkg,
+            wallets,
+            registered,
+            sortitionPool,
+            walletOwner,
+            reimbursementPool,
+            _sortitionPoolRewardsBanDuration,
+            _dkgResultSubmissionGas,
+            _dkgResultApprovalGasOffset,
+            dkgResult
         );
     }
 
     /// @notice Notifies about seed for DKG delivery timeout. It is expected
     ///         that a seed is delivered by the Random Beacon as a relay entry in a
     ///         callback function.
-    function notifySeedTimeout() external {
+    function notifySeedTimeout() external onlyAfterArchiveMigration {
         uint256 gasStart = gasleft();
 
         dkg.notifySeedTimeout();
@@ -996,7 +1008,7 @@ contract FrostWalletRegistry is
     }
 
     /// @notice Notifies about DKG timeout.
-    function notifyDkgTimeout() external {
+    function notifyDkgTimeout() external onlyAfterArchiveMigration {
         uint256 gasStart = gasleft();
 
         dkg.notifyDkgTimeout();
@@ -1004,10 +1016,15 @@ contract FrostWalletRegistry is
         // Note that the offset is subtracted as it is expected that the cleanup
         // performed on DKG timeout notification removes data from the storage
         // which is recovering gas for the transaction.
-        reimbursementPool.refund(
-            (gasStart - gasleft()) - _notifyDkgTimeoutNegativeGasOffset,
-            msg.sender
-        );
+        //
+        // Clamp the subtraction so a misconfigured offset that would underflow
+        // Solidity 0.8 checked arithmetic degrades the refund to zero instead
+        // of reverting the recovery transaction.
+        uint256 gasUsed = gasStart - gasleft();
+        uint256 refund = gasUsed > _notifyDkgTimeoutNegativeGasOffset
+            ? gasUsed - _notifyDkgTimeoutNegativeGasOffset
+            : 0;
+        reimbursementPool.refund(refund, msg.sender);
     }
 
     /// @notice Challenges DKG result. If the submitted result is proved to be
@@ -1020,7 +1037,10 @@ contract FrostWalletRegistry is
     ///      attacks related to the gas limit manipulation, this function
     ///      requires an extra amount of gas to be left at the end of the
     ///      execution.
-    function challengeDkgResult(DKG.Result calldata dkgResult) external {
+    function challengeDkgResult(DKG.Result calldata dkgResult)
+        external
+        onlyAfterArchiveMigration
+    {
         // solhint-disable-next-line avoid-tx-origin
         require(msg.sender == tx.origin, "Not EOA");
 
@@ -1046,11 +1066,18 @@ contract FrostWalletRegistry is
                 operatorWrapper
             )
         {
+            // The configured authorization source decides what a report costs
+            // the offender. The permissioned `FrostAllowlist` is event-only by
+            // design, so it seizes nothing; a bonded source seizes and emits
+            // its own settlement events. Report what this contract actually
+            // did — request a penalty of `requestedSlashingAmount` — instead
+            // of asserting a seizure it cannot observe.
             // slither-disable-next-line reentrancy-events
-            emit DkgMaliciousResultSlashed(
+            emit DkgMaliciousResultReported(
                 maliciousDkgResultHash,
-                _maliciousDkgResultSlashingAmount,
-                maliciousDkgResultSubmitterAddress
+                maliciousDkgResultSubmitterAddress,
+                msg.sender,
+                _maliciousDkgResultSlashingAmount
             );
         } catch {
             // Should never happen but we want to ensure a non-critical path
@@ -1063,16 +1090,17 @@ contract FrostWalletRegistry is
             );
         }
 
-        // Due to EIP-150, 1/64 of the gas is not forwarded to the call, and
-        // will be kept to execute the remaining operations in the function
-        // after the call inside the try-catch.
-        //
-        // To ensure there is no way for the caller to manipulate gas limit in
-        // such a way that the call inside try-catch fails with out-of-gas and
-        // the rest of the function is executed with the remaining 1/64 of gas,
-        // we require an extra gas amount to be left at the end of the call to
-        // `challengeDkgResult`.
+        // Refund the challenger's gas cost. The Pool's `refund` charges the
+        // net spend against the registry's reimbursement balance, so the
+        // challenger is made whole for the validation path. Without this
+        // refund, the permissionless challenge entrypoint is the only DKG
+        // state transition that does not pay its submitter, eroding the
+        // economic incentive the optimistic DKG design relies on.
         dkg.requireChallengeExtraGas();
+        // Approximate the validation gas cost with the submission-gas
+        // parameter; the pool accepts a flat refund and won't overpay since
+        // the parameter is updated by governance.
+        reimbursementPool.refund(_dkgResultSubmissionGas, msg.sender);
     }
 
     /// @notice Notifies about operators who are inactive. Using this function,
@@ -1106,38 +1134,25 @@ contract FrostWalletRegistry is
         require(nonce == inactivityClaimNonce[walletID], "Invalid nonce");
 
         bytes32 xOnlyOutputKey = wallets.getWalletXOnlyOutputKey(walletID);
-        bytes32 memberIdsHash = wallets.getWalletMembersIdsHash(walletID);
+        bytes32 memberIdsHash = wallets.getRetainedWalletMembersIdsHash(
+            walletID
+        );
 
         require(
             memberIdsHash == keccak256(abi.encode(groupMembers)),
             "Invalid group members"
         );
 
-        uint32[] memory ineligibleOperators = Inactivity.verifyClaim(
+        Inactivity.processClaim(
+            inactivityClaimNonce,
             sortitionPool,
+            walletOwner,
             claim,
             xOnlyOutputKey,
             nonce,
-            groupMembers
+            groupMembers,
+            _sortitionPoolRewardsBanDuration
         );
-
-        inactivityClaimNonce[walletID]++;
-
-        emit InactivityClaimed(walletID, nonce, msg.sender);
-
-        sortitionPool.setRewardIneligibility(
-            ineligibleOperators,
-            // solhint-disable-next-line not-rely-on-time
-            block.timestamp + _sortitionPoolRewardsBanDuration
-        );
-
-        // RFC v4 §"Non-goals": the FROST registry does not
-        // participate in heartbeat-failure reporting in this phase
-        // (IFrostWalletOwner does not declare a heartbeat-failed
-        // callback). A wallet-wide heartbeat-failure flag can still
-        // be carried on the inactivity claim for off-chain
-        // diagnostics; the on-chain effect is limited to the
-        // sortition-pool reward ineligibility set above.
 
         reimbursementPool.refund(
             (gasStart - gasleft()) + _notifyOperatorInactivityGasOffset,
@@ -1173,29 +1188,16 @@ contract FrostWalletRegistry is
         bytes32 walletID,
         uint32[] calldata walletMembersIDs
     ) external onlyLifecycleOwner {
-        bytes32 memberIdsHash = wallets.getWalletMembersIdsHash(walletID);
-        require(
-            memberIdsHash == keccak256(abi.encode(walletMembersIDs)),
-            "Invalid wallet members identifiers"
-        );
-
-        address[] memory groupMembersAddresses = sortitionPool.getIDOperators(
-            walletMembersIDs
-        );
-        address[] memory stakingProvidersAddresses = new address[](
-            walletMembersIDs.length
-        );
-        for (uint256 i = 0; i < groupMembersAddresses.length; i++) {
-            stakingProvidersAddresses[i] = operatorToStakingProvider(
-                groupMembersAddresses[i]
-            );
-        }
-
-        _currentAuthorizationSource().reportMaliciousBehavior(
+        Inactivity.seize(
+            wallets,
+            authorization,
+            sortitionPool,
+            _currentAuthorizationSource(),
             amount,
             rewardMultiplier,
             notifier,
-            stakingProvidersAddresses
+            walletID,
+            walletMembersIDs
         );
     }
 
@@ -1240,24 +1242,15 @@ contract FrostWalletRegistry is
         address operator,
         uint256 walletMemberIndex
     ) external view returns (bool) {
-        uint32 operatorID = sortitionPool.getOperatorID(operator);
-
-        require(operatorID != 0, "Not a sortition pool operator");
-
-        bytes32 memberIdsHash = wallets.getWalletMembersIdsHash(walletID);
-
-        require(
-            memberIdsHash == keccak256(abi.encode(walletMembersIDs)),
-            "Invalid wallet members identifiers"
-        );
-
-        require(
-            1 <= walletMemberIndex &&
-                walletMemberIndex <= walletMembersIDs.length,
-            "Wallet member index is out of range"
-        );
-
-        return walletMembersIDs[walletMemberIndex - 1] == operatorID;
+        return
+            Inactivity.isWalletMember(
+                wallets,
+                sortitionPool,
+                walletID,
+                walletMembersIDs,
+                operator,
+                walletMemberIndex
+            );
     }
 
     /// @notice Checks if awaiting seed timed out.
@@ -1283,6 +1276,125 @@ contract FrostWalletRegistry is
         return wallets.registry[walletID];
     }
 
+    /// @notice Returns an active or archived wallet membership commitment.
+    /// @dev This explicit historical accessor must only be used by settlement,
+    ///      conflict, and recovery paths. It must not authorize new work.
+    function getRetainedWalletMembersIdsHash(bytes32 walletID)
+        external
+        view
+        returns (bytes32)
+    {
+        return Inactivity.getRetainedWalletMembersIdsHash(wallets, walletID);
+    }
+
+    /// @notice Returns the signed archive migration manifest root.
+    /// @dev Zero means migration has not been finalized and wallet creation is
+    ///      blocked. The root lives outside the permanent wallet-ID namespace.
+    function getWalletArchiveMigrationManifestHash()
+        external
+        view
+        returns (bytes32)
+    {
+        return wallets.archiveMigrationManifestHash;
+    }
+
+    /// @notice Commits the independently signed canonical legacy-loss set.
+    function commitArchiveMigrationManifest(bytes calldata encodedCommit)
+        external
+    {
+        Inactivity.commitArchiveMigrationManifest(
+            wallets,
+            governance,
+            encodedCommit
+        );
+    }
+
+    /// @notice Restores one proven legacy tombstone. Proof submission is
+    ///         permissionless; the signed root fixes the only accepted values.
+    function backfillArchivedWalletMembership(
+        uint256 index,
+        bytes32 walletID,
+        bytes32 dkgResultHash,
+        bytes32 membersIdsHash,
+        bytes32[] calldata proof
+    ) external {
+        Inactivity.backfillArchivedWalletMembership(
+            wallets,
+            registered,
+            index,
+            walletID,
+            dkgResultHash,
+            membersIdsHash,
+            proof
+        );
+    }
+
+    /// @notice Completes migration only after every indexed proof was applied.
+    function finalizeArchiveMigration() external {
+        Inactivity.finalizeArchiveMigration(wallets, dkg);
+    }
+
+    /// @notice Returns the complete resumable migration state.
+    function getWalletArchiveMigration()
+        external
+        view
+        returns (
+            FrostRegistryWallets.ArchiveMigrationState state,
+            address authority,
+            uint256 upgradeBlockNumber,
+            bytes32 oldImplementationCodeHash,
+            bytes32 newImplementationCodeHash,
+            bytes32 walletsRoot,
+            bytes32 historyRoot,
+            bytes32 pendingManifestHash,
+            uint256 expectedCount,
+            uint256 completedCount,
+            bytes32 checkpointHash,
+            uint256 checkpointBlockNumber,
+            uint256 maxTailBlocks
+        )
+    {
+        return (
+            wallets.archiveMigrationState,
+            wallets.archiveMigrationAuthority,
+            wallets.archiveMigrationUpgradeBlock,
+            wallets.archiveMigrationOldImplementationCodeHash,
+            wallets.archiveMigrationNewImplementationCodeHash,
+            wallets.archiveMigrationMerkleRoot,
+            wallets.archiveMigrationHistoryRoot,
+            wallets.archiveMigrationPendingManifestHash,
+            wallets.archiveMigrationExpectedCount,
+            wallets.archiveMigrationCompletedCount,
+            wallets.archiveMigrationCheckpointHash,
+            wallets.archiveMigrationCheckpointBlock,
+            wallets.archiveMigrationMaxTailBlocks
+        );
+    }
+
+    /// @notice Returns the immutable dual-source checkpoint attestation state.
+    function getWalletArchiveAttestations()
+        external
+        view
+        returns (bytes memory encodedAttestations)
+    {
+        return Inactivity.getArchiveAttestations(wallets);
+    }
+
+    /// @notice Returns the role-separated attestations over the final tail.
+    function getWalletArchiveFinalAttestations()
+        external
+        view
+        returns (
+            bytes32 sourceAttestationHash,
+            bytes32 reconcilerAttestationHash
+        )
+    {
+        return (
+            wallets.archiveMigrationFinalSourceAttestationHash,
+            wallets.archiveMigrationFinalReconcilerAttestationHash
+        );
+    }
+
     /// @notice Gets the FROST x-only Taproot output key (BIP-340)
     ///         for a wallet with the given wallet ID. The walletID
     ///         is itself the x-only output key for FROST wallets,
@@ -1298,9 +1410,12 @@ contract FrostWalletRegistry is
         return wallets.getWalletXOnlyOutputKey(walletID);
     }
 
-    /// @notice Checks if a wallet with the given ID is registered.
+    /// @notice Checks if a wallet with the given ID is currently registered
+    ///         (live, not yet closed). Returns false for closed/archived
+    ///         and never-registered wallets alike; use `registered(walletID)`
+    ///         to distinguish "currently live" from "ever registered".
     /// @param walletID Wallet's ID.
-    /// @return True if wallet is registered, false otherwise.
+    /// @return True if wallet is currently registered, false otherwise.
     function isWalletRegistered(bytes32 walletID) external view returns (bool) {
         return wallets.isWalletRegistered(walletID);
     }
@@ -1517,8 +1632,8 @@ contract FrostWalletRegistry is
     /// @return notifySeedTimeoutGasOffset Gas that is meant to balance the
     ///         notification of a seed for DKG delivery timeout. It can be updated
     ///         by the governance based on the current market conditions.
-    /// @return notifyDkgTimeoutNegativeGasOffset Gas that is meant to balance
-    ///         the notification of a DKG protocol execution timeout. It can be
+    /// @return notifyDkgTimeoutNegativeGasOffset Gas that is meant to balance the
+    ///         notification of a DKG protocol execution timeout. It can be
     ///         updated by the governance based on the current market conditions.
     function gasParameters()
         external

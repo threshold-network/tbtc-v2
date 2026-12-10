@@ -1,7 +1,7 @@
 /* eslint-disable no-underscore-dangle */
 /* eslint-disable @typescript-eslint/no-unused-expressions */
 
-import { ethers, getUnnamedAccounts, helpers, waffle } from "hardhat"
+import { ethers, getUnnamedAccounts, helpers } from "hardhat"
 import { SignerWithAddress } from "@nomiclabs/hardhat-ethers/signers"
 import { BigNumber, Contract, ContractTransaction } from "ethers"
 import chai, { expect } from "chai"
@@ -35,6 +35,7 @@ import {
   SingleP2WSHDeposit,
 } from "../data/deposit-sweep"
 import { to1e18 } from "../helpers/contract-test-helpers"
+import { loadFixture } from "../helpers/fixture"
 
 chai.use(smock.matchers)
 
@@ -43,6 +44,7 @@ const { lastBlockTime } = helpers.time
 const { impersonateAccount } = helpers.account
 
 const ZERO_ADDRESS = ethers.constants.AddressZero
+const LEGACY_ECDSA_WALLET_ID = ethers.utils.id("legacy ECDSA wallet")
 const redemptionOnlyRebateTreasuryFeeMode = 2
 
 const transactionHash = (tx: BitcoinTxInfoStruct): string =>
@@ -88,7 +90,7 @@ describe("Bridge - Deposit", () => {
       t,
       rebateStaking,
       deployBridge,
-    } = await waffle.loadFixture(bridgeFixture))
+    } = await loadFixture(bridgeFixture))
 
     // Set the deposit dust threshold to 0.0001 BTC, i.e. 100x smaller than
     // the initial value in the Bridge in order to save test Bitcoins.
@@ -288,7 +290,7 @@ describe("Bridge - Deposit", () => {
 
         // Simulate the wallet is a Live one and is known in the system.
         await bridge.setWallet(reveal.walletPubKeyHash, {
-          ecdsaWalletID: ethers.constants.HashZero,
+          ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
           mainUtxoHash: ethers.constants.HashZero,
           pendingRedemptionsValue: 0,
           createdAt: await lastBlockTime(),
@@ -302,6 +304,34 @@ describe("Bridge - Deposit", () => {
 
       after(async () => {
         await restoreSnapshot()
+      })
+
+      context("when wallet uses FROST", () => {
+        before(async () => {
+          await createSnapshot()
+
+          const wallet = await bridge.wallets(reveal.walletPubKeyHash)
+          await bridge.setWallet(reveal.walletPubKeyHash, {
+            ...wallet,
+            ecdsaWalletID: ethers.constants.HashZero,
+          })
+        })
+
+        after(async () => {
+          await restoreSnapshot()
+        })
+        const legacyFundingTransactions = [
+          { name: "P2SH", fundingTx: P2SHFundingTx },
+          { name: "P2WSH", fundingTx: P2WSHFundingTx },
+        ]
+
+        legacyFundingTransactions.forEach(({ name, fundingTx }) => {
+          it(`should reject a legacy ${name} deposit`, async () => {
+            await expect(
+              bridge.connect(depositor).revealDeposit(fundingTx, reveal)
+            ).to.be.revertedWith("Legacy deposit requires an ECDSA wallet")
+          })
+        })
       })
 
       context("when reveal ahead period validation is disabled", () => {
@@ -982,7 +1012,7 @@ describe("Bridge - Deposit", () => {
 
               // Simulate the wallet is a Live one and is known in the system.
               await bridge.setWallet(walletPubKeyHash, {
-                ecdsaWalletID: ethers.constants.HashZero,
+                ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
                 mainUtxoHash: ethers.constants.HashZero,
                 pendingRedemptionsValue: 0,
                 createdAt: await lastBlockTime(),
@@ -1181,7 +1211,7 @@ describe("Bridge - Deposit", () => {
           before(async () => {
             await createSnapshot()
             await bridge.setWallet(reveal.walletPubKeyHash, {
-              ecdsaWalletID: ethers.constants.HashZero,
+              ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
               mainUtxoHash: ethers.constants.HashZero,
               pendingRedemptionsValue: 0,
               createdAt: await lastBlockTime(),
@@ -1253,24 +1283,14 @@ describe("Bridge - Deposit", () => {
       await restoreSnapshot()
     })
 
-    it("should reveal a Taproot deposit and emit compatibility events", async () => {
+    it("should reveal a Taproot deposit and emit only the Taproot event", async () => {
       const tx = await bridge
         .connect(depositor)
         .revealTaprootDeposit(P2TRFundingTx, reveal)
 
-      await expect(tx)
-        .to.emit(bridge, "DepositRevealed")
-        .withArgs(
-          await transactionHash(P2TRFundingTx),
-          reveal.fundingOutputIndex,
-          depositorAddress,
-          10000,
-          reveal.blindingFactor,
-          reveal.walletPubKeyHash,
-          reveal.refundPubKeyHash,
-          reveal.refundLocktime,
-          reveal.vault
-        )
+      // The legacy event would carry the synthetic refund alias, which is
+      // not a real Bitcoin script hash, so Taproot reveals do not emit it.
+      await expect(tx).to.not.emit(bridge, "DepositRevealed")
 
       await expect(tx)
         .to.emit(bridge, "TaprootDepositRevealed")
@@ -1428,7 +1448,7 @@ describe("Bridge - Deposit", () => {
 
           // Simulate the wallet is a Live one and is known in the system.
           await bridge.setWallet(reveal.walletPubKeyHash, {
-            ecdsaWalletID: ethers.constants.HashZero,
+            ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
             mainUtxoHash: ethers.constants.HashZero,
             pendingRedemptionsValue: 0,
             createdAt: await lastBlockTime(),
@@ -1442,6 +1462,36 @@ describe("Bridge - Deposit", () => {
 
         after(async () => {
           await restoreSnapshot()
+        })
+
+        context("when wallet uses FROST", () => {
+          before(async () => {
+            await createSnapshot()
+
+            const wallet = await bridge.wallets(reveal.walletPubKeyHash)
+            await bridge.setWallet(reveal.walletPubKeyHash, {
+              ...wallet,
+              ecdsaWalletID: ethers.constants.HashZero,
+            })
+          })
+
+          after(async () => {
+            await restoreSnapshot()
+          })
+          const legacyFundingTransactions = [
+            { name: "P2SH", fundingTx: P2SHFundingTx },
+            { name: "P2WSH", fundingTx: P2WSHFundingTx },
+          ]
+
+          legacyFundingTransactions.forEach(({ name, fundingTx }) => {
+            it(`should reject a legacy ${name} deposit`, async () => {
+              await expect(
+                bridge
+                  .connect(depositor)
+                  .revealDepositWithExtraData(fundingTx, reveal, extraData)
+              ).to.be.revertedWith("Legacy deposit requires an ECDSA wallet")
+            })
+          })
         })
 
         context("when reveal ahead period validation is disabled", () => {
@@ -2205,7 +2255,7 @@ describe("Bridge - Deposit", () => {
             before(async () => {
               await createSnapshot()
               await bridge.setWallet(reveal.walletPubKeyHash, {
-                ecdsaWalletID: ethers.constants.HashZero,
+                ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
                 mainUtxoHash: ethers.constants.HashZero,
                 pendingRedemptionsValue: 0,
                 createdAt: await lastBlockTime(),
@@ -2251,7 +2301,7 @@ describe("Bridge - Deposit", () => {
 
   describe("submitDepositSweepProof", () => {
     const walletDraft = {
-      ecdsaWalletID: ethers.constants.HashZero,
+      ecdsaWalletID: LEGACY_ECDSA_WALLET_ID,
       mainUtxoHash: ethers.constants.HashZero,
       pendingRedemptionsValue: 0,
       createdAt: 0,
@@ -3854,7 +3904,7 @@ describe("Bridge - Deposit", () => {
               })
             })
 
-            context("when single output is neither P2PKH nor P2WPKH", () => {
+            context("when single output is P2SH", () => {
               const data: DepositSweepTestData = SingleMainUtxoP2SHOutput
 
               before(async () => {
@@ -3867,7 +3917,7 @@ describe("Bridge - Deposit", () => {
 
               it("should revert", async () => {
                 await expect(runDepositSweepScenario(data)).to.be.revertedWith(
-                  "Output must be P2PKH or P2WPKH"
+                  "Output must be P2PKH or P2WPKH or P2TR"
                 )
               })
             })
@@ -4621,7 +4671,7 @@ describe("Bridge - Deposit", () => {
                   data.mainUtxo,
                   ethers.constants.AddressZero
                 )
-            ).to.be.revertedWith("Wallet must be in Live or MovingFunds state")
+            ).to.be.revertedWith("Wallet state is invalid for proof")
           })
         })
       })

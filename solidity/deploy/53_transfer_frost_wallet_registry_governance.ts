@@ -31,7 +31,7 @@ async function getConfiguredSigner(
 // `FrostWalletRegistry.initialize` calls `_transferGovernance(msg.sender)`, so
 // immediately after deployment the registry's governance is the DEPLOYER. Every
 // `onlyGovernance` control on the registry (`upgradeRandomBeacon`,
-// `updateWalletOwner`, `updateLifecycleOwner`, `initializeV2`, the DKG /
+// `updateWalletOwner`, `updateLifecycleOwner`, `updateAuthorizationSource`, the DKG /
 // authorization / reward / slashing / gas parameter setters, and
 // `withdrawIneligibleRewards`) therefore sits under the deployer key until it is
 // explicitly moved. This script performs that move so the launched system is
@@ -43,7 +43,7 @@ async function getConfiguredSigner(
 // registry's OWN `onlyGovernance` methods, because those steps need the deployer
 // to still be governance. In the current deploy chain those consumers are:
 //   * 49_deploy_bridge_lifecycle_router.ts -> `updateLifecycleOwner(router)`
-//   * 51_deploy_frost_allowlist.ts         -> `initializeV2(frostAllowlist)`
+//   * 51_deploy_frost_allowlist.ts         -> `updateAuthorizationSource(frostAllowlist)`
 // plus the registry deploy/init itself (48). Ordering is enforced two ways: this
 // script is numbered 53 (after all frost scripts 48-52), and `func.dependencies`
 // lists every one of those tags so hardhat-deploy runs them first. No

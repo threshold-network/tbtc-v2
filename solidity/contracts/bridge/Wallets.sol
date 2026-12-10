@@ -22,6 +22,8 @@ import "./BitcoinTx.sol";
 import "./EcdsaLib.sol";
 import "./BridgeState.sol";
 import "./IBridgeLifecycleRouter.sol";
+import "./P2TRFraudEvidenceProtocol.sol";
+import "./P2TRReservation.sol";
 
 /// @notice Minimal interface for the FROST wallet registry's wallet
 ///         creation entry point and lifecycle-owner handshake. The
@@ -37,6 +39,13 @@ interface IFrostWalletRegistryRequest {
     function requestNewWallet() external;
 
     function lifecycleOwner() external view returns (address);
+}
+
+interface IEcdsaFraudChallengeCounter {
+    function hasOpenFraudChallengeForWallet(bytes20 walletPubKeyHash)
+        external
+        view
+        returns (bool);
 }
 
 /// @title Wallet library
@@ -72,7 +81,16 @@ library Wallets {
         ///      wallet is blocked and can not perform any actions in the Bridge.
         ///      Off-chain coordination with the wallet operators is needed to
         ///      recover funds.
-        Terminated
+        Terminated,
+        /// @dev An unresolved P2TR signature-fraud challenge temporarily
+        ///      blocks every wallet action. The router restores the exact
+        ///      pre-quarantine state only after the wallet's final challenge
+        ///      is defeated.
+        Quarantined,
+        /// @dev An SPV-authenticated transaction conflicted with a pre-signing
+        ///      reservation. Automated state transitions stop until an
+        ///      explicit recovery procedure is executed.
+        RecoveryRequired
     }
 
     /// @notice Holds information about a wallet.
@@ -157,6 +175,9 @@ library Wallets {
     // Live state.
     error LifecycleRouterNotSet();
     error LifecycleOwnerMismatch();
+    error EcdsaFraudChallengePending();
+    error P2TRFraudChallengePending();
+    error EcdsaFraudRouterDrainPending();
     // FROST wallet's canonical walletID lookup failed. Raised when the
     // scheme-aware lifecycle path is invoked for a wallet whose
     // ecdsaWalletID is zero but whose walletIDByWalletPubKeyHash entry
@@ -183,6 +204,29 @@ library Wallets {
     event WalletTerminated(
         bytes32 indexed ecdsaWalletID,
         bytes20 indexed walletPubKeyHash
+    );
+
+    /// @notice Emitted by every timeout / defeat path that triggers
+    ///         a wallet seizure, regardless of whether `slashingActive`
+    ///         is true. For ECDSA wallets the diagnostic fires whether
+    ///         or not the gated `seize` call actually moved stake, so
+    ///         off-chain watchtowers keep an attributable record of
+    ///         reported misbehavior even when economic slashing is
+    ///         disabled. For FROST wallets the event complements the
+    ///         always-on `MaliciousBehaviorIdentified` emitted by the
+    ///         router.
+    /// @param walletPubKeyHash 20-byte wallet public key hash.
+    /// @param reason Short identifier of the misbehavior reason
+    ///        (e.g. "redemption-timeout", "moving-funds-timeout",
+    ///        "moved-funds-sweep-timeout", "fraud-defeat-timeout").
+    /// @param notifier Address of the caller that reported the
+    ///        timeout — typically the watchtower that submitted the
+    ///        notification, or the fraud router for the fraud
+    ///        timeout path.
+    event WalletMisbehaviorReported(
+        bytes20 indexed walletPubKeyHash,
+        bytes32 indexed reason,
+        address indexed notifier
     );
 
     /// @notice Requests creation of a new wallet. This function just
@@ -262,6 +306,7 @@ library Wallets {
         if (frostWalletRegistry == address(0)) {
             revert FrostWalletRegistryNotSet();
         }
+        requireCompleteP2TRFraudEvidence(self);
         address lifecycleRouter = self.lifecycleRouter;
         if (lifecycleRouter == address(0)) {
             revert LifecycleRouterNotSet();
@@ -429,6 +474,7 @@ library Wallets {
         if (msg.sender != frostWalletRegistry) {
             revert CallerIsNotFrostWalletRegistry();
         }
+        requireCompleteP2TRFraudEvidence(self);
         // Gate FROST wallet creation on both ends of the lifecycle
         // path being wired up. Without a lifecycle router, the
         // wallet's eventual closeWallet/seize/isWalletMember would
@@ -493,6 +539,38 @@ library Wallets {
         emit NewWalletRegisteredV2(walletID, bytes32(0), walletPubKeyHash);
     }
 
+    /// @notice Requires a complete P2TR fraud-evidence protocol bound to this
+    ///         Bridge before FROST custody can begin.
+    /// @dev Low-level calls deliberately normalize absent, reverting, and
+    ///      malformed implementations to one fail-closed custom error. Exact
+    ///      32-byte ABI words are required so a fallback cannot accidentally
+    ///      satisfy the handshake with trailing or truncated data.
+    ///
+    ///      This checks wiring and policy only. The router/registry accounting
+    ///      counters are NOT checked here: `authorizedChallengeIdentityCount`
+    ///      and `activeReservationSetVersion` are strictly monotonic and never
+    ///      reset, so requiring them to be zero on this path would permanently
+    ///      revert every wallet creation after the first pre-signing ceremony.
+    ///      Pristine accounting stays a precondition of INSTALLING the router
+    ///      (see `P2TRReservation._setCompleteP2TRFraudRouter`).
+    function requireCompleteP2TRFraudEvidence(BridgeState.Storage storage self)
+        internal
+        view
+    {
+        if (
+            !self.taprootOutputKeyCoverageInitialized ||
+            self.taprootOutputKeyCoverageMigratedCount !=
+            self.taprootOutputKeyCoverageInventoryCount
+        ) {
+            revert P2TRFraudEvidenceProtocol.P2TRFraudEvidenceUnavailable();
+        }
+        P2TRFraudEvidenceProtocol.requireCompleteRouterWiring(
+            self.p2trFraudRouter,
+            address(this),
+            self.frostWalletRegistry
+        );
+    }
+
     /// @notice Derives canonical wallet ID for legacy ECDSA wallets.
     /// @dev Legacy ID format is a left-padded 20-byte wallet public key hash.
     function deriveLegacyWalletID(bytes20 walletPubKeyHash)
@@ -554,6 +632,14 @@ library Wallets {
                         walletMembersIDs
                     );
                 }
+                // Always emit the misbehavior diagnostic so off-chain
+                // watchtowers keep an attributable record when economic
+                // slashing is gated off.
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("redemption-timeout"),
+                    msg.sender
+                );
             } else {
                 IBridgeLifecycleRouter(self.lifecycleRouter).seize(
                     walletPubKeyHash,
@@ -561,6 +647,11 @@ library Wallets {
                     self.redemptionTimeoutNotifierRewardMultiplier,
                     msg.sender,
                     walletMembersIDs
+                );
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("redemption-timeout"),
+                    msg.sender
                 );
             }
         }
@@ -591,6 +682,42 @@ library Wallets {
         bytes20 walletPubKeyHash = bytes20(
             EcdsaLib.compressPublicKey(publicKeyX, publicKeyY).hash160View()
         );
+
+        require(
+            self.registeredWallets[walletPubKeyHash].state == WalletState.Live,
+            "Wallet must be in Live state"
+        );
+
+        moveFunds(self, walletPubKeyHash);
+    }
+
+    /// @notice Handles a FROST wallet heartbeat failure notification and
+    ///         triggers the wallet moving funds process.
+    /// @param xOnlyOutputKey Wallet's 32-byte x-only Taproot output key.
+    /// @dev Requirements:
+    ///      - The only authorized caller is the FROST wallet registry,
+    ///      - Wallet must be in Live state.
+    function notifyFrostWalletHeartbeatFailed(
+        BridgeState.Storage storage self,
+        bytes32 xOnlyOutputKey
+    ) external {
+        address frostWalletRegistry = self.frostWalletRegistry;
+        if (frostWalletRegistry == address(0)) {
+            revert FrostWalletRegistryNotSet();
+        }
+        if (msg.sender != frostWalletRegistry) {
+            revert CallerIsNotFrostWalletRegistry();
+        }
+
+        bytes20 walletPubKeyHash = BitcoinTx.deriveWalletPubKeyHashFromXOnly(
+            xOnlyOutputKey
+        );
+
+        if (
+            self.walletIDByWalletPubKeyHash[walletPubKeyHash] != xOnlyOutputKey
+        ) {
+            revert FrostWalletIdMissing();
+        }
 
         require(
             self.registeredWallets[walletPubKeyHash].state == WalletState.Live,
@@ -655,7 +782,7 @@ library Wallets {
     function notifyWalletClosingPeriodElapsed(
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash
-    ) internal {
+    ) external {
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
 
         require(
@@ -780,6 +907,14 @@ library Wallets {
                     walletMembersIDs
                 );
             }
+            // Always emit the misbehavior diagnostic so off-chain
+            // watchtowers keep an attributable record when economic
+            // slashing is gated off.
+            emit WalletMisbehaviorReported(
+                walletPubKeyHash,
+                keccak256("moving-funds-timeout"),
+                msg.sender
+            );
         } else {
             IBridgeLifecycleRouter(self.lifecycleRouter).seize(
                 walletPubKeyHash,
@@ -787,6 +922,11 @@ library Wallets {
                 self.movingFundsTimeoutNotifierRewardMultiplier,
                 msg.sender,
                 walletMembersIDs
+            );
+            emit WalletMisbehaviorReported(
+                walletPubKeyHash,
+                keccak256("moving-funds-timeout"),
+                msg.sender
             );
         }
 
@@ -835,6 +975,14 @@ library Wallets {
                         walletMembersIDs
                     );
                 }
+                // Always emit the misbehavior diagnostic so off-chain
+                // watchtowers keep an attributable record when economic
+                // slashing is gated off.
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("moved-funds-sweep-timeout"),
+                    msg.sender
+                );
             } else {
                 IBridgeLifecycleRouter(self.lifecycleRouter).seize(
                     walletPubKeyHash,
@@ -842,6 +990,11 @@ library Wallets {
                     self.movedFundsSweepTimeoutNotifierRewardMultiplier,
                     msg.sender,
                     walletMembersIDs
+                );
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("moved-funds-sweep-timeout"),
+                    msg.sender
                 );
             }
 
@@ -861,12 +1014,16 @@ library Wallets {
     /// @dev Requirements:
     ///      - The wallet must be in the `Live`, `MovingFunds`, `Closing`,
     ///        `Closed`, or `Terminated` state.
+    ///
+    ///      External so that Bridge delegates to the linked library instead
+    ///      of inlining both seize paths, which keeps Bridge's runtime within
+    ///      the EIP-170 headroom the upgrade scripts require.
     function notifyWalletFraudChallengeDefeatTimeout(
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash,
         uint32[] calldata walletMembersIDs,
         address challenger
-    ) internal {
+    ) external {
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
         WalletState walletState = wallet.state;
 
@@ -889,6 +1046,14 @@ library Wallets {
                         walletMembersIDs
                     );
                 }
+                // Always emit the misbehavior diagnostic so off-chain
+                // watchtowers keep an attributable record when economic
+                // slashing is gated off.
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("fraud-defeat-timeout"),
+                    challenger
+                );
             } else {
                 IBridgeLifecycleRouter(self.lifecycleRouter).seize(
                     walletPubKeyHash,
@@ -896,6 +1061,11 @@ library Wallets {
                     self.fraudNotifierRewardMultiplier,
                     challenger,
                     walletMembersIDs
+                );
+                emit WalletMisbehaviorReported(
+                    walletPubKeyHash,
+                    keccak256("fraud-defeat-timeout"),
+                    challenger
                 );
             }
 
@@ -929,6 +1099,7 @@ library Wallets {
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash
     ) internal {
+        P2TRReservation.requireWalletUnlocked(self, walletPubKeyHash);
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
 
         if (wallet.mainUtxoHash == bytes32(0)) {
@@ -965,6 +1136,7 @@ library Wallets {
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash
     ) internal {
+        P2TRReservation.requireWalletUnlocked(self, walletPubKeyHash);
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
         // Initialize the closing period.
         wallet.state = WalletState.Closing;
@@ -984,7 +1156,29 @@ library Wallets {
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash
     ) internal {
+        P2TRReservation.requireWalletUnlocked(self, walletPubKeyHash);
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
+
+        if (wallet.ecdsaWalletID != bytes32(0)) {
+            if (self.ecdsaFraudRouterInDrain != address(0)) {
+                revert EcdsaFraudRouterDrainPending();
+            }
+            if (
+                self.ecdsaFraudRouter != address(0) &&
+                IEcdsaFraudChallengeCounter(self.ecdsaFraudRouter)
+                    .hasOpenFraudChallengeForWallet(walletPubKeyHash)
+            ) {
+                revert EcdsaFraudChallengePending();
+            }
+        }
+        if (
+            wallet.ecdsaWalletID == bytes32(0) &&
+            self.p2trFraudRouter != address(0) &&
+            IEcdsaFraudChallengeCounter(self.p2trFraudRouter)
+                .hasOpenFraudChallengeForWallet(walletPubKeyHash)
+        ) {
+            revert P2TRFraudChallengePending();
+        }
 
         wallet.state = WalletState.Closed;
 
@@ -1018,6 +1212,7 @@ library Wallets {
         BridgeState.Storage storage self,
         bytes20 walletPubKeyHash
     ) internal {
+        P2TRReservation.requireWalletUnlocked(self, walletPubKeyHash);
         Wallet storage wallet = self.registeredWallets[walletPubKeyHash];
 
         if (wallet.state == WalletState.Live) {

@@ -19,6 +19,7 @@ import {
 import { payments, Stack, script, opcodes } from "bitcoinjs-lib"
 import { Hex } from "../../lib/utils"
 import { TransactionReceipt } from "@ethersproject/providers"
+import { resolveBitcoinTxOutpoint } from "./utxo"
 
 export const DepositScriptType = {
   P2SH: "p2sh",
@@ -176,9 +177,22 @@ export class Deposit {
 
     const { transactionHash, outputIndex } = resolvedFundingOutpoint
 
-    const depositFundingTx = extractBitcoinRawTxVectors(
-      await this.bitcoinClient.getRawTransaction(transactionHash)
+    const rawFundingTransaction = await this.bitcoinClient.getRawTransaction(
+      transactionHash
     )
+    const { output: fundingOutput } = resolveBitcoinTxOutpoint(
+      resolvedFundingOutpoint,
+      rawFundingTransaction
+    )
+    const resolvedFundingUtxo = resolvedFundingOutpoint as Partial<BitcoinUtxo>
+    if (
+      resolvedFundingUtxo.value !== undefined &&
+      !resolvedFundingUtxo.value.eq(fundingOutput.value)
+    ) {
+      throw new Error("Funding output value does not match detected UTXO value")
+    }
+
+    const depositFundingTx = extractBitcoinRawTxVectors(rawFundingTransaction)
 
     const { bridge, tbtcVault } = this.tbtcContracts
 
@@ -244,9 +258,12 @@ export class DepositScript {
 
   static fromReceipt(
     receipt: DepositReceipt,
-    options: DepositScriptOptions = inferDepositScriptType(receipt)
+    options: DepositScriptOptions = {}
   ): DepositScript {
-    return new DepositScript(receipt, normalizeDepositScriptType(options))
+    return new DepositScript(
+      receipt,
+      normalizeDepositScriptType(receipt, options)
+    )
   }
 
   /**
@@ -437,6 +454,7 @@ function inferDepositScriptType(receipt: DepositReceipt): DepositScriptType {
 }
 
 function normalizeDepositScriptType(
+  receipt: DepositReceipt,
   options: DepositScriptOptions
 ): DepositScriptType {
   if (typeof options == "boolean") {
@@ -447,5 +465,9 @@ function normalizeDepositScriptType(
     return options
   }
 
-  return options.scriptType ?? DepositScriptType.P2WSH
+  // When the caller does not pin scriptType, infer it from the receipt so
+  // a Taproot receipt (with x-only wallet + refund keys) does not silently
+  // fall through to a P2WSH script built from HASH160(0x02||xOnly)
+  // compatibility aliases that no FROST signer holds keys for.
+  return options.scriptType ?? inferDepositScriptType(receipt)
 }

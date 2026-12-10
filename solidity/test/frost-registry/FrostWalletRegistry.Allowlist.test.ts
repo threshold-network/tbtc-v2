@@ -6,6 +6,7 @@ import { expect } from "chai"
 import bridgeFixture from "../fixtures/bridge"
 import type { Bridge, BridgeStub, IRandomBeacon } from "../../typechain"
 import { deriveFundedOperatorWallets } from "../integration/utils/frost-wallet-registry"
+import { loadFixture } from "../helpers/fixture"
 
 let testDeploymentCounter = 0
 
@@ -54,9 +55,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
     testDeploymentCounter += 1
 
     // eslint-disable-next-line @typescript-eslint/no-extra-semi
-    ;({ deployer, thirdParty, bridge } = await waffle.loadFixture(
-      bridgeFixture
-    ))
+    ;({ deployer, thirdParty, bridge } = await loadFixture(bridgeFixture))
 
     const t = await deployments.get("T")
     const reimbursementPool = await deployments.get("ReimbursementPool")
@@ -93,6 +92,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
           randomBeacon.address,
           reimbursementPool.address,
           bridge.address,
+          "0x0000000000000000000000000000000000000000",
         ],
         factoryOpts: {
           signer: deployer,
@@ -127,7 +127,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
   it("lets allowlisted operators join without token staking", async () => {
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     const weight = await frostWalletRegistry.minimumAuthorization()
     const wallets = await deriveFundedOperatorWallets(hre, OPERATOR_COUNT)
@@ -164,7 +164,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
     await expect(
       frostWalletRegistry
         .connect(thirdParty)
-        .initializeV2(frostAllowlist.address)
+        .updateAuthorizationSource(frostAllowlist.address)
     ).to.be.revertedWith("Caller is not the governance")
   })
 
@@ -182,7 +182,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
   it("lets governance increase an existing provider's weight", async () => {
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     const weight = await frostWalletRegistry.minimumAuthorization()
     const increasedWeight = weight.mul(2)
@@ -221,7 +221,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
   it("rejects weight increases while a decrease is pending", async () => {
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     const weight = await frostWalletRegistry.minimumAuthorization()
     const initialWeight = weight.mul(2)
@@ -245,7 +245,7 @@ describe("FrostWalletRegistry allowlist authorization", () => {
   it("finalizes requested weight decreases through the registry", async () => {
     await frostWalletRegistry
       .connect(deployer)
-      .initializeV2(frostAllowlist.address)
+      .updateAuthorizationSource(frostAllowlist.address)
 
     const weight = await frostWalletRegistry.minimumAuthorization()
     const initialWeight = weight.mul(2)

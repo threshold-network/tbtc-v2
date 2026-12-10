@@ -10,6 +10,7 @@ import {
   applyP2TRWatchtowerChallengeEvent,
   BitcoinClient,
   BitcoinRawTx,
+  computeP2TRSignatureFraudBridgeChallengeIdentity,
   createP2TRWatchtowerChallengeRecord,
   extractP2TRSignatureFraudWitnessObservations,
   P2TR_SIGNATURE_FRAUD_SPEND_TYPE_HEARTBEAT,
@@ -18,11 +19,14 @@ import {
   P2TR_SIGNATURE_FRAUD_SPEND_TYPE_UNCLASSIFIED,
   P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
   P2TRSignatureFraudChallengeSubmitter,
+  P2TRSignatureFraudChallengeBroadcastReconciler,
   P2TRSignatureFraudChallengeSubmissionPolicy,
   P2TRSignatureFraudPayloadBounds,
   P2TRSignatureFraudWitnessObservation,
   P2TRSignatureFraudWatchtowerBridgeLifecycleEvent,
   P2TRSignatureFraudWatchtowerBridgeLifecycleEventSource,
+  P2TRSignatureFraudSpendType,
+  P2TRWatchtowerChallengeRecord,
   P2TRSignatureFraudWatchtowerTransactionSource,
   P2TRWatchtowerConfirmedTransaction,
   P2TRWatchtowerChallengeRecordJSON,
@@ -68,10 +72,8 @@ const emptyTransactionSource: P2TRSignatureFraudWatchtowerTransactionSource = {
   async listMempoolTransactions(): Promise<P2TRWatchtowerMempoolTransaction[]> {
     return []
   },
-  async listConfirmedTransactions(): Promise<
-    P2TRWatchtowerConfirmedTransaction[]
-  > {
-    return []
+  async listConfirmedTransactions() {
+    return { transactions: [], complete: true }
   },
 }
 
@@ -174,6 +176,7 @@ const transactionalCoordinator = (
   transactionalStoreID = "production-indexing-store"
 ) => {
   let transactionCount = 0
+  let activeTransactions = 0
 
   const coordinator: P2TRSignatureFraudWatchtowerTransactionCoordinator & {
     transactionCount(): number
@@ -187,7 +190,15 @@ const transactionalCoordinator = (
       operation: () => Promise<T>
     ): Promise<T> {
       transactionCount++
-      return operation()
+      activeTransactions++
+      try {
+        return await operation()
+      } finally {
+        activeTransactions--
+      }
+    },
+    isP2TRSignatureFraudWatchtowerTransactionActive() {
+      return activeTransactions > 0
     },
     transactionCount() {
       return transactionCount
@@ -197,8 +208,15 @@ const transactionalCoordinator = (
   return coordinator
 }
 
-class FakeSubmitter implements P2TRSignatureFraudChallengeSubmitter {
+class FakeSubmitter
+  implements
+    P2TRSignatureFraudChallengeSubmitter,
+    P2TRSignatureFraudChallengeBroadcastReconciler
+{
   readonly p2trSignatureFraudWatchtowerIdempotentSubmissions = true
+  readonly submissionTrustDomainID = "submitter.test"
+  readonly reconciliationTrustDomainID = "reconciler.test"
+  readonly finalityConfirmationBlocks = 64
   submissionCount = 0
   private readonly submittedChallenges = new Map<string, string>()
 
@@ -220,7 +238,23 @@ class FakeSubmitter implements P2TRSignatureFraudChallengeSubmitter {
     )
     return challengeTxHash
   }
+
+  async reconcileSignatureFraudChallengeBroadcast() {
+    return {
+      status: "absent-after-finality" as const,
+      reason: "challenge is absent after the test finality boundary",
+    }
+  }
 }
+
+const acceptedChallengeBroadcastReconciler: P2TRSignatureFraudChallengeBroadcastReconciler =
+  {
+    reconciliationTrustDomainID: "reconciler.test",
+    finalityConfirmationBlocks: 64,
+    async reconcileSignatureFraudChallengeBroadcast() {
+      return { status: "accepted" }
+    },
+  }
 
 class TransactionalRollbackChallengeRecordPersistence {
   readonly p2trSignatureFraudWatchtowerStoreProfile =
@@ -269,12 +303,14 @@ const emptyCycleReport = (): P2TRSignatureFraudWatchtowerCycleReport => ({
     mempool: { submissions: [], failures: [] },
     confirmed: { submissions: [], failures: [] },
     bridgeLifecycle: { records: [], failures: [], ignored: [] },
+    confirmedSourceComplete: true,
     sourceFailures: [],
     summary: {
       total: 0,
       byStatus: {
         observed: 0,
         submitting: 0,
+        "broadcast-pending": 0,
         submitted: 0,
         rejected: 0,
         "defeat-eligible": 0,
@@ -316,8 +352,37 @@ const emptyCycleReport = (): P2TRSignatureFraudWatchtowerCycleReport => ({
     sourceFailures: 0,
     totalRecords: 0,
     unresolvedOperatorAlerts: 0,
+    alertSinkFailures: 0,
   },
 })
+
+/**
+ * The service discovers each of these structurally rather than requiring it on
+ * the dependency interface, so a double that offers one has to widen its own
+ * type -- otherwise the excess-property check rejects the literal.
+ */
+type CommittingBridgeLifecycleEventSource =
+  P2TRSignatureFraudWatchtowerBridgeLifecycleEventSource & {
+    commitBridgeLifecycleScan(): Promise<void>
+  }
+
+type IdempotentChallengeSubmitter = P2TRSignatureFraudChallengeSubmitter & {
+  p2trSignatureFraudWatchtowerIdempotentSubmissions: true
+}
+
+/**
+ * Attaches a capability probe the dependency interface deliberately omits. The
+ * spread keeps the base type, so only the probe is added -- and the result is
+ * no longer a fresh literal, which is what the excess-property check trips on.
+ */
+const withCapabilityProbe = <Base, Probe extends object>(
+  base: Base,
+  probe: Probe
+): Base & Probe => ({ ...base, ...probe })
+
+const committingBridgeLifecycleSource = (
+  source: CommittingBridgeLifecycleEventSource
+): CommittingBridgeLifecycleEventSource => source
 
 test("persists watchtower records to an operator state file atomically", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
@@ -338,6 +403,36 @@ test("persists watchtower records to an operator state file atomically", async (
     assert.equal(storedRecord.status, "observed")
     assert.equal(storedRecord.submissionAttempts, 0)
     assert.equal(JSON.parse(await readFile(statePath, "utf8")).length, 1)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("rejects a corrupted challenge-record state file with an actionable error", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
+  const statePath = join(directory, "records.json")
+
+  try {
+    // Simulates external truncation or a partially-written file: valid UTF-8
+    // that is not valid JSON at all, which must not surface as an opaque
+    // `SyntaxError: Unexpected token` from inside the load path.
+    await writeFile(statePath, '[{"observationID": "0x11", "sta')
+
+    const persistence = new FileBackedP2TRWatchtowerChallengeRecordPersistence(
+      statePath
+    )
+
+    await assert.rejects(
+      () => persistence.loadChallengeRecords(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.match(error.message, /is not valid JSON/)
+        // The operator must be told which file to act on and what to do.
+        assert.ok(error.message.includes(statePath))
+        assert.match(error.message, /Restore it from a backup or remove it/)
+        return true
+      }
+    )
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -602,6 +697,7 @@ test("wires file-backed Bridge lifecycle source config into an Ethers source", a
         sourceTrustDomainID: "indexer.test",
         canonicalLogVerifier: {
           trustDomainID: "canonical.test",
+          providerIdentity: {},
           async getBlockNumber() {
             return 150
           },
@@ -609,6 +705,9 @@ test("wires file-backed Bridge lifecycle source config into an Ethers source", a
             return lifecycleBlockHash
           },
           async verifyLifecycleLog() {
+            return true
+          },
+          async verifyLifecycleLogRange() {
             return true
           },
         },
@@ -654,7 +753,7 @@ test("wires file-backed Bridge lifecycle source config into an Ethers source", a
   }
 })
 
-test("rejects mutated persisted observations before replay submission", async () => {
+test("keeps mutated persisted observations inert while automatic submission is disabled", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
 
@@ -674,7 +773,7 @@ test("rejects mutated persisted observations before replay submission", async ()
       })),
       [vector.walletIDHex]
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -695,13 +794,6 @@ test("rejects mutated persisted observations before replay submission", async ()
     const service = new P2TRSignatureFraudWatchtowerService(
       {
         registeredWalletIDs: [vector.walletIDHex],
-        submitChallenges: true,
-        ...draftSingleProcessRehearsalSubmission,
-        submissionPolicy: {
-          allowedSpendTypes: [P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION],
-        },
-        maxSubmissionAttempts: 3,
-        submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
         payloadBounds: draftPayloadBounds,
         bridgeChallengeDomain: draftBridgeChallengeDomain,
         spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
@@ -715,11 +807,12 @@ test("rejects mutated persisted observations before replay submission", async ()
       }
     )
 
-    await assert.rejects(
-      service.processCycle(),
-      /Watchtower observation fields do not match reconstructed witness data/
-    )
+    const report = await service.processCycle()
+
     assert.equal(submitter.submissionCount, 0)
+    assert.equal(report.metrics.replayedRecords, 1)
+    assert.equal(report.metrics.replayedSubmissions, 0)
+    assert.equal(report.metrics.replayedSubmissionAttempts, 0)
 
     const [storedRecord] = await persistence.loadChallengeRecords()
     assert.equal(storedRecord.status, "rejected")
@@ -729,7 +822,7 @@ test("rejects mutated persisted observations before replay submission", async ()
   }
 })
 
-test("replays stored rejected challenges during a service cycle after restart", async () => {
+test("keeps stored rejected challenges inert during observation-only restart cycles", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
 
@@ -753,7 +846,7 @@ test("replays stored rejected challenges during a service cycle after restart", 
       draftPayloadBounds,
       draftBridgeChallengeDomain
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -774,11 +867,6 @@ test("replays stored rejected challenges during a service cycle after restart", 
     const service = new P2TRSignatureFraudWatchtowerService(
       {
         registeredWalletIDs: [vector.walletIDHex],
-        submitChallenges: true,
-        ...draftSingleProcessRehearsalSubmission,
-        maxSubmissionAttempts: 3,
-        submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
-        submissionPolicy: draftRedemptionSubmissionPolicy,
         payloadBounds: draftPayloadBounds,
         bridgeChallengeDomain: draftBridgeChallengeDomain,
         spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
@@ -794,21 +882,22 @@ test("replays stored rejected challenges during a service cycle after restart", 
 
     const report = await service.processCycle()
 
-    assert.equal(submitter.submissionCount, 1)
+    assert.equal(submitter.submissionCount, 0)
     assert.equal(report.metrics.replayedRecords, 1)
-    assert.equal(report.metrics.replayedSubmissions, 1)
-    assert.equal(report.metrics.replayedSubmissionAttempts, 1)
+    assert.equal(report.metrics.replayedSubmissions, 0)
+    assert.equal(report.metrics.replayedSubmissionAttempts, 0)
     assert.equal(report.metrics.totalRecords, 1)
 
     const [storedRecord] = await persistence.loadChallengeRecords()
-    assert.equal(storedRecord.status, "submitted")
-    assert.equal(storedRecord.challengeTxHash, "ab".repeat(32))
+    assert.equal(storedRecord.status, "rejected")
+    assert.equal(storedRecord.submissionAttempts, 1)
+    assert.equal(storedRecord.challengeTxHash, undefined)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 })
 
-test("keeps rejected challenges replayable when lifecycle verification fails", async () => {
+test("keeps rejected challenges inert when lifecycle verification fails", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
 
@@ -852,24 +941,21 @@ test("keeps rejected challenges replayable when lifecycle verification fails", a
     const service = new P2TRSignatureFraudWatchtowerService(
       {
         registeredWalletIDs: [vector.walletIDHex],
-        submitChallenges: true,
-        ...draftSingleProcessRehearsalSubmission,
-        maxSubmissionAttempts: 5,
-        submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
-        submissionPolicy: draftRedemptionSubmissionPolicy,
         payloadBounds: draftPayloadBounds,
         bridgeChallengeDomain: draftBridgeChallengeDomain,
         spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
       },
       {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: {
-          p2trSignatureFraudWatchtowerIdempotentSubmissions: true,
-          async submitSignatureFraudChallenge() {
-            submissionCount++
-            throw new Error("temporary submitter outage")
+        challengeSubmitter: withCapabilityProbe(
+          {
+            async submitSignatureFraudChallenge() {
+              submissionCount++
+              throw new Error("temporary submitter outage")
+            },
           },
-        },
+          { p2trSignatureFraudWatchtowerIdempotentSubmissions: true as const }
+        ),
         transactionSource: emptyTransactionSource,
         bridgeLifecycleEventSource: {
           async listBridgeLifecycleEvents() {
@@ -889,16 +975,16 @@ test("keeps rejected challenges replayable when lifecycle verification fails", a
     assert.equal(secondReport.metrics.replayedRecords, 1)
     assert.equal(firstReport.metrics.sourceFailures, 1)
     assert.equal(secondReport.metrics.sourceFailures, 1)
-    assert.equal(submissionCount, 2)
+    assert.equal(submissionCount, 0)
     const [storedRecord] = await persistence.loadChallengeRecords()
     assert.equal(storedRecord.status, "rejected")
-    assert.equal(storedRecord.submissionAttempts, 3)
+    assert.equal(storedRecord.submissionAttempts, 1)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 })
 
-test("wires file-backed runtime config into service and loop options", async () => {
+test("wires observation-only file-backed runtime config into service and loop options", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
 
@@ -922,7 +1008,7 @@ test("wires file-backed runtime config into service and loop options", async () 
       draftPayloadBounds,
       draftBridgeChallengeDomain
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation: {
         ...observation,
@@ -950,11 +1036,6 @@ test("wires file-backed runtime config into service and loop options", async () 
         transactionSource: {},
         service: {
           registeredWalletIDs: [vector.walletIDHex],
-          submitChallenges: true,
-          ...draftSingleProcessRehearsalSubmission,
-          maxSubmissionAttempts: 3,
-          submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
-          submissionPolicy: draftRedemptionSubmissionPolicy,
           payloadBounds: draftPayloadBounds,
           bridgeChallengeDomain: draftBridgeChallengeDomain,
           spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
@@ -979,58 +1060,25 @@ test("wires file-backed runtime config into service and loop options", async () 
 
     const report = await runtime.service.processCycle()
 
-    assert.equal(submitter.submissionCount, 1)
+    assert.equal(submitter.submissionCount, 0)
     assert.equal(report.metrics.replayedRecords, 1)
-    assert.equal(report.metrics.replayedSubmissions, 1)
-    assert.equal(report.metrics.replayedSubmissionAttempts, 1)
+    assert.equal(report.metrics.replayedSubmissions, 0)
+    assert.equal(report.metrics.replayedSubmissionAttempts, 0)
     assert.equal(report.metrics.totalRecords, 1)
 
     const [storedRecord] = JSON.parse(await readFile(statePath, "utf8"))
-    assert.equal(storedRecord.status, "submitted")
-    assert.equal(storedRecord.challengeTxHash, "ab".repeat(32))
+    assert.equal(storedRecord.status, "rejected")
+    assert.equal(storedRecord.submissionAttempts, 1)
+    assert.equal(storedRecord.challengeTxHash, undefined)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
 })
 
-test("builds an environment-backed submission runtime with an injected classifier", () => {
-  const config = loadP2TRSignatureFraudWatchtowerRuntimeConfig(
-    submissionRuntimeEnv()
-  )
-
-  assert.deepEqual(config.service.submissionPolicy, {
-    allowedSpendTypes: [P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION],
-  })
-  assert.equal(config.service.spendTypeClassifier, undefined)
-
-  const runtime = createFileBackedP2TRSignatureFraudWatchtowerRuntime(
-    config,
-    {
-      bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: new FakeSubmitter(),
-      transactionSource: emptyTransactionSource,
-      bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
-    },
-    { spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION }
-  )
-
-  assert.ok(runtime.service instanceof P2TRSignatureFraudWatchtowerService)
-})
-
-test("rejects an environment-backed submission runtime without an injected classifier", () => {
-  const config = loadP2TRSignatureFraudWatchtowerRuntimeConfig(
-    submissionRuntimeEnv()
-  )
-
+test("rejects environment-backed automatic submission before runtime construction", () => {
   assert.throws(
-    () =>
-      createFileBackedP2TRSignatureFraudWatchtowerRuntime(config, {
-        bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
-      }),
-    /requires an injected spend-type classifier/
+    () => loadP2TRSignatureFraudWatchtowerRuntimeConfig(submissionRuntimeEnv()),
+    /bounded\/no-go/
   )
 })
 
@@ -1054,7 +1102,7 @@ test("defaults service cycles to observation-only submission policy", async () =
       })),
       [vector.walletIDHex]
     )
-    const rejectedRecord = {
+    const rejectedRecord: P2TRWatchtowerChallengeRecord = {
       ...createP2TRWatchtowerChallengeRecord(observation.observationID),
       observation,
       status: "rejected" as const,
@@ -1083,7 +1131,7 @@ test("defaults service cycles to observation-only submission policy", async () =
     const report = await service.processCycle()
 
     assert.equal(report.metrics.replayedRecords, 1)
-    assert.equal(report.metrics.replayedSubmissions, 1)
+    assert.equal(report.metrics.replayedSubmissions, 0)
     assert.equal(report.metrics.replayedSubmissionAttempts, 0)
     assert.equal(report.result.replayed[0].submissionRecord.status, "rejected")
     assert.equal(
@@ -1095,7 +1143,7 @@ test("defaults service cycles to observation-only submission policy", async () =
   }
 })
 
-test("passes configured spend-type classifier into live submissions", async () => {
+test("passes configured spend-type classifier into observation-only indexing without broadcasting", async () => {
   const directory = await mkdtemp(join(tmpdir(), "p2tr-watchtower-"))
   const statePath = join(directory, "records.json")
 
@@ -1106,6 +1154,9 @@ test("passes configured spend-type classifier into live submissions", async () =
       vector.signedInputIndex,
       vector.witnessSignatureHex
     )
+    const bitcoinTxHash = Transaction.fromHex(
+      rawTransaction.transactionHex
+    ).getId()
     const bitcoinClient = {
       async getRawTransaction(txid: string) {
         const prevout = vector.prevouts.find(
@@ -1127,13 +1178,6 @@ test("passes configured spend-type classifier into live submissions", async () =
     const service = new P2TRSignatureFraudWatchtowerService(
       {
         registeredWalletIDs: [vector.walletIDHex],
-        submitChallenges: true,
-        ...draftSingleProcessRehearsalSubmission,
-        submissionPolicy: {
-          allowedSpendTypes: [P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION],
-        },
-        maxSubmissionAttempts: 3,
-        submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
         bridgeChallengeDomain: draftBridgeChallengeDomain,
         payloadBounds: {
           maxRawTransactionBytes: 10000,
@@ -1157,10 +1201,21 @@ test("passes configured spend-type classifier into live submissions", async () =
         challengeSubmitter: submitter,
         transactionSource: {
           async listMempoolTransactions() {
-            return [{ rawTransaction, bitcoinTxHash: `0x${"44".repeat(32)}` }]
+            return [
+              {
+                rawTransaction,
+                bitcoinTxHash,
+                inputPrevouts: vector.prevouts.map((prevout) => ({
+                  txid: prevout.txidHex,
+                  vout: prevout.vout,
+                  valueSats: prevout.valueSats,
+                  scriptPubKey: prevout.scriptPubKeyHex,
+                })),
+              },
+            ]
           },
           async listConfirmedTransactions() {
-            return []
+            return { transactions: [], complete: true }
           },
         },
         bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
@@ -1170,23 +1225,29 @@ test("passes configured spend-type classifier into live submissions", async () =
 
     const report = await service.processCycle()
 
-    // Classification runs during observation, incoming submission validation,
-    // and final validation of the exact payload selected from durable state.
-    assert.equal(classifierCalls, 3)
-    assert.equal(submitter.submissionCount, 1)
+    assert.equal(classifierCalls, 1)
+    assert.equal(submitter.submissionCount, 0)
     assert.equal(report.metrics.mempoolObservations, 1)
-    assert.equal(report.metrics.mempoolSubmissions, 1)
-    assert.equal(report.metrics.mempoolSubmissionAttempts, 1)
+    assert.equal(report.metrics.mempoolSubmissions, 0)
+    assert.equal(report.metrics.mempoolSubmissionAttempts, 0)
 
     const [storedRecord] = await persistence.loadChallengeRecords()
-    assert.equal(storedRecord.status, "submitted")
+    assert.equal(storedRecord.status, "observed")
+    assert.ok(storedRecord.observation)
     assert.equal(
-      storedRecord.observation?.spendType,
+      storedRecord.observation.spendType,
       P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION
     )
+    const expectedBridgeChallengeKey =
+      computeP2TRSignatureFraudBridgeChallengeIdentity({
+        ...draftBridgeChallengeDomain,
+        walletID: storedRecord.observation.walletID,
+        signingKey: vector.walletIDHex,
+        sighash: storedRecord.observation.sighash,
+      }).toString()
     assert.equal(
-      storedRecord.observation?.bridgeChallengeKey,
-      "dfc3a7c7a3717d106b1ee3cd7e10f744e4487a9061aadc4fa0204daf45b09d0a"
+      storedRecord.observation.bridgeChallengeKey,
+      expectedBridgeChallengeKey
     )
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -1241,6 +1302,12 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
       {
         rawTransaction: originalRawTransaction,
         bitcoinTxHash: originalBitcoinTxHash,
+        inputPrevouts: effectivePrevouts.map((prevout) => ({
+          txid: prevout.txidHex,
+          vout: prevout.vout,
+          valueSats: prevout.valueSats,
+          scriptPubKey: prevout.scriptPubKeyHex,
+        })),
       },
     ]
     let confirmedTransactions: P2TRWatchtowerConfirmedTransaction[] = []
@@ -1253,16 +1320,6 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
     const service = new P2TRSignatureFraudWatchtowerService(
       {
         registeredWalletIDs: [vector.walletIDHex],
-        submitChallenges: true,
-        ...draftSingleProcessRehearsalSubmission,
-        submissionPolicy: {
-          allowedSpendTypes: [
-            P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-            P2TR_SIGNATURE_FRAUD_SPEND_TYPE_MOVING_FUNDS,
-          ],
-        },
-        maxSubmissionAttempts: 3,
-        submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
         bridgeChallengeDomain: draftBridgeChallengeDomain,
         payloadBounds: {
           maxRawTransactionBytes: 10000,
@@ -1283,23 +1340,23 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
             return mempoolTransactions
           },
           async listConfirmedTransactions() {
-            return confirmedTransactions
+            return { transactions: confirmedTransactions, complete: true }
           },
         },
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return lifecycleEvents
           },
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence,
       }
     )
 
     await service.processCycle()
-    assert.equal(submitter.submissionCount, 1)
+    assert.equal(submitter.submissionCount, 0)
 
     mempoolTransactions = []
     confirmedTransactions = [
@@ -1308,6 +1365,12 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
         bitcoinTxHash: replacementBitcoinTxHash,
         bitcoinBlockHash: `0x${"33".repeat(32)}`,
         bitcoinBlockHeight: 144,
+        inputPrevouts: effectivePrevouts.map((prevout) => ({
+          txid: prevout.txidHex,
+          vout: prevout.vout,
+          valueSats: prevout.valueSats,
+          scriptPubKey: prevout.scriptPubKeyHex,
+        })),
       },
     ]
     lifecycleEvents = [
@@ -1334,7 +1397,7 @@ test("reconciles honest-spend proofs for classified flexible-sighash replacement
     assert.equal(storedRecords.length, 1)
     assert.equal(storedRecord.status, "defeat-eligible")
     assert.equal(committedBridgeLifecycleScan, true)
-    assert.equal(submitter.submissionCount, 1)
+    assert.equal(submitter.submissionCount, 0)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -1398,7 +1461,7 @@ test("reconciles honest-spend proofs after metadata-only confirmations", async (
         bitcoinClient: {} as BitcoinClient,
         challengeSubmitter: new FakeSubmitter(),
         transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return [
               {
@@ -1411,7 +1474,7 @@ test("reconciles honest-spend proofs after metadata-only confirmations", async (
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence,
       }
     )
@@ -1439,6 +1502,9 @@ test("threads revealed-deposit key bindings from transaction sources into observ
       vector.signedInputIndex,
       vector.witnessSignatureHex
     )
+    const bitcoinTxHash = Transaction.fromHex(
+      rawTransaction.transactionHex
+    ).getId()
     const depositOutputKey = "42".repeat(32)
     const signedPrevout = vector.prevouts[vector.signedInputIndex]
     const bitcoinClient = {
@@ -1472,7 +1538,7 @@ test("threads revealed-deposit key bindings from transaction sources into observ
             return [
               {
                 rawTransaction,
-                bitcoinTxHash: `0x${"44".repeat(32)}`,
+                bitcoinTxHash,
                 walletInputKeyBindings: [
                   {
                     txid: signedPrevout.txidHex,
@@ -1481,11 +1547,20 @@ test("threads revealed-deposit key bindings from transaction sources into observ
                     walletID: vector.walletIDHex,
                   },
                 ],
+                inputPrevouts: vector.prevouts.map((prevout) => ({
+                  txid: prevout.txidHex,
+                  vout: prevout.vout,
+                  valueSats: prevout.valueSats,
+                  scriptPubKey:
+                    prevout === signedPrevout
+                      ? `5120${depositOutputKey}`
+                      : prevout.scriptPubKeyHex,
+                })),
               },
             ]
           },
           async listConfirmedTransactions() {
-            return []
+            return { transactions: [], complete: true }
           },
         },
         bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
@@ -1504,7 +1579,7 @@ test("threads revealed-deposit key bindings from transaction sources into observ
   }
 })
 
-test("requires a challenge submitter only when submissions are enabled", () => {
+test("hard-disables automatic submission before requiring a submitter", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1521,7 +1596,7 @@ test("requires a challenge submitter only when submissions are enabled", () => {
           ),
         }
       ),
-    /requires a challenge submitter when submissions are enabled/
+    /bounded\/no-go/
   )
 
   assert.doesNotThrow(
@@ -1542,7 +1617,7 @@ test("requires a challenge submitter only when submissions are enabled", () => {
   )
 })
 
-test("requires an approved spend-type policy when submissions are enabled", () => {
+test("hard-disables automatic submission before checking spend policy", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1554,6 +1629,7 @@ test("requires an approved spend-type policy when submissions are enabled", () =
         {
           bitcoinClient: {} as BitcoinClient,
           challengeSubmitter: new FakeSubmitter(),
+          challengeBroadcastReconciler: acceptedChallengeBroadcastReconciler,
           transactionSource: emptyTransactionSource,
           bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
           persistence: new FileBackedP2TRWatchtowerChallengeRecordPersistence(
@@ -1561,16 +1637,18 @@ test("requires an approved spend-type policy when submissions are enabled", () =
           ),
         }
       ),
-    /requires at least one approved spend type when submissions are enabled/
+    /bounded\/no-go/
   )
 })
 
-test("keeps unresolved spend types fail-closed for submissions", () => {
-  ;[
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_UNCLASSIFIED,
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
-    P2TR_SIGNATURE_FRAUD_SPEND_TYPE_HEARTBEAT,
-  ].forEach((spendType) => {
+test("hard-disables automatic submission for every unresolved spend type", () => {
+  ;(
+    [
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_UNCLASSIFIED,
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_WALLET_CLOSING,
+      P2TR_SIGNATURE_FRAUD_SPEND_TYPE_HEARTBEAT,
+    ] as P2TRSignatureFraudSpendType[]
+  ).forEach((spendType) => {
     assert.throws(
       () =>
         new P2TRSignatureFraudWatchtowerService(
@@ -1590,12 +1668,12 @@ test("keeps unresolved spend types fail-closed for submissions", () => {
             ),
           }
         ),
-      new RegExp(`spend type ${spendType} is fail-closed`)
+      /bounded\/no-go/
     )
   })
 })
 
-test("requires explicit payload bounds when submissions are enabled", () => {
+test("hard-disables automatic submission before checking payload bounds", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1607,6 +1685,7 @@ test("requires explicit payload bounds when submissions are enabled", () => {
         {
           bitcoinClient: {} as BitcoinClient,
           challengeSubmitter: new FakeSubmitter(),
+          challengeBroadcastReconciler: acceptedChallengeBroadcastReconciler,
           transactionSource: emptyTransactionSource,
           bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
           persistence: new FileBackedP2TRWatchtowerChallengeRecordPersistence(
@@ -1614,7 +1693,7 @@ test("requires explicit payload bounds when submissions are enabled", () => {
           ),
         }
       ),
-    /requires explicit payload bounds when submissions are enabled/
+    /bounded\/no-go/
   )
 
   assert.throws(
@@ -1639,11 +1718,11 @@ test("requires explicit payload bounds when submissions are enabled", () => {
           ),
         }
       ),
-    /input payload bound must be a positive integer/
+    /bounded\/no-go/
   )
 })
 
-test("requires a Bridge challenge domain when submissions are enabled", () => {
+test("hard-disables automatic submission before checking Bridge domain", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1663,11 +1742,11 @@ test("requires a Bridge challenge domain when submissions are enabled", () => {
           ),
         }
       ),
-    /requires a Bridge challenge domain when submissions are enabled/
+    /bounded\/no-go/
   )
 })
 
-test("requires a spend-type classifier when submissions are enabled", () => {
+test("hard-disables automatic submission before checking classifier", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1688,11 +1767,11 @@ test("requires a spend-type classifier when submissions are enabled", () => {
           ),
         }
       ),
-    /requires a spend-type classifier when submissions are enabled/
+    /bounded\/no-go/
   )
 })
 
-test("requires a submission-attempt alert when submissions are enabled", () => {
+test("hard-disables automatic submission before checking attempt alerts", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1714,11 +1793,11 @@ test("requires a submission-attempt alert when submissions are enabled", () => {
           ),
         }
       ),
-    /requires a submission-attempt ceiling and alert when submissions are enabled/
+    /bounded\/no-go/
   )
 })
 
-test("requires a transactional indexing store or rehearsal override when submissions are enabled", () => {
+test("hard-disables automatic submission for every indexing profile", () => {
   assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
@@ -1742,10 +1821,10 @@ test("requires a transactional indexing store or rehearsal override when submiss
           ),
         }
       ),
-    /requires a transactional production indexing store or explicit single-process rehearsal override/
+    /bounded\/no-go/
   )
 
-  assert.doesNotThrow(
+  assert.throws(
     () =>
       new P2TRSignatureFraudWatchtowerService(
         {
@@ -1762,105 +1841,166 @@ test("requires a transactional indexing store or rehearsal override when submiss
         {
           bitcoinClient: {} as BitcoinClient,
           challengeSubmitter: new FakeSubmitter(),
+          challengeBroadcastReconciler: acceptedChallengeBroadcastReconciler,
           transactionSource: emptyTransactionSource,
           bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
           persistence: transactionalChallengeRecordPersistence(),
           transactionCoordinator: transactionalCoordinator(),
           alertSink: noopAlertSink,
         }
-      )
+      ),
+    /bounded\/no-go/
   )
 })
 
+const transactionalConfirmedTransactionSource = (
+  transactionalStoreID = "production-indexing-store"
+) => ({
+  p2trSignatureFraudWatchtowerStoreProfile: "transactional-production" as const,
+  p2trSignatureFraudWatchtowerTransactionalStoreID: transactionalStoreID,
+  async listMempoolTransactions(): Promise<P2TRWatchtowerMempoolTransaction[]> {
+    return []
+  },
+  async listConfirmedTransactions() {
+    return { transactions: [], complete: true }
+  },
+  async commitConfirmedTransactionScan() {},
+})
+
 test("requires transactional-production dependencies for the production indexing profile", () => {
-  const productionSubmissionConfig = {
+  const productionObservationConfig = {
     registeredWalletIDs: [`0x${"11".repeat(32)}`],
-    submitChallenges: true,
+    submitChallenges: false,
     indexingStoreProfile: "transactional-production" as const,
-    submissionPolicy: draftRedemptionSubmissionPolicy,
-    payloadBounds: draftPayloadBounds,
-    bridgeChallengeDomain: draftBridgeChallengeDomain,
-    spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-    maxSubmissionAttempts: 3,
-    submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
   }
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: {
           async loadChallengeRecords() {
             return []
           },
           async saveChallengeRecords() {},
         },
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires challenge-record persistence marked as transactional-production; got unmarked/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: new FileBackedP2TRWatchtowerChallengeRecordPersistence(
           "/tmp/p2tr-watchtower-state.json"
         ),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires challenge-record persistence marked as transactional-production; got single-process-rehearsal/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
         transactionSource: emptyTransactionSource,
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
+        persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
+      }),
+    /transactional-production indexing profile requires confirmed transaction source marked as transactional-production; got unmarked/
+  )
+
+  assert.throws(
+    () =>
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
+        bitcoinClient: {} as BitcoinClient,
+        transactionSource: withCapabilityProbe(emptyTransactionSource, {
+          p2trSignatureFraudWatchtowerStoreProfile:
+            "single-process-rehearsal" as const,
+        }),
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
+        persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
+      }),
+    /transactional-production indexing profile requires confirmed transaction source marked as transactional-production; got single-process-rehearsal/
+  )
+
+  assert.throws(
+    () =>
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
+        bitcoinClient: {} as BitcoinClient,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: singleProcessBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires Bridge lifecycle event source marked as transactional-production; got single-process-rehearsal/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
         persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires Bridge lifecycle event source marked as transactional-production; got unmarked/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
-        persistence: {
-          ...transactionalChallengeRecordPersistence(),
-          p2trSignatureFraudWatchtowerTransactionalStoreID: undefined,
-        },
+        persistence: withCapabilityProbe(
+          transactionalChallengeRecordPersistence(),
+          { p2trSignatureFraudWatchtowerTransactionalStoreID: undefined }
+        ),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires challenge-record persistence to declare a transactional store ID/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: withCapabilityProbe(
+          transactionalConfirmedTransactionSource(),
+          { p2trSignatureFraudWatchtowerTransactionalStoreID: undefined }
+        ),
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
+        persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
+      }),
+    /transactional-production indexing profile requires confirmed transaction source to declare a transactional store ID/
+  )
+
+  assert.throws(
+    () =>
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
+        bitcoinClient: {} as BitcoinClient,
+        transactionSource: transactionalConfirmedTransactionSource(
+          "challenge-record-store"
+        ),
         bridgeLifecycleEventSource:
           transactionalBridgeLifecycleSource("cursor-store"),
         persistence: transactionalChallengeRecordPersistence(
@@ -1869,90 +2009,122 @@ test("requires transactional-production dependencies for the production indexing
         transactionCoordinator: transactionalCoordinator(
           "challenge-record-store"
         ),
+        alertSink: noopAlertSink,
       }),
-    /transactional-production indexing profile requires challenge-record persistence, Bridge lifecycle event source, and transaction coordinator to share the same transactional store ID/
+    /transactional-production indexing profile requires challenge-record persistence, confirmed transaction source, Bridge lifecycle event source, and transaction coordinator to share the same transactional store ID/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource:
+          transactionalConfirmedTransactionSource("confirmed-store"),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
+        transactionCoordinator: transactionalCoordinator(),
+        alertSink: noopAlertSink,
+      }),
+    /transactional-production indexing profile requires challenge-record persistence, confirmed transaction source, Bridge lifecycle event source, and transaction coordinator to share the same transactional store ID/
+  )
+
+  assert.throws(
+    () =>
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
+        bitcoinClient: {} as BitcoinClient,
+        transactionSource: transactionalConfirmedTransactionSource(),
+        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
+        persistence: transactionalChallengeRecordPersistence(),
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires a transaction coordinator/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
         transactionCoordinator: {
           ...transactionalCoordinator(),
           p2trSignatureFraudWatchtowerAtomicTransactions: false,
         } as unknown as P2TRSignatureFraudWatchtowerTransactionCoordinator,
+        alertSink: noopAlertSink,
       }),
     /transactional-production indexing profile requires a transaction coordinator that declares atomic rollback-on-error semantics/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
         transactionCoordinator: {
           ...transactionalCoordinator(),
           p2trSignatureFraudWatchtowerTransactionalStoreID: "coordinator-store",
         },
+        alertSink: noopAlertSink,
       }),
-    /transactional-production indexing profile requires challenge-record persistence, Bridge lifecycle event source, and transaction coordinator to share the same transactional store ID/
+    /transactional-production indexing profile requires challenge-record persistence, confirmed transaction source, Bridge lifecycle event source, and transaction coordinator to share the same transactional store ID/
   )
 
   assert.throws(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource: transactionalConfirmedTransactionSource(),
         bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
         persistence: transactionalChallengeRecordPersistence(),
         transactionCoordinator: {
           ...transactionalCoordinator(),
           assertP2TRSignatureFraudWatchtowerSharedStore() {
             throw new Error(
-              "coordinator does not own both transactional handles"
+              "coordinator does not own all transactional handles"
             )
           },
         },
+        alertSink: noopAlertSink,
       }),
-    /coordinator does not own both transactional handles/
+    /coordinator does not own all transactional handles/
   )
 
-  assert.throws(
+  const persistence = transactionalChallengeRecordPersistence()
+  const transactionSource = transactionalConfirmedTransactionSource()
+  const bridgeLifecycleEventSource = transactionalBridgeLifecycleSource()
+  let sharedStoreAssertionCount = 0
+  const transactionCoordinator = {
+    ...transactionalCoordinator(),
+    assertP2TRSignatureFraudWatchtowerSharedStore(dependencies: {
+      persistence: unknown
+      transactionSource: unknown
+      bridgeLifecycleEventSource: unknown
+    }) {
+      sharedStoreAssertionCount++
+      assert.equal(dependencies.persistence, persistence)
+      assert.equal(dependencies.transactionSource, transactionSource)
+      assert.equal(
+        dependencies.bridgeLifecycleEventSource,
+        bridgeLifecycleEventSource
+      )
+    },
+  }
+
+  assert.doesNotThrow(
     () =>
-      new P2TRSignatureFraudWatchtowerService(productionSubmissionConfig, {
+      new P2TRSignatureFraudWatchtowerService(productionObservationConfig, {
         bitcoinClient: {} as BitcoinClient,
-        challengeSubmitter: {
-          async submitSignatureFraudChallenge(): Promise<string> {
-            return `0x${"cd".repeat(32)}`
-          },
-        },
-        transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
-        persistence: transactionalChallengeRecordPersistence(),
-        transactionCoordinator: transactionalCoordinator(),
-      }),
-    /transactional-production indexing profile requires an idempotent challenge submitter/
+        transactionSource,
+        bridgeLifecycleEventSource,
+        persistence,
+        transactionCoordinator,
+        alertSink: noopAlertSink,
+      })
   )
+  assert.equal(sharedStoreAssertionCount, 1)
 })
 
 test("requires an alert sink for the transactional-production indexing profile", () => {
@@ -1961,19 +2133,12 @@ test("requires an alert sink for the transactional-production indexing profile",
       new P2TRSignatureFraudWatchtowerService(
         {
           registeredWalletIDs: [`0x${"11".repeat(32)}`],
-          submitChallenges: true,
+          submitChallenges: false,
           indexingStoreProfile: "transactional-production",
-          submissionPolicy: draftRedemptionSubmissionPolicy,
-          payloadBounds: draftPayloadBounds,
-          bridgeChallengeDomain: draftBridgeChallengeDomain,
-          spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-          maxSubmissionAttempts: 3,
-          submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
         },
         {
           bitcoinClient: {} as BitcoinClient,
-          challengeSubmitter: new FakeSubmitter(),
-          transactionSource: emptyTransactionSource,
+          transactionSource: transactionalConfirmedTransactionSource(),
           bridgeLifecycleEventSource: transactionalBridgeLifecycleSource(),
           persistence: transactionalChallengeRecordPersistence(),
           transactionCoordinator: transactionalCoordinator(),
@@ -1985,6 +2150,7 @@ test("requires an alert sink for the transactional-production indexing profile",
 
 test("wraps production indexing cycles and cursor commits in the transaction coordinator", async () => {
   let activeTransactions = 0
+  let committedConfirmedScanInTransaction = false
   let committedBridgeLifecycleScanInTransaction = false
   let transactionCount = 0
   const transactionCoordinator: P2TRSignatureFraudWatchtowerTransactionCoordinator =
@@ -2006,7 +2172,16 @@ test("wraps production indexing cycles and cursor commits in the transaction coo
           activeTransactions--
         }
       },
+      isP2TRSignatureFraudWatchtowerTransactionActive() {
+        return activeTransactions > 0
+      },
     }
+  const transactionSource = {
+    ...transactionalConfirmedTransactionSource(),
+    async commitConfirmedTransactionScan() {
+      committedConfirmedScanInTransaction = activeTransactions === 1
+    },
+  }
   const bridgeLifecycleEventSource = {
     ...transactionalBridgeLifecycleSource(),
     async commitBridgeLifecycleScan() {
@@ -2016,19 +2191,12 @@ test("wraps production indexing cycles and cursor commits in the transaction coo
   const service = new P2TRSignatureFraudWatchtowerService(
     {
       registeredWalletIDs: [`0x${"11".repeat(32)}`],
-      submitChallenges: true,
+      submitChallenges: false,
       indexingStoreProfile: "transactional-production",
-      submissionPolicy: draftRedemptionSubmissionPolicy,
-      payloadBounds: draftPayloadBounds,
-      bridgeChallengeDomain: draftBridgeChallengeDomain,
-      spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-      maxSubmissionAttempts: 3,
-      submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
     },
     {
       bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: new FakeSubmitter(),
-      transactionSource: emptyTransactionSource,
+      transactionSource,
       bridgeLifecycleEventSource,
       persistence: transactionalChallengeRecordPersistence(),
       transactionCoordinator,
@@ -2039,11 +2207,63 @@ test("wraps production indexing cycles and cursor commits in the transaction coo
   await service.processCycle()
 
   assert.equal(transactionCount, 1)
+  assert.equal(committedConfirmedScanInTransaction, true)
   assert.equal(committedBridgeLifecycleScanInTransaction, true)
+})
+
+test("aborts a staged confirmed scan when an item fails before cursor commit", async () => {
+  let committed = 0
+  let aborted = 0
+  const transactionSource = {
+    async listMempoolTransactions() {
+      return []
+    },
+    async listConfirmedTransactions() {
+      return {
+        transactions: [
+          {
+            rawTransaction: { transactionHex: "00" },
+            bitcoinTxHash: "11".repeat(32),
+            bitcoinBlockHash: "22".repeat(32),
+            bitcoinBlockHeight: 1,
+            inputPrevouts: [],
+          },
+        ],
+        complete: true,
+      }
+    },
+    async commitConfirmedTransactionScan() {
+      committed++
+    },
+    abortConfirmedTransactionScan() {
+      aborted++
+    },
+  }
+  const service = new P2TRSignatureFraudWatchtowerService(
+    { registeredWalletIDs: [`0x${"11".repeat(32)}`] },
+    {
+      bitcoinClient: {} as BitcoinClient,
+      transactionSource,
+      bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
+      persistence: {
+        async loadChallengeRecords() {
+          return []
+        },
+        async saveChallengeRecords() {},
+      },
+    }
+  )
+
+  const report = await service.processCycle()
+
+  assert.equal(report.result.confirmed.failures.length, 1)
+  assert.equal(committed, 0)
+  assert.equal(aborted, 1)
 })
 
 test("does not commit the Bridge lifecycle cursor when a transaction source fails", async () => {
   let committedBridgeLifecycleScan = false
+  let activeTransactions = 0
   const transactionCoordinator: P2TRSignatureFraudWatchtowerTransactionCoordinator =
     {
       p2trSignatureFraudWatchtowerStoreProfile:
@@ -2055,7 +2275,15 @@ test("does not commit the Bridge lifecycle cursor when a transaction source fail
       async runInP2TRSignatureFraudWatchtowerTransaction<T>(
         operation: () => Promise<T>
       ): Promise<T> {
-        return await operation()
+        activeTransactions++
+        try {
+          return await operation()
+        } finally {
+          activeTransactions--
+        }
+      },
+      isP2TRSignatureFraudWatchtowerTransactionActive() {
+        return activeTransactions > 0
       },
     }
   const bridgeLifecycleEventSource = {
@@ -2068,30 +2296,20 @@ test("does not commit the Bridge lifecycle cursor when a transaction source fail
   // sourceFailure for the cycle. Honest-spend proof events processed in the same
   // cycle then cannot be reliably matched against observed transactions, so the
   // Bridge lifecycle cursor must NOT advance past them.
-  const failingTransactionSource: P2TRSignatureFraudWatchtowerTransactionSource =
-    {
-      async listMempoolTransactions() {
-        throw new Error("mempool source unavailable")
-      },
-      async listConfirmedTransactions() {
-        return []
-      },
-    }
+  const failingTransactionSource = {
+    ...transactionalConfirmedTransactionSource(),
+    async listMempoolTransactions() {
+      throw new Error("mempool source unavailable")
+    },
+  }
   const service = new P2TRSignatureFraudWatchtowerService(
     {
       registeredWalletIDs: [`0x${"11".repeat(32)}`],
-      submitChallenges: true,
+      submitChallenges: false,
       indexingStoreProfile: "transactional-production",
-      submissionPolicy: draftRedemptionSubmissionPolicy,
-      payloadBounds: draftPayloadBounds,
-      bridgeChallengeDomain: draftBridgeChallengeDomain,
-      spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-      maxSubmissionAttempts: 3,
-      submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
     },
     {
       bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: new FakeSubmitter(),
       transactionSource: failingTransactionSource,
       bridgeLifecycleEventSource,
       persistence: transactionalChallengeRecordPersistence(),
@@ -2108,6 +2326,7 @@ test("does not commit the Bridge lifecycle cursor when a transaction source fail
 })
 
 test("rejects transaction coordinators that suppress indexing operation failures", async () => {
+  let activeTransactions = 0
   const bridgeLifecycleEventSource = {
     ...transactionalBridgeLifecycleSource(),
     async commitBridgeLifecycleScan() {
@@ -2125,29 +2344,28 @@ test("rejects transaction coordinators that suppress indexing operation failures
       async runInP2TRSignatureFraudWatchtowerTransaction<T>(
         operation: () => Promise<T>
       ): Promise<T> {
+        activeTransactions++
         try {
           return await operation()
         } catch {
           return emptyCycleReport().result as T
+        } finally {
+          activeTransactions--
         }
+      },
+      isP2TRSignatureFraudWatchtowerTransactionActive() {
+        return activeTransactions > 0
       },
     }
   const service = new P2TRSignatureFraudWatchtowerService(
     {
       registeredWalletIDs: [`0x${"11".repeat(32)}`],
-      submitChallenges: true,
+      submitChallenges: false,
       indexingStoreProfile: "transactional-production",
-      submissionPolicy: draftRedemptionSubmissionPolicy,
-      payloadBounds: draftPayloadBounds,
-      bridgeChallengeDomain: draftBridgeChallengeDomain,
-      spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-      maxSubmissionAttempts: 3,
-      submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
     },
     {
       bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: new FakeSubmitter(),
-      transactionSource: emptyTransactionSource,
+      transactionSource: transactionalConfirmedTransactionSource(),
       bridgeLifecycleEventSource,
       persistence: transactionalChallengeRecordPersistence(),
       transactionCoordinator,
@@ -2161,7 +2379,7 @@ test("rejects transaction coordinators that suppress indexing operation failures
   )
 })
 
-test("does not retain rolled-back production transaction records across cycles", async () => {
+test("does not retain rolled-back production lifecycle records across cycles", async () => {
   const vector = loadFirstSignatureFraudVector()
   const [observation] = extractP2TRSignatureFraudWitnessObservations(
     withInputWitness(
@@ -2181,7 +2399,7 @@ test("does not retain rolled-back production transaction records across cycles",
     draftPayloadBounds,
     draftBridgeChallengeDomain
   )
-  const rejectedRecord = {
+  const rejectedRecord: P2TRWatchtowerChallengeRecord = {
     ...createP2TRWatchtowerChallengeRecord(observation.observationID),
     observation: {
       ...observation,
@@ -2194,10 +2412,18 @@ test("does not retain rolled-back production transaction records across cycles",
   const persistence = new TransactionalRollbackChallengeRecordPersistence([
     serializeP2TRWatchtowerChallengeRecord(rejectedRecord),
   ])
-  const submitter = new FakeSubmitter()
   let failCursorCommit = true
+  let activeTransactions = 0
   const bridgeLifecycleEventSource = {
     ...transactionalBridgeLifecycleSource(),
+    async listBridgeLifecycleEvents() {
+      return [
+        {
+          type: "timeout-eligible" as const,
+          observationID: observation.observationID,
+        },
+      ]
+    },
     async commitBridgeLifecycleScan() {
       if (failCursorCommit) {
         throw new Error("cursor store unavailable")
@@ -2215,6 +2441,7 @@ test("does not retain rolled-back production transaction records across cycles",
       async runInP2TRSignatureFraudWatchtowerTransaction<T>(
         operation: () => Promise<T>
       ): Promise<T> {
+        activeTransactions++
         try {
           const result = await operation()
           persistence.commitTransaction()
@@ -2222,25 +2449,23 @@ test("does not retain rolled-back production transaction records across cycles",
         } catch (error) {
           persistence.rollbackTransaction()
           throw error
+        } finally {
+          activeTransactions--
         }
+      },
+      isP2TRSignatureFraudWatchtowerTransactionActive() {
+        return activeTransactions > 0
       },
     }
   const service = new P2TRSignatureFraudWatchtowerService(
     {
       registeredWalletIDs: [vector.walletIDHex],
-      submitChallenges: true,
+      submitChallenges: false,
       indexingStoreProfile: "transactional-production",
-      submissionPolicy: draftRedemptionSubmissionPolicy,
-      payloadBounds: draftPayloadBounds,
-      bridgeChallengeDomain: draftBridgeChallengeDomain,
-      spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-      maxSubmissionAttempts: 3,
-      submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
     },
     {
       bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: submitter,
-      transactionSource: emptyTransactionSource,
+      transactionSource: transactionalConfirmedTransactionSource(),
       bridgeLifecycleEventSource,
       persistence,
       transactionCoordinator,
@@ -2249,16 +2474,13 @@ test("does not retain rolled-back production transaction records across cycles",
   )
 
   await assert.rejects(service.processCycle(), /cursor store unavailable/)
-  assert.equal(submitter.submissionCount, 1)
   assert.equal((await persistence.loadChallengeRecords())[0].status, "rejected")
 
   failCursorCommit = false
   await service.processCycle()
 
-  assert.equal(submitter.submissionCount, 1)
   const [storedRecord] = await persistence.loadChallengeRecords()
-  assert.equal(storedRecord.status, "submitted")
-  assert.equal(storedRecord.challengeTxHash, "ab".repeat(32))
+  assert.equal(storedRecord.status, "timeout-eligible")
 })
 
 test("applies Bridge lifecycle events and reports cycle metrics", async () => {
@@ -2276,7 +2498,7 @@ test("applies Bridge lifecycle events and reports cycle metrics", async () => {
       ),
     ])
     let committedBridgeLifecycleScan = false
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2323,7 +2545,7 @@ test("commits Bridge lifecycle scans that only contain unrelated proof events", 
 
   try {
     let committedBridgeLifecycleScan = false
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2372,6 +2594,8 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
   const statePath = join(directory, "records.json")
 
   try {
+    let confirmedScanCommits = 0
+    let confirmedScanAborts = 0
     const observationID = `0x${"22".repeat(32)}`
     const persistence = new FileBackedP2TRWatchtowerChallengeRecordPersistence(
       statePath
@@ -2398,7 +2622,7 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
         logs.push({ level: "error", message, fields })
       },
     }
-    const bridgeLifecycleEventSource = {
+    const bridgeLifecycleEventSource: CommittingBridgeLifecycleEventSource = {
       async listBridgeLifecycleEvents() {
         return [
           {
@@ -2411,6 +2635,15 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
         throw new Error("cursor store unavailable")
       },
     }
+    const transactionSource = {
+      ...emptyTransactionSource,
+      async commitConfirmedTransactionScan() {
+        confirmedScanCommits++
+      },
+      abortConfirmedTransactionScan() {
+        confirmedScanAborts++
+      },
+    }
 
     const service = new P2TRSignatureFraudWatchtowerService(
       {
@@ -2419,7 +2652,7 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
       {
         bitcoinClient: {} as BitcoinClient,
         challengeSubmitter: new FakeSubmitter(),
-        transactionSource: emptyTransactionSource,
+        transactionSource,
         bridgeLifecycleEventSource,
         persistence,
         logger,
@@ -2432,6 +2665,9 @@ test("surfaces Bridge lifecycle scan cursor commit failures", async () => {
     )
 
     await assert.rejects(service.processCycle(), /cursor store unavailable/)
+
+    assert.equal(confirmedScanCommits, 1)
+    assert.equal(confirmedScanAborts, 1)
 
     const [storedRecord] = await persistence.loadChallengeRecords()
     assert.equal(storedRecord.status, "timeout-eligible")
@@ -2511,24 +2747,20 @@ test("emits cursor commit alerts after production transactions unwind", async ()
           activeTransactions--
         }
       },
+      isP2TRSignatureFraudWatchtowerTransactionActive() {
+        return activeTransactions > 0
+      },
     }
   const service = new P2TRSignatureFraudWatchtowerService(
     {
       registeredWalletIDs: [`0x${"33".repeat(32)}`],
       bridgeIdentifier: "sepolia-bridge",
-      submitChallenges: true,
+      submitChallenges: false,
       indexingStoreProfile: "transactional-production",
-      submissionPolicy: draftRedemptionSubmissionPolicy,
-      payloadBounds: draftPayloadBounds,
-      bridgeChallengeDomain: draftBridgeChallengeDomain,
-      spendTypeClassifier: () => P2TR_SIGNATURE_FRAUD_SPEND_TYPE_REDEMPTION,
-      maxSubmissionAttempts: 3,
-      submissionAttemptLimitAlert: draftSubmissionAttemptLimitAlert,
     },
     {
       bitcoinClient: {} as BitcoinClient,
-      challengeSubmitter: new FakeSubmitter(),
-      transactionSource: emptyTransactionSource,
+      transactionSource: transactionalConfirmedTransactionSource(),
       bridgeLifecycleEventSource,
       persistence,
       transactionCoordinator,
@@ -2552,7 +2784,7 @@ test("logs source and item failure details for operator triage", async () => {
   const statePath = join(directory, "records.json")
   const bridgeLifecycleEvent = {
     type: "slashed" as const,
-    bridgeChallengeKey: `0x${"44".repeat(32)}`,
+    bridgeChallengeKey: "0x1234",
     slashingTxHash: `0x${"55".repeat(32)}`,
   }
   const logs: {
@@ -2585,7 +2817,7 @@ test("logs source and item failure details for operator triage", async () => {
             throw new Error("mempool source unavailable")
           },
           async listConfirmedTransactions() {
-            return []
+            return { transactions: [], complete: true }
           },
         },
         bridgeLifecycleEventSource: {
@@ -2743,7 +2975,7 @@ test("keeps alert sink failures from failing completed cycles", async () => {
             throw new Error("mempool source unavailable")
           },
           async listConfirmedTransactions() {
-            return []
+            return { transactions: [], complete: true }
           },
         },
         bridgeLifecycleEventSource: emptyBridgeLifecycleSource,
@@ -2803,7 +3035,7 @@ test("does not commit Bridge lifecycle scan cursor after event failures", async 
         bitcoinClient: {} as BitcoinClient,
         challengeSubmitter: new FakeSubmitter(),
         transactionSource: emptyTransactionSource,
-        bridgeLifecycleEventSource: {
+        bridgeLifecycleEventSource: committingBridgeLifecycleSource({
           async listBridgeLifecycleEvents() {
             return [
               {
@@ -2815,7 +3047,7 @@ test("does not commit Bridge lifecycle scan cursor after event failures", async 
           async commitBridgeLifecycleScan() {
             committedBridgeLifecycleScan = true
           },
-        },
+        }),
         persistence: new FileBackedP2TRWatchtowerChallengeRecordPersistence(
           statePath
         ),
@@ -2851,7 +3083,9 @@ test("runs watchtower loop cycles sequentially with report callbacks", async () 
       pollIntervalMs: 1,
       maxCycles: 3,
       delay: async () => {},
-      onCycleReport: (report) => reports.push(report),
+      onCycleReport: (report) => {
+        reports.push(report)
+      },
     }
   )
 
@@ -2914,7 +3148,9 @@ test("makes watchtower loop cycle failure policy explicit", async () => {
       maxCycles: 2,
       continueOnError: true,
       delay: async () => {},
-      onCycleError: (error) => failures.push((error as Error).message),
+      onCycleError: (error) => {
+        failures.push((error as Error).message)
+      },
     }
   )
 

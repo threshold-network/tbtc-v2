@@ -127,14 +127,6 @@ describe("BitcoinTx", () => {
     const p2trOutput =
       "0x00000000000000002251203333333333333333333333333333333333333333333333333333333333333333"
 
-    it("extracts public key hash from P2PKH output", async () => {
-      expect(await bitcoinTx.extractPubKeyHash(p2pkhOutput)).to.eq(p2pkhHash)
-    })
-
-    it("extracts public key hash from P2WPKH output", async () => {
-      expect(await bitcoinTx.extractPubKeyHash(p2wpkhOutput)).to.eq(p2wpkhHash)
-    })
-
     it("extracts wallet public key hash compatibility key from P2PKH output", async () => {
       expect(await bitcoinTx.extractWalletPubKeyHash(p2pkhOutput)).to.eq(
         p2pkhHash
@@ -181,12 +173,6 @@ describe("BitcoinTx", () => {
       ).to.be.revertedWith("FROST wallet output must be P2TR")
     })
 
-    it("rejects P2TR output when extracting wallet public key hash", async () => {
-      await expect(bitcoinTx.extractPubKeyHash(p2trOutput)).to.be.revertedWith(
-        "P2TR wallet outputs are not enabled"
-      )
-    })
-
     it("rejects P2TR output with unknown canonical wallet id", async () => {
       await expect(
         bitcoinTx.extractWalletPubKeyHash(p2trOutput)
@@ -211,16 +197,41 @@ describe("BitcoinTx", () => {
       )
     })
 
-    it("extracts canonical wallet id from P2TR output", async () => {
-      expect(await bitcoinTx.extractWalletID(p2trOutput)).to.eq(xOnlyKey)
+    it("rejects a legacy ECDSA wallet ID used as a P2TR output key", async () => {
+      const legacyWalletID = ethers.utils.hexZeroPad(p2pkhHash, 32)
+      const legacyWalletP2TROutput = `0x0000000000000000225120${legacyWalletID.substring(
+        2
+      )}`
+
+      await bitcoinTx.setWalletPubKeyHashForWalletID(legacyWalletID, p2pkhHash)
+      await bitcoinTx.setWalletEcdsaWalletID(
+        p2pkhHash,
+        ethers.utils.id("ecdsa-wallet")
+      )
+
+      await expect(
+        bitcoinTx.extractWalletPubKeyHash(legacyWalletP2TROutput)
+      ).to.be.revertedWith("ECDSA wallet output must be legacy")
     })
 
-    it("extracts canonical wallet id from legacy output as left-padded bytes32", async () => {
-      const expectedWalletID = ethers.utils.hexZeroPad(p2pkhHash, 32)
+    it("rejects a P2TR reverse mapping that is not canonical", async () => {
+      const mappedWalletPubKeyHash =
+        await bitcoinTx.deriveWalletPubKeyHashFromXOnly(xOnlyKey)
+      const differentWalletID =
+        "0x4444444444444444444444444444444444444444444444444444444444444444"
 
-      expect(await bitcoinTx.extractWalletID(p2pkhOutput)).to.eq(
-        expectedWalletID
+      await bitcoinTx.setWalletPubKeyHashForWalletID(
+        xOnlyKey,
+        mappedWalletPubKeyHash
       )
+      await bitcoinTx.setWalletIDForWalletPubKeyHash(
+        mappedWalletPubKeyHash,
+        differentWalletID
+      )
+
+      await expect(
+        bitcoinTx.extractWalletPubKeyHash(p2trOutput)
+      ).to.be.revertedWith("P2TR wallet ID mismatch")
     })
 
     it("builds a proper P2TR script from x-only key", async () => {
@@ -234,8 +245,18 @@ describe("BitcoinTx", () => {
         "0x00000000000000002200203333333333333333333333333333333333333333333333333333333333333333"
 
       await expect(
-        bitcoinTx.extractPubKeyHash(malformedP2trOutput)
+        bitcoinTx.extractWalletPubKeyHash(malformedP2trOutput)
       ).to.be.revertedWith("Invalid P2TR script")
+    })
+
+    it("rejects an output of an unsupported script type", async () => {
+      // P2SH: a 23-byte script none of the wallet script types use.
+      const p2shOutput =
+        "0x000000000000000017a914111111111111111111111111111111111111111187"
+
+      await expect(
+        bitcoinTx.extractWalletPubKeyHash(p2shOutput)
+      ).to.be.revertedWith("Output must be P2PKH or P2WPKH or P2TR")
     })
   })
 

@@ -1,5 +1,5 @@
 /* eslint-disable no-underscore-dangle */
-import { ethers, helpers, waffle } from "hardhat"
+import { ethers, helpers } from "hardhat"
 import chai, { assert, expect } from "chai"
 import { smock } from "@defi-wonderland/smock"
 import type { FakeContract } from "@defi-wonderland/smock"
@@ -39,6 +39,7 @@ import {
 import { ecdsaWalletTestData } from "../data/ecdsa"
 import { NO_MAIN_UTXO } from "../data/deposit-sweep"
 import { to1ePrecision } from "../helpers/contract-test-helpers"
+import { loadFixture } from "../helpers/fixture"
 
 chai.use(smock.matchers)
 
@@ -81,7 +82,7 @@ describe("Bridge - Moving funds", () => {
       bridgeGovernance,
       reimbursementPool,
       deployBridge,
-    } = await waffle.loadFixture(bridgeFixture))
+    } = await loadFixture(bridgeFixture))
     ;({
       movingFundsTimeoutResetDelay,
       movingFundsTimeout,
@@ -1475,7 +1476,7 @@ describe("Bridge - Moving funds", () => {
 
                                         it("should revert", async () => {
                                           await expect(tx).to.be.revertedWith(
-                                            "Wallet must be in MovingFunds state"
+                                            "Wallet state is invalid for proof"
                                           )
                                         })
                                       })
@@ -1582,7 +1583,7 @@ describe("Bridge - Moving funds", () => {
 
                         it("should revert", async () => {
                           await expect(tx).to.be.revertedWith(
-                            "Output must be P2PKH or P2WPKH"
+                            "Output must be P2PKH or P2WPKH or P2TR"
                           )
                         })
                       }
@@ -3297,7 +3298,7 @@ describe("Bridge - Moving funds", () => {
 
                     it("should revert", async () => {
                       await expect(tx).to.be.revertedWith(
-                        "Wallet must be in Live or MovingFunds state"
+                        "Wallet state is invalid for proof"
                       )
                     })
                   })
@@ -3306,7 +3307,7 @@ describe("Bridge - Moving funds", () => {
             )
           })
 
-          context("when single output is neither P2PKH nor P2WPKH", () => {
+          context("when single output is P2SH", () => {
             const data: MovedFundsSweepTestData = MovedFundsSweepP2SHOutput
 
             before(async () => {
@@ -3319,7 +3320,7 @@ describe("Bridge - Moving funds", () => {
 
             it("should revert", async () => {
               await expect(runMovedFundsSweepScenario(data)).to.be.revertedWith(
-                "Output must be P2PKH or P2WPKH"
+                "Output must be P2PKH or P2WPKH or P2TR"
               )
             })
           })

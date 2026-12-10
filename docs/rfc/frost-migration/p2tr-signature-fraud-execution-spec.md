@@ -257,6 +257,77 @@ compatibility for redemption safety checks, but they do not observe Taproot
 witnesses, reconstruct BIP-341 sighashes, submit signature-fraud challenges, or
 track defeat/timeout/slashing state for P2TR fraud.
 
+In addition to the per-cycle responsibilities above, the watchtower must
+durably guarantee the following invariants over the candidate-enqueue
+outbox, the challenge-series identity, and the provenance-alert journal
+for the lifetime of every record the watchtower accepts. These are
+state-machine invariants, not per-cycle checks: a configuration that
+satisfies them is a prerequisite for activation, and any change to the
+encoding of any of the fields below requires updating the Node, Rust,
+and Solidity vector gates before integration.
+
+- **Generation-bound candidate authorization.** For every candidate
+  the watchtower enqueues, the durable authorization must commit to the
+  exact outbox generation it is authorizing, not to the canonical
+  Bitcoin candidate forever. A finalized nonce disposition, a canonical
+  reappearance after cancellation, or a provenance restoration can each
+  require a new generation for the same canonical candidate, so the
+  authorization row must retain both the generation cause and the
+  immutable predecessor evidence (the prior nonce disposition, the prior
+  cancellation evidence, or the prior provenance-invalidation evidence)
+  that the new generation supersedes. A generation that loses its
+  predecessor evidence or shares a predecessor with another generation
+  is rejectable on the spot, regardless of how the predecessor was
+  reached, and the predecessor itself must be closed before its
+  successor can be authorized.
+- **Bounded challenge-series and evidence-generation limits.** Every
+  outbox record must be addressable by a series identity that
+  domain-separates the activation manifest, the COMPLETE_V2 evidence
+  protocol, the configured chain ID, the immutable domain chain ID, the
+  Bridge router address, the Bridge challenge key, the signing key, and
+  the funding-outpoint binding. The series identity is a single
+  function of those fields alone; it must not depend on the canonical
+  occurrence ID retained for provenance, and the same series identity
+  must hash and compare exactly the way the scheduler does so a
+  scheduler-side mismatch can never be papered over by a watchtower-side
+  recomputation. For any given series, the watchtower must produce at
+  most one outstanding head, and that head's expected successor must
+  carry an explicit generation, disposition, predecessor ID, and
+  evidence ID that the durable outbox row carries as well. The expected
+  generation must be capped at a fixed small bound (the durable schema
+  binds this to 32) and must reject any successor whose expected
+  generation exceeds that bound or whose disposition cannot be derived
+  from a closed predecessor. A non-head outbox row that lacks its
+  predecessor evidence, or any successor whose disposition is
+  unattributable, is fail-closed regardless of how the durable store was
+  populated.
+- **Provenance-alert retirement and signer-boundary resolution.** The
+  watchtower's activation-blocking critical-alert count is the union of
+  two independently admissible resolution paths. First, every
+  critical alert not classed as a provenance-reconciliation incident
+  is retired only by an explicit alert-resolution row keyed to that
+  alert ID. Second, every provenance-reconciliation critical alert is
+  retired only when the underlying provenance incident journal has
+  appended a matching resolution for every activation-blocking
+  incident on the same record. This means the alert table has no
+  independent admissible resolution path for provenance incidents:
+  the incident journal is the only path, and the journal is
+  append-only. A record whose incident journal is closed but whose
+  alert is not, or vice versa, blocks activation; the only way to
+  unblock is to close the journal entry and the alert together, in
+  that order. The same rule applies to signer-boundary resolution:
+  a signer-lane configuration that is quarantined by chain ID, lane
+  ID, signer identity, or expected sender must surface in the
+  activation revalidation as a quarantined-signer-lane count, and the
+  configuration cannot be promoted into the enabled set for the
+  activation manifest until that quarantine is resolved through the
+  dedicated signer-quarantine resolution path. Legacy deposit-binding
+  quarantine rows, nonce-release requests that have not reached a
+  terminal release, and outbox broadcast attempts that have neither
+  acknowledged nor been superseded must all be closed before the
+  watchtower's readiness gate is satisfied; a single open row in any
+  of those journals is enough to block.
+
 ## Watchtower Extraction And Idempotency Matrix
 
 The production watchtower slice is not complete until it has an implementation
@@ -829,7 +900,37 @@ fraud-run evidence, and owner approvals are recorded.
    - run funded regtest/testnet wallet creation, signing, honest-spend defeat,
      fraudulent challenge timeout/slashing, rollback, and recovery.
 7. Production approval:
-   - attach security/runtime/governance approvals and accepted residual risks.
+
+## Activation Runbook — Governance Wiring Order (2026-08-14 addendum)
+
+Per the 2026-08-14 multi-agent review, the canonical mirror
+(PR #971) does not gate `Wallets.requestNewWallet` /
+`Wallets.registerNewFrostWallet` on
+`p2trFraudRouter != address(0)`. A FROST wallet can therefore
+reach Live state and custody BTC with no P2TR fraud enforcement
+wired. To close this ordering gap as an activation-time
+requirement (the code-level fix is a follow-up; see the
+`p2trFraudRouter != address(0)` fail-closed guard tracked as a
+deployment-precondition until that fix lands):
+
+1. Governance deploys `Bridge.setP2TRFraudRouter` (a one-time
+   setter) to the configured `P2TRSignatureFraudRouter` address.
+2. Governance verifies `Bridge.p2trFraudRouter() != address(0)`
+   (or, pre-deployment of the router, leaves it unset and treats
+   the absence as the implicit activation gate per
+   `p2tr-signature-fraud-spend-type-closure.json`'s
+   `deployTimeGate` rule).
+3. Governance then calls `Bridge.setFrostWalletRegistry(registry)`
+   and `Bridge.setLifecycleRouter(router)` per the
+   scheme-preference RFC activation runbook.
+4. Only AFTER steps 1-3 are confirmed on-chain does governance
+   permit the first `requestNewWallet(Frost)` call.
+
+Until the code-level fail-closed guard ships, the activation
+ordering above is the only enforcement mechanism. Operators MUST
+add an integration test asserting this ordering is enforced
+either in code or in the runbook before any mainnet FROST wallet
+creation can be considered ready for activation.
 
 ## Activation Gate
 
@@ -839,7 +940,22 @@ true:
 - P2TR signature-fraud spec freeze is approved by maintainers and security
   reviewers.
 - Canonical vectors exist and pass across independent implementations.
-- Bridge verifier gas and DoS limits are reviewed and accepted.
+  **The Rust (or Go) FROST/ROAST implementation MUST derive its
+  test vectors from Bitcoin Core's BIP-341 reference test cases
+  (`test/functional/data/tx_invalid.json` + `test_runner.py`'s
+  BIP-341 reference cases) or from rust-bitcoin's test corpus, NOT
+  from the PR's seed JSON (`docs/test-vectors/p2tr-signature-fraud-v0.json`).
+  Per the 2026-08-14 multi-agent review, the SIGHASH_ALL and
+  flow-shaped cases in that seed JSON are partly self-authored via
+  a customFixtureGenerator rather than derived from Bitcoin Core
+  / rust-bitcoin, so passing conformance against it only proves
+  the implementations agree with each other, not with Bitcoin.
+  The Solidity implementation can then reference the
+  Bitcoin-Core-derived vectors as the canonical source. The
+  "three independent implementations" property becomes real only
+  when at least one of them uses an external Bitcoin reference
+  oracle; `p2tr-signature-fraud-full-sighash-v0.json` (bitcoinjs-lib +
+  `@noble/curves`) is the closest currently available substitute.**
 - Watchtower/operator payload extraction is implemented and rehearsed.
 - Fraud lifecycle tests pass for challenge, defeat, timeout, slashing, replay,
   and inactive-wallet rejection.

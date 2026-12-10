@@ -92,10 +92,10 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
       } else {
         const initializeTx = await frostWalletRegistry
           .connect(initializer)
-          .initializeV2(frostAllowlistAddress)
+          .updateAuthorizationSource(frostAllowlistAddress)
         await initializeTx.wait(1)
         console.log(
-          `initialized FrostWalletRegistry authorization source with FrostAllowlist ${frostAllowlistAddress}`
+          `set FrostWalletRegistry authorization source to FrostAllowlist ${frostAllowlistAddress}`
         )
       }
     }

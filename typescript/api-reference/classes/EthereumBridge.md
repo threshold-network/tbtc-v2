@@ -27,12 +27,16 @@ for reference.
 - [\_deployedAtBlockNumber](EthereumBridge.md#_deployedatblocknumber)
 - [\_instance](EthereumBridge.md#_instance)
 - [\_totalRetryAttempts](EthereumBridge.md#_totalretryattempts)
+- [activeWalletIdentityQuorum](EthereumBridge.md#activewalletidentityquorum)
+- [v2CompatibilityAvailable](EthereumBridge.md#v2compatibilityavailable)
 
 ### Methods
 
 - [activeWalletID](EthereumBridge.md#activewalletid)
+- [activeWalletIdentity](EthereumBridge.md#activewalletidentity)
 - [activeWalletPublicKey](EthereumBridge.md#activewalletpublickey)
 - [activeWalletPublicKeyHash](EthereumBridge.md#activewalletpublickeyhash)
+- [authenticateFinalizedBlock](EthereumBridge.md#authenticatefinalizedblock)
 - [bridgeV2CompatibilityContract](EthereumBridge.md#bridgev2compatibilitycontract)
 - [buildUtxoHash](EthereumBridge.md#buildutxohash)
 - [deposits](EthereumBridge.md#deposits)
@@ -40,6 +44,7 @@ for reference.
 - [getChainIdentifier](EthereumBridge.md#getchainidentifier)
 - [getDepositRevealedEvents](EthereumBridge.md#getdepositrevealedevents)
 - [getEvents](EthereumBridge.md#getevents)
+- [getFinalizedBlock](EthereumBridge.md#getfinalizedblock)
 - [getNewWalletRegisteredEvents](EthereumBridge.md#getnewwalletregisteredevents)
 - [getRedemptionRequestedEvents](EthereumBridge.md#getredemptionrequestedevents)
 - [getTaprootDepositRevealedEvents](EthereumBridge.md#gettaprootdepositrevealedevents)
@@ -49,6 +54,7 @@ for reference.
 - [parseWalletDetails](EthereumBridge.md#parsewalletdetails)
 - [pendingRedemptions](EthereumBridge.md#pendingredemptions)
 - [pendingRedemptionsByWalletPKH](EthereumBridge.md#pendingredemptionsbywalletpkh)
+- [readActiveWalletIdentityAt](EthereumBridge.md#readactivewalletidentityat)
 - [requestRedemption](EthereumBridge.md#requestredemption)
 - [resolveWalletPublicKey](EthereumBridge.md#resolvewalletpublickey)
 - [revealDeposit](EthereumBridge.md#revealdeposit)
@@ -68,6 +74,7 @@ for reference.
 - [compareEventsByChainOrder](EthereumBridge.md#compareeventsbychainorder)
 - [ensureBridgeV2CompatibilityFallback](EthereumBridge.md#ensurebridgev2compatibilityfallback)
 - [isMissingBridgeV2CompatibilityMethodError](EthereumBridge.md#ismissingbridgev2compatibilitymethoderror)
+- [normalizeTrustDomainID](EthereumBridge.md#normalizetrustdomainid)
 - [parseLegacyNewWalletRegisteredEvent](EthereumBridge.md#parselegacynewwalletregisteredevent)
 - [parseV2NewWalletRegisteredEvent](EthereumBridge.md#parsev2newwalletregisteredevent)
 - [walletRegistrationFilterArgs](EthereumBridge.md#walletregistrationfilterargs)
@@ -82,7 +89,7 @@ for reference.
 
 | Name | Type | Default value |
 | :------ | :------ | :------ |
-| `config` | [`EthereumContractConfig`](../interfaces/EthereumContractConfig.md) | `undefined` |
+| `config` | [`EthereumBridgeConfig`](../interfaces/EthereumBridgeConfig.md) | `undefined` |
 | `chainId` | [`Ethereum`](../enums/Chains.Ethereum.md) | `Chains.Ethereum.Local` |
 
 #### Returns
@@ -95,7 +102,7 @@ EthersContractHandle\&lt;BridgeTypechain\&gt;.constructor
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:205](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L205)
+[src/lib/ethereum/bridge.ts:256](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L256)
 
 ## Properties
 
@@ -147,6 +154,31 @@ EthersContractHandle.\_totalRetryAttempts
 
 [src/lib/ethereum/adapter.ts:84](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/adapter.ts#L84)
 
+___
+
+### activeWalletIdentityQuorum
+
+• `Private` `Optional` `Readonly` **activeWalletIdentityQuorum**: [`EthereumActiveWalletIdentityQuorum`](../interfaces/EthereumActiveWalletIdentityQuorum.md)
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:117](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L117)
+
+___
+
+### v2CompatibilityAvailable
+
+• `Private` `Optional` **v2CompatibilityAvailable**: `boolean`
+
+Memoized verdict of the first call to isMissingBridgeV2CompatibilityMethodError.
+Once the deployed Bridge bytecode is classified as a pre-upgrade contract
+(no V2 selectors), subsequent walletID/activeWalletID/walletPubKeyHashForWalletID
+calls skip the ABI retry and go straight to the legacy alias.
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:124](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L124)
+
 ## Methods
 
 ### activeWalletID
@@ -165,7 +197,27 @@ EthersContractHandle.\_totalRetryAttempts
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:808](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L808)
+[src/lib/ethereum/bridge.ts:1145](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1145)
+
+___
+
+### activeWalletIdentity
+
+▸ **activeWalletIdentity**(): `Promise`\<`undefined` \| [`ActiveWalletIdentity`](../interfaces/ActiveWalletIdentity.md)\>
+
+#### Returns
+
+`Promise`\<`undefined` \| [`ActiveWalletIdentity`](../interfaces/ActiveWalletIdentity.md)\>
+
+**`See`**
+
+#### Implementation of
+
+[Bridge](../interfaces/Bridge.md).[activeWalletIdentity](../interfaces/Bridge.md#activewalletidentity)
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:1021](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1021)
 
 ___
 
@@ -185,7 +237,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:792](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L792)
+[src/lib/ethereum/bridge.ts:1129](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1129)
 
 ___
 
@@ -205,13 +257,43 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:771](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L771)
+[src/lib/ethereum/bridge.ts:1108](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1108)
+
+___
+
+### authenticateFinalizedBlock
+
+▸ **authenticateFinalizedBlock**(`provider`, `finalizedBlock`, `label`): `Promise`\<`void`\>
+
+#### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `provider` | `Provider` |
+| `finalizedBlock` | `Object` |
+| `finalizedBlock.hash` | `string` |
+| `finalizedBlock.number` | `number` |
+| `label` | `string` |
+
+#### Returns
+
+`Promise`\<`void`\>
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:905](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L905)
 
 ___
 
 ### bridgeV2CompatibilityContract
 
-▸ **bridgeV2CompatibilityContract**(): `Contract`
+▸ **bridgeV2CompatibilityContract**(`provider?`): `Contract`
+
+#### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `provider?` | `Provider` |
 
 #### Returns
 
@@ -219,7 +301,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:240](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L240)
+[src/lib/ethereum/bridge.ts:335](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L335)
 
 ___
 
@@ -248,7 +330,7 @@ Builds the UTXO hash based on the UTXO components. UTXO hash is computed as
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1257](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1257)
+[src/lib/ethereum/bridge.ts:1580](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1580)
 
 ___
 
@@ -275,7 +357,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:679](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L679)
+[src/lib/ethereum/bridge.ts:776](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L776)
 
 ___
 
@@ -317,7 +399,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:232](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L232)
+[src/lib/ethereum/bridge.ts:327](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L327)
 
 ___
 
@@ -344,7 +426,7 @@ Bridge.getDepositRevealedEvents
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:252](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L252)
+[src/lib/ethereum/bridge.ts:349](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L349)
 
 ___
 
@@ -382,6 +464,27 @@ EthersContractHandle.getEvents
 
 ___
 
+### getFinalizedBlock
+
+▸ **getFinalizedBlock**(`provider`, `label`): `Promise`\<\{ `hash`: `string` ; `number`: `number`  }\>
+
+#### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `provider` | `Provider` |
+| `label` | `string` |
+
+#### Returns
+
+`Promise`\<\{ `hash`: `string` ; `number`: `number`  }\>
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:864](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L864)
+
+___
+
 ### getNewWalletRegisteredEvents
 
 ▸ **getNewWalletRegisteredEvents**(`options?`, `...filterArgs`): `Promise`\<[`NewWalletRegisteredEvent`](../README.md#newwalletregisteredevent)[]\>
@@ -405,7 +508,7 @@ Bridge.getNewWalletRegisteredEvents
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:899](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L899)
+[src/lib/ethereum/bridge.ts:1193](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1193)
 
 ___
 
@@ -432,7 +535,7 @@ Bridge.getRedemptionRequestedEvents
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1274](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1274)
+[src/lib/ethereum/bridge.ts:1597](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1597)
 
 ___
 
@@ -459,7 +562,7 @@ Bridge.getTaprootDepositRevealedEvents
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:289](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L289)
+[src/lib/ethereum/bridge.ts:386](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L386)
 
 ___
 
@@ -479,7 +582,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:873](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L873)
+[src/lib/ethereum/bridge.ts:1167](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1167)
 
 ___
 
@@ -503,7 +606,7 @@ Parsed deposit request.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:748](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L748)
+[src/lib/ethereum/bridge.ts:845](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L845)
 
 ___
 
@@ -528,7 +631,7 @@ Parsed redemption request.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:435](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L435)
+[src/lib/ethereum/bridge.ts:532](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L532)
 
 ___
 
@@ -554,7 +657,7 @@ Parsed wallet data.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1221](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1221)
+[src/lib/ethereum/bridge.ts:1544](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1544)
 
 ___
 
@@ -581,7 +684,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:338](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L338)
+[src/lib/ethereum/bridge.ts:435](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L435)
 
 ___
 
@@ -608,7 +711,29 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:354](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L354)
+[src/lib/ethereum/bridge.ts:451](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L451)
+
+___
+
+### readActiveWalletIdentityAt
+
+▸ **readActiveWalletIdentityAt**(`provider`, `blockNumber`, `label`): `Promise`\<`undefined` \| [`ActiveWalletIdentity`](../interfaces/ActiveWalletIdentity.md)\>
+
+#### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `provider` | `Provider` |
+| `blockNumber` | `number` |
+| `label` | `string` |
+
+#### Returns
+
+`Promise`\<`undefined` \| [`ActiveWalletIdentity`](../interfaces/ActiveWalletIdentity.md)\>
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:924](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L924)
 
 ___
 
@@ -637,7 +762,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:580](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L580)
+[src/lib/ethereum/bridge.ts:677](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L677)
 
 ___
 
@@ -668,7 +793,7 @@ The compressed wallet public key, or undefined when unavailable.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1188](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1188)
+[src/lib/ethereum/bridge.ts:1511](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1511)
 
 ___
 
@@ -697,7 +822,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:453](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L453)
+[src/lib/ethereum/bridge.ts:550](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L550)
 
 ___
 
@@ -726,7 +851,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:514](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L514)
+[src/lib/ethereum/bridge.ts:611](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L611)
 
 ___
 
@@ -755,7 +880,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:626](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L626)
+[src/lib/ethereum/bridge.ts:723](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L723)
 
 ___
 
@@ -782,7 +907,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:702](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L702)
+[src/lib/ethereum/bridge.ts:799](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L799)
 
 ___
 
@@ -796,7 +921,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:236](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L236)
+[src/lib/ethereum/bridge.ts:331](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L331)
 
 ___
 
@@ -823,7 +948,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:377](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L377)
+[src/lib/ethereum/bridge.ts:474](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L474)
 
 ___
 
@@ -843,7 +968,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:566](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L566)
+[src/lib/ethereum/bridge.ts:663](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L663)
 
 ___
 
@@ -869,7 +994,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1052](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1052)
+[src/lib/ethereum/bridge.ts:1346](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1346)
 
 ___
 
@@ -895,7 +1020,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1100](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1100)
+[src/lib/ethereum/bridge.ts:1404](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1404)
 
 ___
 
@@ -915,7 +1040,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:975](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L975)
+[src/lib/ethereum/bridge.ts:1269](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1269)
 
 ___
 
@@ -941,7 +1066,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:992](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L992)
+[src/lib/ethereum/bridge.ts:1286](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1286)
 
 ___
 
@@ -967,7 +1092,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:1010](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1010)
+[src/lib/ethereum/bridge.ts:1304](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L1304)
 
 ___
 
@@ -992,7 +1117,7 @@ Deposit key.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:729](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L729)
+[src/lib/ethereum/bridge.ts:826](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L826)
 
 ___
 
@@ -1017,7 +1142,7 @@ The redemption key.
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:405](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L405)
+[src/lib/ethereum/bridge.ts:502](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L502)
 
 ___
 
@@ -1038,7 +1163,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:165](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L165)
+[src/lib/ethereum/bridge.ts:216](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L216)
 
 ___
 
@@ -1059,7 +1184,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:83](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L83)
+[src/lib/ethereum/bridge.ts:134](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L134)
 
 ___
 
@@ -1079,7 +1204,28 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:97](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L97)
+[src/lib/ethereum/bridge.ts:148](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L148)
+
+___
+
+### normalizeTrustDomainID
+
+▸ **normalizeTrustDomainID**(`value`, `label`): `string`
+
+#### Parameters
+
+| Name | Type |
+| :------ | :------ |
+| `value` | `string` |
+| `label` | `string` |
+
+#### Returns
+
+`string`
+
+#### Defined in
+
+[src/lib/ethereum/bridge.ts:126](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L126)
 
 ___
 
@@ -1099,7 +1245,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:176](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L176)
+[src/lib/ethereum/bridge.ts:227](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L227)
 
 ___
 
@@ -1119,7 +1265,7 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:192](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L192)
+[src/lib/ethereum/bridge.ts:243](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L243)
 
 ___
 
@@ -1145,4 +1291,4 @@ ___
 
 #### Defined in
 
-[src/lib/ethereum/bridge.ts:128](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L128)
+[src/lib/ethereum/bridge.ts:179](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/ethereum/bridge.ts#L179)

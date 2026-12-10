@@ -37,7 +37,6 @@ library BridgeState {
         Ecdsa,
         Frost
     }
-
     struct Storage {
         // Address of the Bank the Bridge belongs to.
         Bank bank;
@@ -335,9 +334,10 @@ library BridgeState {
         // governance wiring; changing it afterwards requires a dedicated
         // upgrade path of the Bridge implementation.
         address rebateStaking;
-        // Upgrade note: the FROST extraction state and Taproot deposit
-        // commitment mapping below consume nine reserved slots, reducing
-        // `__gap` from 48 to 39 for storage-layout compatibility.
+        // Upgrade note: the FROST extraction, Taproot commitment/coverage, and
+        // ECDSA fraud-router cutover fields below consume twenty-four slots
+        // from the original 48-slot reserve, reducing `__gap` to 24 while
+        // preserving the struct's 78-slot physical footprint.
         // Maps canonical wallet identifier to the wallet public key hash used
         // by legacy Bridge paths. For legacy ECDSA wallets, canonical wallet
         // ID is a left-padded 20-byte wallet public key hash. New wallet
@@ -462,6 +462,22 @@ library BridgeState {
         // (slashing off); permissionless fraud-proof wallet termination is
         // unaffected. Packs at slot 37 offset 18 (one byte after `ecdsaRetired`);
         // total slot 37 usage: 19 bytes of 32. No __gap change.
+        //
+        // ECDSA economic-effect note: when `false`, ECDSA watchtower
+        // notifier rewards are gated off even though the timeout paths still
+        // execute. The default is defensible only because ECDSA operators
+        // currently hold no T stake under the TIP-092 / TIP-100 transition
+        // state of the production ECDSA registry (i.e. `seize` is a
+        // no-op). If that premise breaks, `slashingActive` must be flipped
+        // to `true` in the same upgrade that reintroduces slashable T
+        // collateral, or this flag becomes a silent enforcement regression.
+        //
+        // Grace window / monitor: governance / off-chain ops must alert
+        // if `slashingActive == false` for longer than the defined
+        // post-upgrade grace window; `slashingActive` flipping back to
+        // `true` is itself a governance action that must be paired with
+        // reintroducing slashable T collateral, never with relying on a
+        // stale "no T is staked" assertion.
         bool slashingActive;
         // Binds each revealed Taproot-native deposit outpoint to its registered
         // wallet ID and deposit-specific output key. The value is
@@ -470,6 +486,49 @@ library BridgeState {
         // backfilled automatically; without a commitment, fraud verification
         // falls back to the registered wallet's base x-only key.
         mapping(uint256 => bytes32) taprootDepositOutputKeyCommitments;
+        // Governance-approved runtime bytecode hash of the authoritative ECDSA
+        // fraud router. This is checked against EXTCODEHASH on fresh wiring,
+        // drain entry, and replacement; router-provided handshake getters are
+        // supplemental compatibility checks, never the trust anchor.
+        bytes32 ecdsaFraudRouterCodeHash;
+        // Legacy EcdsaFraudRouter contracts are plain, stateful, and cannot be
+        // upgraded in place. A non-zero value pins the currently authoritative
+        // router throughout a governance-controlled drain. While set, graceful
+        // ECDSA wallet closure fails closed until an atomic zero-open-challenge
+        // replacement clears it.
+        address ecdsaFraudRouterInDrain;
+        // Retired routers may resolve historical state but cannot read current
+        // fraud parameters to admit new escrow after cutover.
+        mapping(address => bool) retiredEcdsaFraudRouters;
+        // Exact output key of each revealed Taproot-native deposit. FROST
+        // custody cannot activate without COMPLETE_V2, so all FROST deposits
+        // are revealed after this field exists and require no unsafe backfill.
+        // The fraud router uses this value together with the commitment above
+        // to bind a tweaked BIP-340 signing key to its registered wallet.
+        mapping(uint256 => bytes32) taprootDepositOutputKeys;
+        // One-shot positional Merkle inventory covering every historical
+        // Taproot deposit commitment that predates exact output-key storage.
+        // The packed counters make activation observable without enumerating
+        // the deposit mapping; COMPLETE_V2 remains disabled until all leaves
+        // have been migrated.
+        bool taprootOutputKeyCoverageInitialized;
+        uint64 taprootOutputKeyCoverageInventoryCount;
+        uint64 taprootOutputKeyCoverageMigratedCount;
+        bytes32 taprootOutputKeyCoverageInventoryRoot;
+        mapping(uint64 => bool) taprootOutputKeyCoverageLeafMigrated;
+        // Independent, signed authorization for the exact coverage inventory.
+        // The authorized router is enforced again at final activation; the
+        // digest binds the chain, Bridge, implementation/router/registry
+        // codehashes, inventory, and authenticated history watermark.
+        address taprootOutputKeyCoverageAuthorizedRouter;
+        bytes32 taprootOutputKeyCoverageAuthorizationDigest;
+        uint64 taprootOutputKeyCoverageHistoryStartBlock;
+        uint64 taprootOutputKeyCoverageSnapshotBlock;
+        bytes32 taprootOutputKeyCoverageSnapshotBlockHash;
+        bytes32 taprootOutputKeyCoverageSourceCheckpointCommitment;
+        bytes32 taprootOutputKeyCoverageSourceCheckpoint1;
+        bytes32 taprootOutputKeyCoverageSourceCheckpoint2;
+        bytes32 taprootOutputKeyCoverageLinkedLibrariesCommitment;
         // Reserved storage space in case we need to add more variables.
         // The convention from OpenZeppelin suggests the storage space should
         // add up to 50 slots. Here we want to have more slots as there are
@@ -477,7 +536,7 @@ library BridgeState {
         // the struct in the upcoming versions we need to reduce the array size.
         // See https://docs.openzeppelin.com/contracts/4.x/upgradeable#storage_gaps
         // slither-disable-next-line unused-state
-        uint256[39] __gap;
+        uint256[24] __gap;
     }
 
     event DepositParametersUpdated(
@@ -1102,6 +1161,13 @@ library BridgeState {
     ///      Bridge implementation upgrade. Requirements:
     ///      - FROST wallet registry address must not be already set,
     ///      - FROST wallet registry address must not be 0x0.
+    /// @dev Intentionally irreversible: a mis-set registry would
+    ///      permanently block termination, redemption-timeout, and
+    ///      moving-funds-timeout handling for every FROST wallet.
+    ///      Governance is expected to dry-run the exact calldata
+    ///      against the target address in a multi-sig-witnessed
+    ///      ceremony immediately before submission. Reviewed
+    ///      tradeoff — no correction window is provided.
     function setFrostWalletRegistry(
         Storage storage self,
         address _frostWalletRegistry
@@ -1124,6 +1190,13 @@ library BridgeState {
     ///      Requirements:
     ///      - ECDSA fraud router address must not be already set,
     ///      - ECDSA fraud router address must not be 0x0.
+    /// @dev Intentionally irreversible: a mis-set router would
+    ///      permanently block submission, defeat, and timeout
+    ///      handling for every ECDSA fraud challenge. Governance
+    ///      is expected to dry-run the exact calldata against the
+    ///      target address in a multi-sig-witnessed ceremony
+    ///      immediately before submission. Reviewed tradeoff —
+    ///      no correction window is provided.
     function setEcdsaFraudRouter(
         Storage storage self,
         address _ecdsaFraudRouter
@@ -1145,6 +1218,13 @@ library BridgeState {
     ///      Requirements:
     ///      - P2TR fraud router address must not be already set,
     ///      - P2TR fraud router address must not be 0x0.
+    /// @dev Intentionally irreversible: a mis-set router would
+    ///      permanently block submission, defeat, and timeout
+    ///      handling for every P2TR fraud challenge. Governance
+    ///      is expected to dry-run the exact calldata against the
+    ///      target address in a multi-sig-witnessed ceremony
+    ///      immediately before submission. Reviewed tradeoff —
+    ///      no correction window is provided.
     function setP2TRFraudRouter(Storage storage self, address _p2trFraudRouter)
         internal
     {
@@ -1166,6 +1246,13 @@ library BridgeState {
     ///      Bridge implementation upgrade. Requirements:
     ///      - Lifecycle router address must not be already set,
     ///      - Lifecycle router address must not be 0x0.
+    /// @dev Intentionally irreversible: a mis-set router would
+    ///      permanently block every FROST-scheme lifecycle
+    ///      transition (close, terminate, moveFunds, etc.).
+    ///      Governance is expected to dry-run the exact calldata
+    ///      against the target address in a multi-sig-witnessed
+    ///      ceremony immediately before submission. Reviewed
+    ///      tradeoff — no correction window is provided.
     function setLifecycleRouter(Storage storage self, address _lifecycleRouter)
         internal
     {
@@ -1196,10 +1283,13 @@ library BridgeState {
     // EIP-170) rather than routed through a library function
     // here, to shave the bytes of indirection that would
     // otherwise push the Bridge implementation past the 24 KiB
-    // EIP-170 deploy limit. The bytecode budget for the setter
-    // comes from D-2's removal of the
-    // `__ecdsaWalletCreatedCallback` external function (~107
-    // bytes reclaim).
+    // EIP-170 deploy limit. The reclaimed bytecode budget comes
+    // from D-2.2's combined edits across the FROST migration
+    // (notably the sidecar split for fraud routers and the
+    // withdrawal of `setNewWalletScheme`); see
+    // `d2-2-followups-plan.md` for the historical account.
+    // NOTE: `__ecdsaWalletCreatedCallback` is still declared on
+    // Bridge.sol and is intentionally retained, not reclaimed.
 
     /// @notice Sets the rebate staking address.
     /// @param _rebateStaking Address of the rebate staking contract.
