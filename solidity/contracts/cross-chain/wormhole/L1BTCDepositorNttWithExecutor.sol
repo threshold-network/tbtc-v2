@@ -101,9 +101,18 @@ interface INttManagerWithExecutor {
 /// - Configures gas limits for destination chain execution
 /// - Handles executor payments and gas refunds
 /// - Provides refund mechanisms for unused gas
+/// @dev The deployed proxy retains three retired fields for storage compatibility.
 // slither-disable-next-line reentrancy-vulnerabilities-3
-contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
+contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor { // solhint-disable-line max-states-count
     using SafeERC20Upgradeable for IERC20Upgradeable;
+
+    enum ParameterStatus {
+        Unset,
+        Expired,
+        DestinationChanged,
+        FeeChanged,
+        Ready
+    }
 
     /// @notice Executor parameter set with metadata for nonce-based storage
     struct ExecutorParameterSet {
@@ -137,11 +146,13 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
 
     /// @dev Retains the storage slot used by the previous `supportedChains`
     ///      mapping for compatibility with ERC1967 proxy upgrades.
+    /// @custom:oz-renamed-from supportedChains
     // slither-disable-next-line unused-state
     mapping(uint16 => bool) private __deprecatedSupportedChains;
 
     /// @notice Wormhole chain ID of the configured destination chain.
     /// @dev Stored in the slot previously used by `defaultSupportedChain`.
+    /// @custom:oz-renamed-from defaultSupportedChain
     uint16 public destinationChainId;
 
     /// @notice Default gas limit for destination chain execution
@@ -150,6 +161,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
 
     /// @notice Default TBTC platform fee in executor dbps units
     /// @dev Default is 0 (no fee). 100 = 0.1% (100/100000)
+    /// @custom:oz-renamed-from defaultPlatformFeeBps
     uint16 public defaultPlatformFeeDbps;
 
     /// @notice Default platform fee recipient address
@@ -177,11 +189,13 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
 
     /// @dev Deprecated storage slot previously used by `defaultExecutorFeeBps`.
     ///      FeeArgs is now reserved for platform fees.
+    /// @custom:oz-renamed-from defaultExecutorFeeBps
     // slither-disable-next-line unused-state
     uint16 private __deprecatedDefaultExecutorFeeBps;
 
     /// @dev Deprecated storage slot previously used by `defaultExecutorFeeRecipient`.
     ///      FeeArgs is now reserved for platform fees.
+    /// @custom:oz-renamed-from defaultExecutorFeeRecipient
     // slither-disable-next-line unused-state
     address private __deprecatedDefaultExecutorFeeRecipient;
 
@@ -220,11 +234,8 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
     ///      the cost of one extra SSTORE per deposit on this contract only.
     mapping(uint256 => bool) public fixedDestinationDeposits;
 
-    /// @notice One-shot lock preventing further corrections to the fixed
-    ///         destination chain once the first deposit has been
-    ///         initialized.
-    /// @dev Set by `_lockDestinationChain` inside `_afterDepositInitialized`.
-    bool private destinationChainLocked;
+    /// @notice Whether the owner has confirmed the route for permissionless deposits.
+    bool public destinationChainLocked;
 
     /// @dev Part of the latest finalization's payment that the shim refunds
     ///      to the finalizer because the NTT delivery price fell after
@@ -633,15 +644,11 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
     ///      enforces -- not a fresh re-quote that could drift from it. If the
     ///      NTT delivery price falls before finalization, the shim refunds
     ///      the difference to the finalizer, and the reimbursement pool does
-    ///      not reimburse it.
+    ///      not reimburse it. If the stage expires or the owner changes the
+    ///      destination or platform fee terms, call `setExecutorParameters`
+    ///      again with the current terms before quoting or finalizing.
     function quoteFinalizeDeposit() external view returns (uint256 cost) {
-        require(userNonceCounter[msg.sender] > 0, "Executor parameters not set");
-
-        bytes32 latestNonce = _generateNonce(msg.sender, userNonceCounter[msg.sender] - 1);
-        ExecutorParameterSet storage params = parametersByNonce[latestNonce];
-        require(params.exists, "Executor parameters not set");
-
-        return params.cachedRequiredPayment;
+        return parametersByNonce[_latestUsableNonce()].cachedRequiredPayment;
     }
 
     /// @notice Checks if the current user has executor parameters set
@@ -659,7 +666,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         nonce = _generateNonce(msg.sender, userNonceCounter[msg.sender] - 1);
         ExecutorParameterSet storage params = parametersByNonce[nonce];
 
-        return (params.exists, nonce);
+        return (_parameterStatus(params) == ParameterStatus.Ready, nonce);
     }
 
     /// @notice Gets the stored executor value for the latest parameters
@@ -701,12 +708,11 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             return (false, bytes32(0), 0);
         }
 
-        // Check if parameters have expired
-        // solhint-disable-next-line not-rely-on-time
-        bool expired = block.timestamp >
-            params.timestamp + parameterExpirationTime;
-
-        return (!expired, nonce, params.timestamp);
+        return (
+            _parameterStatus(params) == ParameterStatus.Ready,
+            nonce,
+            params.timestamp
+        );
     }
 
     /// @notice Checks if a user can start a new workflow (no active workflow exists)
@@ -722,16 +728,7 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         bytes32 latestNonce = _generateNonce(user, userNonceCounter[user] - 1);
         ExecutorParameterSet storage params = parametersByNonce[latestNonce];
 
-        if (!params.exists) {
-            return true;
-        }
-
-        // Check if parameters have expired
-        // solhint-disable-next-line not-rely-on-time
-        bool expired = block.timestamp >
-            params.timestamp + parameterExpirationTime;
-
-        return expired;
+        return _parameterStatus(params) != ParameterStatus.Ready;
     }
 
     /// @notice Gets comprehensive workflow information for a user (UI helper)
@@ -764,18 +761,12 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         }
 
         timestamp = params.timestamp;
-        uint256 expirationTime = timestamp + parameterExpirationTime;
-
-        // Check if parameters have expired
-        // solhint-disable-next-line not-rely-on-time
-        bool expired = block.timestamp > expirationTime;
-
-        if (expired) {
+        if (_parameterStatus(params) != ParameterStatus.Ready) {
             return (false, nonce, timestamp, 0);
         }
 
         // solhint-disable-next-line not-rely-on-time
-        timeRemaining = expirationTime - block.timestamp;
+        timeRemaining = timestamp + parameterExpirationTime - block.timestamp;
         return (true, nonce, timestamp, timeRemaining);
     }
 
@@ -787,29 +778,11 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         uint256 amount,
         bytes32 destinationChainDepositOwner
     ) internal override {
-        require(
-            userNonceCounter[msg.sender] > 0,
-            "Executor parameters not set"
-        );
-
-        // Calculate the latest nonce for this user
-        bytes32 latestNonce = _generateNonce(
-            msg.sender,
-            userNonceCounter[msg.sender] - 1 // Most recent sequence
-        );
-
-        ExecutorParameterSet storage params = parametersByNonce[latestNonce];
-        require(params.exists, "Executor parameters not set");
-
-        // Optional: Add expiration check
-        require(
-            block.timestamp <= params.timestamp + parameterExpirationTime, // solhint-disable-line not-rely-on-time
-            "Executor parameters expired"
-        );
+        bytes32 latestNonce = _latestUsableNonce();
 
         // Cache the parameters we need before clearing storage so the
         // post-clear external call still sees the staged values.
-        ExecutorParameterSet memory cachedParams = params;
+        ExecutorParameterSet memory cachedParams = parametersByNonce[latestNonce];
 
         // Clear parameters BEFORE the external call so a reentrant call
         // path (e.g. via the ETH refund inside `_transferTbtcWithExecutor`)
@@ -886,18 +859,6 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
             msg.value == requiredCost,
             "Payment for Wormhole NTT has incorrect value"
         );
-        // Once checked equal to the current destination, the cached chain
-        // stands in for it below; one more local would not fit the stack.
-        require(
-            _destinationChain() == cachedDestinationChain,
-            "Executor parameters bound to a different destination chain"
-        );
-        require(
-            feeArgs.dbps == defaultPlatformFeeDbps &&
-                feeArgs.payee == defaultPlatformFeeRecipient,
-            "Fee no longer matches current default"
-        );
-
         // Approve the NttManagerWithExecutor to spend tBTC
         tbtcToken.safeIncreaseAllowance( // slither-disable-line reentrancy-vulnerabilities-3
             address(nttManagerWithExecutor),
@@ -1026,5 +987,53 @@ contract L1BTCDepositorNttWithExecutor is AbstractFixedDestinationNttDepositor {
         uint256 sequence
     ) internal pure returns (bytes32 nonce) {
         return keccak256(abi.encodePacked(user, sequence));
+    }
+
+    function _parameterStatus(ExecutorParameterSet storage params)
+        private
+        view
+        returns (ParameterStatus)
+    {
+        if (!params.exists) {
+            return ParameterStatus.Unset;
+        }
+        // solhint-disable-next-line not-rely-on-time
+        if (block.timestamp > params.timestamp + parameterExpirationTime) {
+            return ParameterStatus.Expired;
+        }
+        if (
+            params.cachedDestinationChain == 0 ||
+            params.cachedDestinationChain != destinationChainId
+        ) {
+            return ParameterStatus.DestinationChanged;
+        }
+        if (
+            params.feeArgs.dbps != defaultPlatformFeeDbps ||
+            params.feeArgs.payee != defaultPlatformFeeRecipient
+        ) {
+            return ParameterStatus.FeeChanged;
+        }
+        return ParameterStatus.Ready;
+    }
+
+    /// @dev Quoting and finalization accept the same staged terms.
+    function _latestUsableNonce() private view returns (bytes32 nonce) {
+        uint256 counter = userNonceCounter[msg.sender];
+        require(counter > 0, "Executor parameters not set");
+        nonce = _generateNonce(msg.sender, counter - 1);
+        ParameterStatus status = _parameterStatus(parametersByNonce[nonce]);
+        require(status != ParameterStatus.Unset, "Executor parameters not set");
+        require(
+            status != ParameterStatus.Expired,
+            "Executor parameters expired"
+        );
+        require(
+            status != ParameterStatus.DestinationChanged,
+            "Executor parameters bound to a different destination chain"
+        );
+        require(
+            status != ParameterStatus.FeeChanged,
+            "Fee no longer matches current default"
+        );
     }
 }

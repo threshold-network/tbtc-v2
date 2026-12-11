@@ -192,9 +192,11 @@ const recipient = normalizeNttRecipient(
 )
 ```
 
-NTT direct depositors use a fixed destination chain per deployed contract. Do not pack a chain ID into the deposit recipient; the recipient remains the full bytes32 deposit extra data. Pass the Wormhole chain ID of the depositor's destination chain, and normalize the recipient before funding the Bitcoin deposit: the funding script commits to the extra data, and the depositor rejects a recipient only when the deposit is initialized. The helper checks the recipient's encoding for the destination chain; the depositor also rejects a zero recipient on every destination, so check that the recipient is not zero as well.
+Before funding the Bitcoin output, read `destinationChainId()` and `destinationChainLocked()` from the L1 depositor. Verify that the Wormhole chain ID matches the intended destination and that the route is confirmed. Pass that chain ID and the recipient to `normalizeNttRecipient`. The Bitcoin script commits to the resulting 32-byte recipient. The chain ID is stored in the depositor configuration.
 
-For more details, see the [NTT Utilities documentation](./src/lib/utils/README.md).
+The helper checks the recipient's encoding for the destination. Verify that the recipient is nonzero and controlled by the intended owner. For Solana, use the recipient's original 32-byte public key. Sui is transitioning to exit-only operation with a zero mint limit.
+
+For older deposits with a packed chain ID and recipient, the SDK continues to export the legacy helpers. See the [NTT Utilities migration guide](./src/lib/utils/README.md#legacy-packed-receipts).
 
 ## Documentation
 

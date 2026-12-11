@@ -157,11 +157,9 @@ contract MockNttManager {
     ///      revert with `LengthMismatch(0, 1)`.
     /// @return shouldSkipRelayerSend Whether the Wormhole transceiver's
     ///         instruction turns its relaying off.
-    function _parseTransceiverInstructions(bytes memory encoded)
-        internal
-        pure
-        returns (bool shouldSkipRelayerSend)
-    {
+    function _parseTransceiverInstructions(
+        bytes memory encoded
+    ) internal pure returns (bool shouldSkipRelayerSend) {
         uint256 instructionCount = _byteAt(encoded, 0);
         uint256 offset = 1;
         uint256 lastIndex = 0;
@@ -222,11 +220,10 @@ contract MockNttManager {
         return value == 1;
     }
 
-    function _byteAt(bytes memory encoded, uint256 offset)
-        internal
-        pure
-        returns (uint256)
-    {
+    function _byteAt(
+        bytes memory encoded,
+        uint256 offset
+    ) internal pure returns (uint256) {
         return offset < encoded.length ? uint8(encoded[offset]) : 0;
     }
 

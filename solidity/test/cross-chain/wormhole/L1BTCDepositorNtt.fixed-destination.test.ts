@@ -1,6 +1,5 @@
 import { ethers, helpers } from "hardhat"
 import { expect } from "chai"
-import { BigNumber } from "ethers"
 import type {
   L1BTCDepositorNtt,
   MockNttManager,
@@ -16,9 +15,9 @@ const WORMHOLE_CHAIN_DESTINATION = 32
 const UPDATED_WORMHOLE_CHAIN_DESTINATION = 40
 const SOLANA_WORMHOLE_CHAIN_ID = 1
 const SUI_WORMHOLE_CHAIN_ID = 21
-const TBTC_SATOSHI_MULTIPLIER = BigNumber.from(10).pow(10)
+const TBTC_SATOSHI_MULTIPLIER = 10n ** 10n
 // EVM destinations take a 20-byte address left-padded to 32 bytes.
-const destinationChainDepositOwner = ethers.utils.hexZeroPad(
+const destinationChainDepositOwner = ethers.zeroPadValue(
   "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
   32
 )
@@ -45,7 +44,7 @@ const wrongChainLegacyDestinationChainDepositOwner = `0x0021${"00".repeat(
 const LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT = 208
 // Fee the Wormhole transceiver quotes for a standard or special relayer
 // delivery on a route that enables one.
-const RELAYER_FEE = ethers.utils.parseEther("0.05")
+const RELAYER_FEE = ethers.parseEther("0.05")
 
 const loadFixture = (vault: string) => ({
   fundingTx: {
@@ -97,14 +96,14 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       "contracts/test/MockTBTCVault.sol:MockTBTCVault"
     )
     tbtcVault = (await MockTBTCVault.deploy()) as MockTBTCVault
-    await tbtcVault.setTbtcToken(tbtcToken.address)
+    await tbtcVault.setTbtcToken(tbtcToken.target)
     await tbtcVault.setOptimisticMintingFeeDivisor(0)
-    await tbtcVault.setBridge(bridge.address)
+    await tbtcVault.setBridge(bridge.target)
 
     const MockNttManager = await ethers.getContractFactory("MockNttManager")
     nttManager = (await MockNttManager.deploy()) as MockNttManager
 
-    fixture = loadFixture(tbtcVault.address)
+    fixture = loadFixture(await tbtcVault.getAddress())
 
     const TestL1BTCDepositorNtt = await ethers.getContractFactory(
       "TestL1BTCDepositorNtt"
@@ -112,24 +111,23 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     const implementation = await TestL1BTCDepositorNtt.deploy()
 
     const ProxyFactory = await ethers.getContractFactory("ERC1967Proxy")
-    const L1BTCDepositorNtt = await ethers.getContractFactory(
-      "L1BTCDepositorNtt"
-    )
+    const L1BTCDepositorNtt =
+      await ethers.getContractFactory("L1BTCDepositorNtt")
     deployDepositorProxy = async (bridgeAddress, destinationChain) => {
       const initData = implementation.interface.encodeFunctionData(
         "initialize",
-        [bridgeAddress, tbtcVault.address, nttManager.address, destinationChain]
+        [bridgeAddress, tbtcVault.target, nttManager.target, destinationChain]
       )
-      const proxy = await ProxyFactory.deploy(implementation.address, initData)
-      return L1BTCDepositorNtt.attach(proxy.address) as L1BTCDepositorNtt
+      const proxy = await ProxyFactory.deploy(implementation.target, initData)
+      return L1BTCDepositorNtt.attach(proxy.target) as L1BTCDepositorNtt
     }
 
     l1BtcDepositorNtt = await deployDepositorProxy(
-      bridge.address,
+      await bridge.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
     l1BtcDepositorNttHarness = TestL1BTCDepositorNtt.attach(
-      l1BtcDepositorNtt.address
+      l1BtcDepositorNtt.target
     ) as TestL1BTCDepositorNtt
   })
 
@@ -149,15 +147,15 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     expect(await l1BtcDepositorNtt.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
     )
-    expect(await l1BtcDepositorNtt.nttManager()).to.equal(nttManager.address)
+    expect(await l1BtcDepositorNtt.nttManager()).to.equal(nttManager.target)
   })
 
   it("quotes the configured destination chain with encoded instructions", async () => {
     // The mock, like the deployed NttManager, rejects empty instructions.
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
-    const expectedQuote = (await nttManager.MOCK_DELIVERY_PRICE()).add(
-      await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)
-    )
+    const expectedQuote =
+      (await nttManager.MOCK_DELIVERY_PRICE()) +
+      (await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION))
 
     expect(quote).to.equal(expectedQuote)
   })
@@ -184,11 +182,58 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       l1BtcDepositorNtt.initializeV2DestinationChain(
         UPDATED_WORMHOLE_CHAIN_DESTINATION
       )
-    ).to.be.revertedWith("Deposits already initialized")
+    ).to.be.revertedWith("Destination chain confirmed")
 
     expect(await l1BtcDepositorNtt.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
     )
+  })
+
+  it("keeps the correction window open until the owner confirms the destination", async () => {
+    const [, relayer] = await ethers.getSigners()
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    const reveal = () =>
+      l1BtcDepositorNtt
+        .connect(relayer)
+        .initializeDeposit(
+          fixture.fundingTx,
+          fixture.reveal,
+          destinationChainDepositOwner
+        )
+
+    await expect(reveal()).to.be.revertedWith("Destination unconfirmed")
+    expect(await bridge.wasInitializeDepositCalled()).to.be.false
+    await expect(
+      l1BtcDepositorNtt
+        .connect(relayer)
+        .confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Ownable: caller is not the owner")
+
+    await l1BtcDepositorNtt.initializeV2DestinationChain(
+      UPDATED_WORMHOLE_CHAIN_DESTINATION
+    )
+    await expect(
+      l1BtcDepositorNtt.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Unexpected destination")
+    await expect(reveal()).to.be.revertedWith("Destination unconfirmed")
+    await expect(
+      l1BtcDepositorNtt.confirmDestinationChain(
+        UPDATED_WORMHOLE_CHAIN_DESTINATION
+      )
+    )
+      .to.emit(l1BtcDepositorNtt, "DestinationChainConfirmed")
+      .withArgs(UPDATED_WORMHOLE_CHAIN_DESTINATION)
+
+    expect(await l1BtcDepositorNtt.destinationChainLocked()).to.be.true
+    await expect(
+      l1BtcDepositorNtt.setDestinationChainId(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Destination chain confirmed")
+    await reveal()
+    expect(
+      await l1BtcDepositorNtt.fixedDestinationDeposits(
+        fixture.expectedDepositKey
+      )
+    ).to.be.true
   })
 
   it("repairs the inherited destination and Bridge of an upgraded proxy", async () => {
@@ -202,7 +247,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       WORMHOLE_CHAIN_DESTINATION
     )
     await setLegacyDefaultSupportedChain(
-      upgraded.address,
+      await upgraded.getAddress(),
       UPDATED_WORMHOLE_CHAIN_DESTINATION
     )
     expect(await upgraded.destinationChainId()).to.equal(
@@ -226,12 +271,12 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       .withArgs(UPDATED_WORMHOLE_CHAIN_DESTINATION, WORMHOLE_CHAIN_DESTINATION)
     await expect(migration)
       .to.emit(upgraded, "BridgeUpdated")
-      .withArgs(codelessBridge, bridge.address)
+      .withArgs(codelessBridge, bridge.target)
 
     expect(await upgraded.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
     )
-    expect(await upgraded.bridge()).to.equal(bridge.address)
+    expect(await upgraded.bridge()).to.equal(bridge.target)
 
     await upgraded.initializeDeposit(
       fixture.fundingTx,
@@ -247,7 +292,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
   })
 
   it("rejects the V2 migration when the vault reports no Bridge", async () => {
-    await tbtcVault.setBridge(ethers.constants.AddressZero)
+    await tbtcVault.setBridge(ethers.ZeroAddress)
 
     await expect(
       l1BtcDepositorNtt.initializeV2DestinationChain(WORMHOLE_CHAIN_DESTINATION)
@@ -256,7 +301,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
   it("backfills an unset fixed destination chain once during upgrade", async () => {
     await clearDestinationChainIdSlot(
-      l1BtcDepositorNtt.address,
+      await l1BtcDepositorNtt.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
     expect(await l1BtcDepositorNtt.destinationChainId()).to.equal(0)
@@ -278,9 +323,9 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     )
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
-    const expectedQuote = (await nttManager.MOCK_DELIVERY_PRICE()).add(
-      await nttManager.chainSpecificPrices(UPDATED_WORMHOLE_CHAIN_DESTINATION)
-    )
+    const expectedQuote =
+      (await nttManager.MOCK_DELIVERY_PRICE()) +
+      (await nttManager.chainSpecificPrices(UPDATED_WORMHOLE_CHAIN_DESTINATION))
     expect(quote).to.equal(expectedQuote)
 
     await expect(
@@ -290,7 +335,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
   it("requires a destination chain before initializing deposits", async () => {
     await clearDestinationChainIdSlot(
-      l1BtcDepositorNtt.address,
+      await l1BtcDepositorNtt.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
 
@@ -320,12 +365,11 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
     const deposit = await bridge.deposits(fixture.expectedDepositKey)
     const [, , depositTxMaxFee] = await bridge.depositParameters()
-    const tbtcAmount = BigNumber.from(deposit.amount)
-      .sub(deposit.treasuryFee)
-      .sub(depositTxMaxFee)
-      .mul(TBTC_SATOSHI_MULTIPLIER)
+    const tbtcAmount =
+      (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+      TBTC_SATOSHI_MULTIPLIER
 
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
@@ -360,9 +404,9 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
     it("quotes the relayer delivery", async () => {
       expect(await l1BtcDepositorNtt.quoteFinalizeDeposit()).to.equal(
-        (await nttManager.MOCK_DELIVERY_PRICE())
-          .add(await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION))
-          .add(RELAYER_FEE)
+        (await nttManager.MOCK_DELIVERY_PRICE()) +
+          (await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)) +
+          RELAYER_FEE
       )
     })
 
@@ -375,7 +419,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       )
       await bridge.sweepDeposit(fixture.expectedDepositKey)
       await tbtcToken.mint(
-        l1BtcDepositorNtt.address,
+        l1BtcDepositorNtt.target,
         await calculateTbtcAmount(bridge, fixture.expectedDepositKey)
       )
 
@@ -386,6 +430,40 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       // An empty list is encoded as its one-byte count, zero.
       expect(await nttManager.lastEncodedInstructions()).to.equal("0x00")
     })
+  })
+
+  it("bridges whole satoshis after deducting a fractional optimistic minting fee", async () => {
+    const feeDivisor = 3000n
+    await tbtcVault.setOptimisticMintingFeeDivisor(feeDivisor)
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await l1BtcDepositorNtt.initializeDeposit(
+      fixture.fundingTx,
+      fixture.reveal,
+      destinationChainDepositOwner
+    )
+    const deposit = await bridge.deposits(fixture.expectedDepositKey)
+    const amountAfterTreasury =
+      (deposit.amount - deposit.treasuryFee) * TBTC_SATOSHI_MULTIPLIER
+    await tbtcVault.setDepositInfo(
+      fixture.expectedDepositKey,
+      l1BtcDepositorNtt.target,
+      amountAfterTreasury
+    )
+    const minted = amountAfterTreasury - amountAfterTreasury / feeDivisor
+    await tbtcToken.mint(l1BtcDepositorNtt.target, minted)
+
+    const [, , txMaxFeeSat] = await bridge.depositParameters()
+    const amountAfterFees = minted - txMaxFeeSat * TBTC_SATOSHI_MULTIPLIER
+    const dust = amountAfterFees % TBTC_SATOSHI_MULTIPLIER
+    expect(dust).to.be.gt(0)
+    const transferable = amountAfterFees - dust
+    await l1BtcDepositorNtt.finalizeDeposit(fixture.expectedDepositKey, {
+      value: await l1BtcDepositorNtt.quoteFinalizeDeposit(),
+    })
+    expect(await nttManager.lastAmount()).to.equal(transferable)
+    expect(
+      await tbtcToken.allowance(l1BtcDepositorNtt.target, nttManager.target)
+    ).to.equal(transferable)
   })
 
   it("rejects a deposit owner an EVM destination cannot receive", async () => {
@@ -450,7 +528,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
@@ -486,7 +564,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
@@ -522,7 +600,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
@@ -546,7 +624,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
@@ -568,17 +646,16 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
     const deposit = await bridge.deposits(fixture.expectedDepositKey)
     const [, , depositTxMaxFee] = await bridge.depositParameters()
-    const tbtcAmount = BigNumber.from(deposit.amount)
-      .sub(deposit.treasuryFee)
-      .sub(depositTxMaxFee)
-      .mul(TBTC_SATOSHI_MULTIPLIER)
+    const tbtcAmount =
+      (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+      TBTC_SATOSHI_MULTIPLIER
 
-    await tbtcToken.mint(l1BtcDepositorNtt.address, tbtcAmount)
+    await tbtcToken.mint(l1BtcDepositorNtt.target, tbtcAmount)
 
     const quote = await l1BtcDepositorNtt.quoteFinalizeDeposit()
     await expect(
       l1BtcDepositorNtt.finalizeDeposit(fixture.expectedDepositKey, {
-        value: quote.add(1),
+        value: quote + 1n,
       })
     ).to.be.revertedWith("Payment for Wormhole NTT has incorrect value")
   })
@@ -597,15 +674,11 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       )
 
     it("rejects empty instructions when quoting", async () => {
-      const revert = await nttManager
-        .quoteDeliveryPrice(WORMHOLE_CHAIN_DESTINATION, "0x")
-        .catch((error) => error)
-
-      // ethers decodes a reverted call against the ABI instead of keeping
-      // Hardhat's message, so compare the raw revert data.
-      expect(revert.data).to.equal(
-        nttManager.interface.encodeErrorResult("LengthMismatch", [0, 1])
+      await expect(
+        nttManager.quoteDeliveryPrice(WORMHOLE_CHAIN_DESTINATION, "0x")
       )
+        .to.be.revertedWithCustomError(nttManager, "LengthMismatch")
+        .withArgs(0, 1)
     })
 
     it("quotes a zero instruction count", async () => {
@@ -615,16 +688,15 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       )
 
       expect(totalPrice).to.equal(
-        (await nttManager.MOCK_DELIVERY_PRICE()).add(
-          await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)
-        )
+        (await nttManager.MOCK_DELIVERY_PRICE()) +
+          (await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION))
       )
     })
 
     it("rejects empty instructions when transferring", async () => {
-      await expect(transferWithInstructions("0x")).to.be.revertedWith(
-        "LengthMismatch(0, 1)"
-      )
+      await expect(transferWithInstructions("0x"))
+        .to.be.revertedWithCustomError(nttManager, "LengthMismatch")
+        .withArgs(0, 1)
     })
 
     it("transfers with a zero instruction count", async () => {
@@ -633,15 +705,11 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       expect(await nttManager.lastEncodedInstructions()).to.equal("0x00")
     })
 
-    // Like the deployed tBTC NttManager, the mock registers one transceiver,
-    // the Wormhole transceiver, at index 0. As above, a reverted quote is
-    // compared by its raw revert data.
-    const quoteRevertData = async (encodedInstructions: string) => {
-      const revert = await nttManager
-        .quoteDeliveryPrice(WORMHOLE_CHAIN_DESTINATION, encodedInstructions)
-        .catch((error) => error)
-      return revert.data
-    }
+    const quote = (encodedInstructions: string) =>
+      nttManager.quoteDeliveryPrice(
+        WORMHOLE_CHAIN_DESTINATION,
+        encodedInstructions
+      )
 
     const quoteTotalPrice = async (encodedInstructions: string) => {
       const [, totalPrice] = await nttManager.quoteDeliveryPrice(
@@ -652,48 +720,45 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     }
 
     it("rejects an instruction for an unregistered transceiver index", async () => {
-      expect(await quoteRevertData("0x01010101")).to.equal(
-        nttManager.interface.encodeErrorResult(
-          "InvalidInstructionIndex",
-          [1, 1]
-        )
-      )
+      await expect(quote("0x01010101"))
+        .to.be.revertedWithCustomError(nttManager, "InvalidInstructionIndex")
+        .withArgs(1, 1)
     })
 
     it("rejects instructions whose indexes do not increase", async () => {
-      expect(await quoteRevertData("0x02000101000101")).to.equal(
-        nttManager.interface.encodeErrorResult("UnorderedInstructions", [0, 0])
-      )
+      await expect(quote("0x02000101000101"))
+        .to.be.revertedWithCustomError(nttManager, "UnorderedInstructions")
+        .withArgs(0, 0)
     })
 
     it("rejects bytes after the last instruction", async () => {
-      expect(await quoteRevertData("0x0100010100")).to.equal(
-        nttManager.interface.encodeErrorResult("LengthMismatch", [5, 4])
-      )
+      await expect(quote("0x0100010100"))
+        .to.be.revertedWithCustomError(nttManager, "LengthMismatch")
+        .withArgs(5, 4)
     })
 
     it("rejects an instruction cut short of its payload", async () => {
-      expect(await quoteRevertData("0x010001")).to.equal(
-        nttManager.interface.encodeErrorResult("LengthMismatch", [3, 4])
-      )
+      await expect(quote("0x010001"))
+        .to.be.revertedWithCustomError(nttManager, "LengthMismatch")
+        .withArgs(3, 4)
     })
 
     it("rejects a Wormhole transceiver payload that is not a bool", async () => {
-      expect(await quoteRevertData("0x01000102")).to.equal(
-        nttManager.interface.encodeErrorResult("InvalidBoolVal", [2])
-      )
+      await expect(quote("0x01000102"))
+        .to.be.revertedWithCustomError(nttManager, "InvalidBoolVal")
+        .withArgs(2)
     })
 
     it("rejects a Wormhole transceiver payload longer than one byte", async () => {
-      expect(await quoteRevertData("0x0100020100")).to.equal(
-        nttManager.interface.encodeErrorResult("LengthMismatch", [2, 1])
-      )
+      await expect(quote("0x0100020100"))
+        .to.be.revertedWithCustomError(nttManager, "LengthMismatch")
+        .withArgs(2, 1)
     })
 
     it("rejects an unregistered transceiver index when transferring", async () => {
-      await expect(transferWithInstructions("0x01010101")).to.be.revertedWith(
-        "InvalidInstructionIndex(1, 1)"
-      )
+      await expect(transferWithInstructions("0x01010101"))
+        .to.be.revertedWithCustomError(nttManager, "InvalidInstructionIndex")
+        .withArgs(1, 1)
     })
 
     context("when the route enables relaying", () => {
@@ -703,27 +768,26 @@ describe("L1BTCDepositorNtt fixed destination", () => {
 
       it("quotes the relayer delivery without an instruction", async () => {
         expect(await quoteTotalPrice("0x00")).to.equal(
-          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+          (await quoteTotalPrice("0x01000101")) + RELAYER_FEE
         )
       })
 
       it("quotes the relayer delivery for an empty Wormhole payload", async () => {
         expect(await quoteTotalPrice("0x010000")).to.equal(
-          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+          (await quoteTotalPrice("0x01000101")) + RELAYER_FEE
         )
       })
 
       it("quotes the relayer delivery when the Wormhole payload keeps it", async () => {
         expect(await quoteTotalPrice("0x01000100")).to.equal(
-          (await quoteTotalPrice("0x01000101")).add(RELAYER_FEE)
+          (await quoteTotalPrice("0x01000101")) + RELAYER_FEE
         )
       })
 
       it("leaves the relayer delivery out when the Wormhole payload skips it", async () => {
         expect(await quoteTotalPrice("0x01000101")).to.equal(
-          (await nttManager.MOCK_DELIVERY_PRICE()).add(
-            await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION)
-          )
+          (await nttManager.MOCK_DELIVERY_PRICE()) +
+            (await nttManager.chainSpecificPrices(WORMHOLE_CHAIN_DESTINATION))
         )
       })
     })
@@ -732,18 +796,14 @@ describe("L1BTCDepositorNtt fixed destination", () => {
   describe("retrieveTokens", () => {
     it("allows owner to retrieve tokens", async () => {
       const [owner, , recipient] = await ethers.getSigners()
-      await tbtcToken.mint(l1BtcDepositorNtt.address, BigNumber.from(1000))
+      await tbtcToken.mint(l1BtcDepositorNtt.target, 1000n)
 
       const initialBalance = await tbtcToken.balanceOf(recipient.address)
       await l1BtcDepositorNtt
         .connect(owner)
-        .retrieveTokens(
-          tbtcToken.address,
-          recipient.address,
-          BigNumber.from(1000)
-        )
+        .retrieveTokens(tbtcToken.target, recipient.address, 1000n)
       expect(await tbtcToken.balanceOf(recipient.address)).to.equal(
-        initialBalance.add(1000)
+        initialBalance + 1000n
       )
     })
 
@@ -752,11 +812,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
       await expect(
         l1BtcDepositorNtt
           .connect(nonOwner)
-          .retrieveTokens(
-            tbtcToken.address,
-            nonOwner.address,
-            BigNumber.from(1000)
-          )
+          .retrieveTokens(tbtcToken.target, nonOwner.address, 1000n)
       ).to.be.revertedWith("Ownable: caller is not the owner")
     })
   })
@@ -768,14 +824,12 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         l1BtcDepositorNtt.connect(owner).updateNttManager(newManager.address)
       )
         .to.emit(l1BtcDepositorNtt, "NttManagerUpdated")
-        .withArgs(nttManager.address, newManager.address)
+        .withArgs(nttManager.target, newManager.address)
 
       expect(await l1BtcDepositorNtt.nttManager()).to.equal(newManager.address)
 
       await expect(
-        l1BtcDepositorNtt
-          .connect(owner)
-          .updateNttManager(ethers.constants.AddressZero)
+        l1BtcDepositorNtt.connect(owner).updateNttManager(ethers.ZeroAddress)
       ).to.be.revertedWith("NTT Manager address cannot be zero")
     })
 
@@ -832,7 +886,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         l1BtcDepositorNtt.setDestinationChainId(
           UPDATED_WORMHOLE_CHAIN_DESTINATION
         )
-      ).to.be.revertedWith("Deposits already initialized")
+      ).to.be.revertedWith("Destination chain confirmed")
     })
   })
 })
@@ -844,10 +898,10 @@ async function calculateTbtcAmount(
   const deposit = await bridge.deposits(depositKey)
   const [, , depositTxMaxFee] = await bridge.depositParameters()
 
-  return BigNumber.from(deposit.amount)
-    .sub(deposit.treasuryFee)
-    .sub(depositTxMaxFee)
-    .mul(TBTC_SATOSHI_MULTIPLIER)
+  return (
+    (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+    TBTC_SATOSHI_MULTIPLIER
+  )
 }
 
 async function setLegacyDefaultSupportedChain(
@@ -856,8 +910,8 @@ async function setLegacyDefaultSupportedChain(
 ) {
   await ethers.provider.send("hardhat_setStorageAt", [
     contractAddress,
-    ethers.utils.hexValue(LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT),
-    ethers.utils.hexZeroPad(BigNumber.from(chainId).toHexString(), 32),
+    ethers.toQuantity(LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT),
+    ethers.toBeHex(chainId, 32),
   ])
 }
 
@@ -867,24 +921,21 @@ async function clearDestinationChainIdSlot(
 ) {
   const destinationChainIdSlot = await findStorageSlot(
     contractAddress,
-    ethers.utils.hexZeroPad(
-      BigNumber.from(currentDestinationChainId).toHexString(),
-      32
-    )
+    ethers.toBeHex(currentDestinationChainId, 32)
   )
 
   await ethers.provider.send("hardhat_setStorageAt", [
     contractAddress,
     destinationChainIdSlot,
-    ethers.constants.HashZero,
+    ethers.ZeroHash,
   ])
 }
 
 async function findStorageSlot(contractAddress: string, expectedValue: string) {
   const storageSlots = await Promise.all(
     Array.from({ length: 300 }, async (_, slot) => {
-      const slotKey = ethers.utils.hexValue(slot)
-      const value = await ethers.provider.getStorageAt(contractAddress, slotKey)
+      const slotKey = ethers.toQuantity(slot)
+      const value = await ethers.provider.getStorage(contractAddress, slotKey)
 
       return { slotKey, value }
     })

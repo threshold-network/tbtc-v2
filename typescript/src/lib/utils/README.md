@@ -17,7 +17,7 @@ Normalizes a recipient into the 32-byte deposit extra data for a destination cha
 
 **Returns:** `Hex` - The recipient as a 32-byte hex string. 20-byte addresses are left-padded with zeros.
 
-Solana and Sui take a 20-byte or 32-byte recipient. Every other destination is an EVM chain, which takes a 20-byte address, or a 32-byte value whose high 12 bytes are zero.
+For Solana and Sui, the helper accepts 20-byte or 32-byte inputs. Every other destination is an EVM chain, which takes a 20-byte address, or a 32-byte value whose high 12 bytes are zero.
 
 **Example:**
 
@@ -48,11 +48,11 @@ Validates that `normalizeNttRecipient` accepts a recipient for a destination cha
 
 **Returns:** `boolean` - True if `normalizeNttRecipient` accepts the recipient for the destination chain.
 
-## Usage In NTT Bridges
+## Before funding a fixed-destination deposit
 
-Build the deposit extra data for a fixed-destination NTT depositor with `normalizeNttRecipient` and the Wormhole chain ID of that depositor's destination chain. Do it before funding the Bitcoin deposit: the funding output's script commits to the extra data, and the L1 depositor rejects a recipient only when the deposit is initialized, after which the deposit can only be refunded on Bitcoin.
+Read `destinationChainId()` and `destinationChainLocked()` from the L1 depositor. Verify that the Wormhole chain ID identifies the intended destination and that the route is confirmed. Pass that chain ID to `normalizeNttRecipient` when constructing the deposit extra data. The Bitcoin funding script commits to this recipient. The depositor checks it during initialization, after funding, so an invalid recipient can leave the user waiting for a Bitcoin refund.
 
-The helpers check the recipient's encoding for the destination chain. The L1 depositor also rejects a zero recipient on every destination, which the helpers accept, so check that the recipient is not zero before funding as well.
+The helpers check the encoding for the destination. Verify that the address is controlled by the intended recipient and is nonzero. The L1 depositor rejects zero on every destination.
 
 For an EVM destination, pass the recipient's 20-byte address:
 
@@ -69,7 +69,7 @@ const evmExtraData = normalizeNttRecipient(
 )
 ```
 
-Only a Solana or Sui destination takes a full-width 32-byte recipient:
+For a Solana destination, supply the intended recipient's original 32-byte public key. The helper also accepts a 20-byte input and pads it, so validate the original public key before calling it.
 
 ```typescript
 const solanaExtraData = normalizeNttRecipient(
@@ -78,7 +78,13 @@ const solanaExtraData = normalizeNttRecipient(
 )
 ```
 
-Do not encode a destination chain ID into the recipient. Chain selection is part of the deployed depositor configuration.
+Sui is transitioning to exit-only operation with a zero mint limit.
+
+## Legacy packed receipts
+
+A fixed-destination receipt stores the full recipient in its extra data. A legacy receipt stores its Wormhole chain ID in the first two bytes and its recipient in the remaining 30 bytes. Identify the format using the depositor contract and version that created the receipt.
+
+The SDK retains five deprecated helpers for legacy integrations. `encodeDestinationReceiver` packs the destination and recipient. `decodeDestinationReceiver`, `getChainIdFromEncodedReceiver`, and `getRecipientFromEncodedReceiver` read those fields. `isValidEncodedReceiver` checks the packed format. For new fixed-destination deposits use `normalizeNttRecipient` with the recipient and the confirmed destination chain ID. Existing funded receipts must keep their original extra data.
 
 ## Error Handling
 

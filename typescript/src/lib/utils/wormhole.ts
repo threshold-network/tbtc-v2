@@ -7,7 +7,7 @@ import { Chains } from "../contracts"
  *
  * @example
  * ```typescript
- * import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2"
+ * import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2.ts"
  *
  * const baseWormholeChain = WORMHOLE_CHAIN_IDS[Chains.Base.BaseSepolia]
  * ```

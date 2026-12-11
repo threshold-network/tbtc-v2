@@ -109,11 +109,8 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
     ///      the cost of one extra SSTORE per deposit on this contract only.
     mapping(uint256 => bool) public fixedDestinationDeposits;
 
-    /// @notice One-shot lock preventing further corrections to the fixed
-    ///         destination chain once the first deposit has been
-    ///         initialized.
-    /// @dev Set by `_lockDestinationChain` inside `_afterDepositInitialized`.
-    bool private destinationChainLocked;
+    /// @notice Whether the owner has confirmed the route for permissionless deposits.
+    bool public destinationChainLocked;
 
     /// @notice Emitted when tokens are transferred via NTT Hub-and-Spoke framework
     /// @param amount Amount of tBTC transferred and locked on L1
@@ -248,10 +245,10 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
     ///      5. Spoke chain receives attested message and mints native tokens to recipient
     ///      6. Result: Bitcoin-backed native tBTC on destination chain
     // slither-disable-next-line reentrancy-vulnerabilities-3
-    function _transferTbtc(uint256 amount, bytes32 destinationChainDepositOwner)
-        internal
-        override
-    {
+    function _transferTbtc(
+        uint256 amount,
+        bytes32 destinationChainDepositOwner
+    ) internal override {
         // External calls are to trusted contracts (tbtcToken, nttManager)
         // Event emission after external calls is correct pattern
         require(amount > 0, "Amount must be greater than 0");
@@ -279,13 +276,13 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
         // 2. Lock them in the NTT Manager (locking mode for Hub)
         // 3. Send cross-chain message via configured transceivers
         // 4. Spoke chain receives attested message and mints native tokens to actual recipient
-        uint64 sequence = nttManager.transfer{value: msg.value}( // slither-disable-line reentrancy-vulnerabilities-3
+        uint64 sequence = nttManager.transfer{value: msg.value}(
             amount,
             chainId,
             destinationChainDepositOwner
         );
 
-        emit TokensTransferredNTT( // slither-disable-line reentrancy-vulnerabilities-3
+        emit TokensTransferredNTT(
             amount,
             chainId,
             destinationChainDepositOwner,
@@ -293,17 +290,15 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
         );
     }
 
-    function _setDestinationChainId(uint16 _destinationChainId)
-        internal
-        override
-    {
+    function _setDestinationChainId(
+        uint16 _destinationChainId
+    ) internal override {
         destinationChainId = _destinationChainId;
     }
 
-    function _markFixedDestinationDeposit(uint256 depositKey)
-        internal
-        override
-    {
+    function _markFixedDestinationDeposit(
+        uint256 depositKey
+    ) internal override {
         fixedDestinationDeposits[depositKey] = true;
     }
 
@@ -324,12 +319,9 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
         return destinationChainId;
     }
 
-    function _isFixedDestinationDeposit(uint256 depositKey)
-        internal
-        view
-        override
-        returns (bool)
-    {
+    function _isFixedDestinationDeposit(
+        uint256 depositKey
+    ) internal view override returns (bool) {
         return fixedDestinationDeposits[depositKey];
     }
 }

@@ -3,6 +3,7 @@
 pragma solidity 0.8.17;
 
 import "../AbstractL1BTCDepositor.sol";
+import "./Wormhole.sol";
 
 /// @notice Read access to the Bridge a TBTCVault is bound to.
 /// @dev `TBTCVault` sets `bridge` once, in its constructor.
@@ -16,8 +17,8 @@ interface ITBTCVaultBridge {
 abstract contract AbstractFixedDestinationNttDepositor is
     AbstractL1BTCDepositor
 {
-    uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK =
-        type(uint240).max;
+    uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK = type(uint240)
+        .max;
 
     /// @dev Wormhole chain IDs of the non-EVM destinations whose NTT spokes
     ///      take any 32-byte recipient.
@@ -36,6 +37,9 @@ abstract contract AbstractFixedDestinationNttDepositor is
         uint16 indexed newDestinationChain
     );
 
+    /// @notice Emitted when a route opens for permissionless deposits.
+    event DestinationChainConfirmed(uint16 indexed destinationChain);
+
     /// @notice Emitted when the Bridge is realigned with the TBTCVault's.
     event BridgeUpdated(address indexed oldBridge, address indexed newBridge);
 
@@ -43,39 +47,17 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///         sets the fixed destination chain and realigns the Bridge with
     ///         the one the TBTCVault is bound to.
     /// @param _destinationChainId Wormhole chain ID of the destination chain
-    /// @dev The destination slot reuses the old `defaultSupportedChain` slot,
-    ///      so an upgraded proxy may inherit a chain it must not route to,
-    ///      and the Bridge was set once at initialization with no check
-    ///      against the vault. The proxy admin cannot run this through
-    ///      `upgradeAndCall`, because `onlyOwner` would see the proxy admin
-    ///      as the caller, so the upgrade and this migration are separate
-    ///      calls. Like `setDestinationChainId`, this reverts once a deposit
-    ///      has been initialized after the upgrade, so no deposit may be
-    ///      initialized between the two calls:
-    ///      - A proxy that cannot initialize a deposit in between may take
-    ///        them as two transactions, a plain `upgrade` by the proxy admin
-    ///        and then this call by the owner. That holds when the proxy's
-    ///        current Bridge has no code, as on the mainnet executor proxy,
-    ///        or when its inherited destination slot is zero, so that
-    ///        `_beforeDepositInitialized` reverts.
-    ///      - Every other proxy, with a working Bridge and a nonzero
-    ///        inherited destination, must take both calls atomically, in one
-    ///        governance batch: for example a Safe MultiSend, from an account
-    ///        that owns both the proxy admin and this contract, that calls
-    ///        `ProxyAdmin.upgrade` and then this. A deposit initialized in
-    ///        between would lock the inherited chain, after which both this
-    ///        and `setDestinationChainId` revert.
-    ///      Deposits initialized before the upgrade do not set that lock,
-    ///      and each finalizes only if its packed chain ID matches the
-    ///      destination, so check that none is in flight before upgrading.
-    ///      Shared by both children so the two copies cannot silently
-    ///      diverge.
-    function initializeV2DestinationChain(uint16 _destinationChainId)
-        external
-        onlyOwner
-        reinitializer(2)
-    {
-        require(!_destinationChainLocked(), "Deposits already initialized");
+    /// @dev The proxy admin upgrades the implementation and the owner calls this
+    ///      migration. Only the owner can open the route, so an unconfirmed
+    ///      reveal cannot lock an inherited destination between these calls.
+    ///      Check for in-flight legacy deposits before upgrading. Each can
+    ///      finalize only on its original packed destination.
+    ///      Check the migrated Bridge and destination, then confirm the route
+    ///      before publishing Bitcoin deposit instructions.
+    function initializeV2DestinationChain(
+        uint16 _destinationChainId
+    ) external onlyOwner reinitializer(2) {
+        require(!_destinationChainLocked(), "Destination chain confirmed");
         _updateDestinationChain(_destinationChainId);
         _alignBridgeWithVault();
     }
@@ -85,15 +67,30 @@ abstract contract AbstractFixedDestinationNttDepositor is
     /// @dev Unlike `initializeV2DestinationChain`, this is not a one-time
     ///      reinitializer step, so it can still correct the destination
     ///      after the migration has run.
-    /// @dev One-shot corrective window: this setter permanently locks once
-    ///      the first deposit is initialized, so any correction must happen
-    ///      before this contract accepts its first deposit.
-    function setDestinationChainId(uint16 _destinationChainId)
-        external
-        onlyOwner
-    {
-        require(!_destinationChainLocked(), "Deposits already initialized");
+    /// @dev The owner can correct the destination until confirming the route.
+    function setDestinationChainId(
+        uint16 _destinationChainId
+    ) external onlyOwner {
+        require(!_destinationChainLocked(), "Destination chain confirmed");
         _updateDestinationChain(_destinationChainId);
+    }
+
+    /// @notice Permanently binds this depositor to its configured destination
+    ///         and opens it for permissionless deposit initialization.
+    /// @param expectedChainId Wormhole ID the owner intends to activate.
+    /// @dev Confirm a new or migrated route before users fund Bitcoin deposits.
+    ///      A successful first reveal by the owner also confirms the route.
+    ///      Existing proxies which already locked their route stay open.
+    function confirmDestinationChain(
+        uint16 expectedChainId
+    ) external onlyOwner {
+        require(
+            _destinationChain() == expectedChainId,
+            "Unexpected destination"
+        );
+        require(!_destinationChainLocked(), "Destination chain confirmed");
+        _lockDestinationChain();
+        emit DestinationChainConfirmed(expectedChainId);
     }
 
     /// @notice Points `bridge` at the Bridge the TBTCVault is bound to.
@@ -130,17 +127,20 @@ abstract contract AbstractFixedDestinationNttDepositor is
         bytes32 // destinationChainDepositOwner
     ) internal override {
         _markFixedDestinationDeposit(depositKey);
-        _lockDestinationChain();
+        // The owner may also confirm the route with its first successful reveal.
+        if (!_destinationChainLocked()) {
+            _lockDestinationChain();
+            emit DestinationChainConfirmed(_destinationChain());
+        }
     }
 
-    function _setDestinationChainId(uint16 _destinationChainId)
-        internal
-        virtual;
+    function _setDestinationChainId(
+        uint16 _destinationChainId
+    ) internal virtual;
 
     function _markFixedDestinationDeposit(uint256 depositKey) internal virtual;
 
-    /// @notice Permanently locks the fixed destination chain once the
-    ///         first deposit has been initialized.
+    /// @notice Permanently binds the depositor to the confirmed destination.
     function _lockDestinationChain() internal virtual;
 
     /// @notice Returns whether the fixed destination chain is locked
@@ -150,15 +150,33 @@ abstract contract AbstractFixedDestinationNttDepositor is
 
     /// @notice Requires a configured destination and a recipient it can
     ///         deliver to before deposit initialization.
-    function _beforeDepositInitialized(bytes32 destinationChainDepositOwner)
-        internal
-        view
-        override
-    {
+    function _beforeDepositInitialized(
+        bytes32 destinationChainDepositOwner
+    ) internal view override {
         _requireDeliverableRecipient(
             _destinationChain(),
             destinationChainDepositOwner
         );
+        require(
+            _destinationChainLocked() || msg.sender == owner(),
+            "Destination unconfirmed"
+        );
+    }
+
+    /// @dev NTT trims tBTC to at most eight decimals. Keep any sub-satoshi
+    ///      optimistic-mint fee remainder in the existing L1 reserve. The
+    ///      optional transaction-max-fee reimbursement is already whole sats.
+    function _calculateTbtcAmount(
+        uint64 depositAmountSat,
+        uint64 depositTreasuryFeeSat
+    ) internal view override returns (uint256) {
+        return
+            WormholeUtils.normalize(
+                super._calculateTbtcAmount(
+                    depositAmountSat,
+                    depositTreasuryFeeSat
+                )
+            );
     }
 
     /// @notice Decodes legacy packed recipients for in-flight upgraded deposits.
@@ -195,11 +213,9 @@ abstract contract AbstractFixedDestinationNttDepositor is
 
     function _destinationChainIdValue() internal view virtual returns (uint16);
 
-    function _isFixedDestinationDeposit(uint256 depositKey)
-        internal
-        view
-        virtual
-        returns (bool);
+    function _isFixedDestinationDeposit(
+        uint256 depositKey
+    ) internal view virtual returns (bool);
 
     /// @notice Requires a recipient the destination's NTT spoke can deliver
     ///         to.
@@ -210,10 +226,10 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///      would stay locked on L1. Rejected at deposit initialization, the
     ///      Bitcoin deposit stays refundable instead. A new non-EVM
     ///      destination must be added here before it is configured.
-    function _requireDeliverableRecipient(uint16 chainId, bytes32 recipient)
-        internal
-        pure
-    {
+    function _requireDeliverableRecipient(
+        uint16 chainId,
+        bytes32 recipient
+    ) internal pure {
         if (
             chainId == SOLANA_WORMHOLE_CHAIN_ID ||
             chainId == SUI_WORMHOLE_CHAIN_ID

@@ -617,6 +617,11 @@
       "code": 6088,
       "name": "NewMintAuthorityCannotBeDefault",
       "msg": "New mint authority cannot be the default pubkey"
+    },
+    {
+      "code": 6090,
+      "name": "InsufficientGuardiansForMintAuthorityTransfer",
+      "msg": "At least two guardians must be registered to transfer mint authority"
     }
   ],
   "metadata": {

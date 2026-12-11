@@ -8,7 +8,14 @@ import {
   WORMHOLE_NTT_CHAIN_IDS,
 } from "../../src/lib/utils/wormhole"
 import { Chains } from "../../src/lib/contracts"
-import { Hex } from "../../src/lib/utils"
+import {
+  decodeDestinationReceiver,
+  encodeDestinationReceiver,
+  getChainIdFromEncodedReceiver,
+  getRecipientFromEncodedReceiver,
+  Hex,
+  isValidEncodedReceiver,
+} from "../../src/lib/utils"
 
 describe("NTT Utilities", () => {
   const baseChainId = WORMHOLE_CHAIN_IDS[Chains.Base.Base]
@@ -192,6 +199,61 @@ describe("NTT Utilities", () => {
       )
       assert.isFalse("Sui" in WORMHOLE_NTT_CHAIN_IDS)
       assert.isFalse("Solana" in WORMHOLE_NTT_CHAIN_IDS)
+    })
+  })
+
+  describe("legacy packed receivers", () => {
+    const evmAddress = "0x1234567890123456789012345678901234567890"
+    const paddedEvmAddress = `0x${"00".repeat(12)}${evmAddress.slice(2)}`
+
+    it("preserves the existing wire format and all five public helpers", () => {
+      const packed = encodeDestinationReceiver(10002, evmAddress)
+      assert.equal(
+        packed.toPrefixedString(),
+        `0x2712${"00".repeat(10)}${evmAddress.slice(2)}`
+      )
+
+      for (const input of [
+        packed,
+        packed.toString(),
+        packed.toPrefixedString(),
+      ]) {
+        assert.isTrue(isValidEncodedReceiver(input))
+        assert.deepEqual(decodeDestinationReceiver(input), {
+          chainId: 10002,
+          recipient: evmAddress,
+        })
+        assert.equal(getChainIdFromEncodedReceiver(input), 10002)
+        assert.equal(getRecipientFromEncodedReceiver(input), evmAddress)
+      }
+    })
+
+    it("retains all 30 recipient bytes when reading legacy data", () => {
+      const recipient = "ab".repeat(30)
+      assert.deepEqual(decodeDestinationReceiver(`0xffff${recipient}`), {
+        chainId: 65535,
+        recipient: `0x${recipient}`,
+      })
+      assert.equal(
+        getChainIdFromEncodedReceiver(encodeDestinationReceiver(0, evmAddress)),
+        0
+      )
+    })
+
+    it("rejects invalid legacy inputs", () => {
+      assert.throws(
+        () => encodeDestinationReceiver(65536, evmAddress),
+        "Chain ID"
+      )
+      assert.throws(
+        () => encodeDestinationReceiver(1, paddedEvmAddress),
+        "Invalid recipient"
+      )
+      assert.throws(
+        () => decodeDestinationReceiver("ff"),
+        "Invalid encoded receiver length"
+      )
+      assert.isFalse(isValidEncodedReceiver("0x" + "g".repeat(64)))
     })
   })
 })

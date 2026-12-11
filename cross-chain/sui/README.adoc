@@ -2,8 +2,10 @@
 
 = Threshold cross-chain - Sui
 
-This package brings Bitcoin to Sui blockchain through Wormhole integration. For more details please
-see link:https://github.com/keep-network/tbtc-v2/blob/main/docs/rfc/rfc-8.adoc[RFC 8: Cross-chain Tokenized Threshold BTC]
+The existing Sui deployment uses the Wormhole Token Bridge. Sui is being
+deprecated as a tBTC destination. The exit-only configuration sets the
+canonical gateway minting limit to zero and keeps outbound transfers available
+to existing holders. See <<exit-only>> for the applicable gateway settings.
 
 == How it works?
 
@@ -70,9 +72,10 @@ The Sui-side contracts are implemented as Move modules and include:
 These contracts are deployed separately using the Sui CLI and their addresses are
 configured in the `external/suiTestnet/` and `external/sui/` directories.
 
-Current deployment status:
-- **Testnet**: ✅ Deployed
-- **Mainnet**: ⏳ Not yet deployed
+The Move contracts have been deployed to testnet and mainnet. The
+link:deploy_l2/mainnet_deployment.json[mainnet deployment record] lists the
+package, the initialized gateway, and its settings at initialization. Read the
+shared `GatewayState` to check the current `minting_limit`.
 
 === Configuration
 
@@ -84,34 +87,18 @@ The BTCDepositorWormhole contract requires the following configuration:
 
 These are configured during deployment and can be found in the deployment artifacts.
 
-=== NTT migration
+[[exit-only]]
+=== Exit-only configuration
 
-The existing Sui deployment uses a Wormhole Token Bridge lockbox gateway. The
-gateway stores `TreasuryCap<TBTC>` in `GatewayCapabilities` and mints canonical
-tBTC against wrapped Wormhole tBTC held in `WrappedTokenTreasury`.
+Governance sets `GatewayState.minting_limit` to `0` with
+`Gateway::update_minting_limit`. With that limit, a positive inbound transfer
+redeemed through the gateway delivers wrapped Wormhole tBTC to the recipient.
+The mint limit prevents issuance of canonical Sui tBTC through the gateway.
+Keep Sui disabled as an NTT destination.
 
-Before Sui can be configured as an L1 NTT peer:
-
-1. Drain or otherwise reconcile the wrapped-token treasury so the gateway has no
-   outstanding lockbox-backed minted amount and holds no wrapped-token balance,
-   and burn any outstanding `TreasuryCap<TBTC>` supply. This step MUST happen
-   before pausing: `Gateway::send_tokens`, `Gateway::send_tokens_standard`, and
-   `TBTC::burn` all require the gateway and the TBTC token to be unpaused to
-   execute, so `minted_amount` and `TreasuryCap<TBTC>` total supply cannot be
-   driven to zero once either is paused.
-2. Pause the existing Sui Wormhole gateway (`Gateway::pause`).
-3. Pause the TBTC token itself (`TBTC::pause`, via a `TBTC::GuardianCap`).
-   `TBTC::mint` gates on `TokenState.paused`, not `GatewayState.paused`, so
-   both must be paused or the retiring admin could still mint canonical tBTC
-   directly in the handoff window.
-4. Call `Gateway::retire_gateway_for_ntt` to consume `GatewayCapabilities` and
-   return `MinterCap`, `EmitterCap`, and `TreasuryCap<TBTC>` to the transaction
-   sender/admin. This call requires both the gateway `AdminCap` and a
-   `TBTC::GuardianCap` belonging to a currently-registered guardian distinct
-   from the admin. This is not full Solana-style dual-signing: Sui's
-   owned-object transaction model requires both capabilities to be owned by
-   the same transaction sender, so the check only guards against reusing the
-   admin's own address as its guardian, not independent authorization from
-   two different signers.
-5. Pass the recovered `TreasuryCap<TBTC>` to Wormhole NTT's
-   `setup::complete_burning<TBTC>` when initializing the Sui NTT manager.
+Existing canonical tBTC holders exit through `Gateway::send_tokens` or
+`Gateway::send_tokens_standard`. These paths burn canonical tBTC and withdraw
+the corresponding wrapped tBTC from `WrappedTokenTreasury`. Keep the token and
+gateway unpaused, and leave `GatewayCapabilities` and the wrapped-token treasury
+in place so holders can withdraw. Calling `retire_gateway_for_ntt` would remove
+the capabilities these exits require.

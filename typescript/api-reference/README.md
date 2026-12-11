@@ -178,9 +178,14 @@
 - [backoffRetrier](README.md#backoffretrier)
 - [chainIdFromSigner](README.md#chainidfromsigner)
 - [computeElectrumScriptHash](README.md#computeelectrumscripthash)
+- [decodeDestinationReceiver](README.md#decodedestinationreceiver)
+- [encodeDestinationReceiver](README.md#encodedestinationreceiver)
 - [ethereumAddressFromSigner](README.md#ethereumaddressfromsigner)
 - [ethereumCrossChainContractsLoader](README.md#ethereumcrosschaincontractsloader)
 - [extractBitcoinRawTxVectors](README.md#extractbitcoinrawtxvectors)
+- [getChainIdFromEncodedReceiver](README.md#getchainidfromencodedreceiver)
+- [getRecipientFromEncodedReceiver](README.md#getrecipientfromencodedreceiver)
+- [isValidEncodedReceiver](README.md#isvalidencodedreceiver)
 - [isValidNttRecipient](README.md#isvalidnttrecipient)
 - [loadArbitrumCrossChainContracts](README.md#loadarbitrumcrosschaincontracts)
 - [loadArbitrumCrossChainInterfaces](README.md#loadarbitrumcrosschaininterfaces)
@@ -1160,7 +1165,7 @@ routes and Native Token Transfer (NTT) peers.
 **`Example`**
 
 ```typescript
-import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2"
+import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2.ts"
 
 const baseWormholeChain = WORMHOLE_CHAIN_IDS[Chains.Base.BaseSepolia]
 ```
@@ -1385,6 +1390,69 @@ Electrum script hash as a hex string.
 
 ___
 
+### decodeDestinationReceiver
+
+▸ **decodeDestinationReceiver**(`encodedReceiver`): `Object`
+
+Reads the chain ID and recipient from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`Object`
+
+The encoded Wormhole chain ID and hex recipient.
+
+| Name | Type |
+| :------ | :------ |
+| `chainId` | `number` |
+| `recipient` | `string` |
+
+**`Deprecated`**
+
+Fixed-destination depositors store the chain ID in their
+configuration and the full recipient in the extra data.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:154](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L154)
+
+___
+
+### encodeDestinationReceiver
+
+▸ **encodeDestinationReceiver**(`chainId`, `recipient`): [`Hex`](classes/Hex.md)
+
+Packs the Wormhole chain ID and a 20-byte recipient for legacy depositors.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `chainId` | `number` | The legacy depositor's uint16 Wormhole chain ID. |
+| `recipient` | `string` | A 20-byte address prefixed with 0x. |
+
+#### Returns
+
+[`Hex`](classes/Hex.md)
+
+The legacy 32-byte packed receiver.
+
+**`Deprecated`**
+
+Use `normalizeNttRecipient` for fixed-destination deposits.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:132](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L132)
+
+___
+
 ### ethereumAddressFromSigner
 
 ▸ **ethereumAddressFromSigner**(`signer`): `Promise`\<[`EthereumAddress`](classes/EthereumAddress.md) \| `undefined`\>
@@ -1473,6 +1541,90 @@ Transaction data with fields represented as un-prefixed hex strings.
 
 ___
 
+### getChainIdFromEncodedReceiver
+
+▸ **getChainIdFromEncodedReceiver**(`encodedReceiver`): `number`
+
+Reads the chain ID from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`number`
+
+The Wormhole chain ID in the first two bytes.
+
+**`Deprecated`**
+
+Read the fixed-destination depositor's configured chain ID.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:199](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L199)
+
+___
+
+### getRecipientFromEncodedReceiver
+
+▸ **getRecipientFromEncodedReceiver**(`encodedReceiver`): `string`
+
+Reads the recipient from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`string`
+
+The hex recipient from the low 30 bytes.
+
+**`Deprecated`**
+
+Fixed-destination deposits carry the full recipient as extra data.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:211](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L211)
+
+___
+
+### isValidEncodedReceiver
+
+▸ **isValidEncodedReceiver**(`encodedReceiver`): `boolean`
+
+Checks the encoding of a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The packed deposit extra data to check. |
+
+#### Returns
+
+`boolean`
+
+True if the input encodes 32 bytes of hex.
+
+**`Deprecated`**
+
+Use `isValidNttRecipient` for fixed-destination deposits.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:181](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L181)
+
+___
+
 ### isValidNttRecipient
 
 ▸ **isValidNttRecipient**(`recipient`, `destinationChainId`): `boolean`
@@ -1498,7 +1650,7 @@ True if `normalizeNttRecipient` accepts the recipient for the
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:112](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L112)
+[src/lib/utils/ntt.ts:113](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L113)
 
 ___
 
@@ -1746,7 +1898,8 @@ Solana and Sui take a 20-byte or 32-byte recipient. Every other
 destination is an EVM chain, which takes a 20-byte address, or a 32-byte
 value whose high 12 bytes are zero.
 
-Validate the recipient before funding the Bitcoin deposit. The funding
+Before funding, verify that the L1 depositor has confirmed the intended
+destination chain and validate the recipient for that chain. The funding
 output's script commits to the extra data, and the L1 NTT depositor
 rejects a recipient only when the deposit is initialized, after which the
 deposit can only be refunded on Bitcoin. Besides the encoding checked
@@ -1784,7 +1937,7 @@ const recipient = normalizeNttRecipient(
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:56](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L56)
+[src/lib/utils/ntt.ts:57](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L57)
 
 ___
 

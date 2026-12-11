@@ -1,6 +1,5 @@
 import { ethers, helpers } from "hardhat"
 import { expect } from "chai"
-import { BigNumber } from "ethers"
 import type {
   L1BTCDepositorNttWithExecutor,
   MaliciousReentrantRefundReceiver,
@@ -19,9 +18,9 @@ const WORMHOLE_CHAIN_DESTINATION = 32
 const UPDATED_WORMHOLE_CHAIN_DESTINATION = 40
 const SOLANA_WORMHOLE_CHAIN_ID = 1
 const SUI_WORMHOLE_CHAIN_ID = 21
-const TBTC_SATOSHI_MULTIPLIER = BigNumber.from(10).pow(10)
+const TBTC_SATOSHI_MULTIPLIER = 10n ** 10n
 // EVM destinations take a 20-byte address left-padded to 32 bytes.
-const destinationChainDepositOwner = ethers.utils.hexZeroPad(
+const destinationChainDepositOwner = ethers.zeroPadValue(
   "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
   32
 )
@@ -51,7 +50,7 @@ const LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT = 209
 const SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS = "0x01000101"
 // Fee the Wormhole transceiver quotes for a standard or special relayer
 // delivery on a route that enables one.
-const RELAYER_FEE = ethers.utils.parseEther("0.05")
+const RELAYER_FEE = ethers.parseEther("0.05")
 
 const loadFixture = (vault: string) => ({
   fundingTx: {
@@ -104,9 +103,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       "contracts/test/MockTBTCVault.sol:MockTBTCVault"
     )
     tbtcVault = (await MockTBTCVault.deploy()) as MockTBTCVault
-    await tbtcVault.setTbtcToken(tbtcToken.address)
+    await tbtcVault.setTbtcToken(await tbtcToken.getAddress())
     await tbtcVault.setOptimisticMintingFeeDivisor(0)
-    await tbtcVault.setBridge(bridge.address)
+    await tbtcVault.setBridge(await bridge.getAddress())
 
     const MockNttManager = await ethers.getContractFactory("MockNttManager")
     underlyingNttManager = (await MockNttManager.deploy()) as MockNttManager
@@ -117,7 +116,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     nttManagerWithExecutor =
       (await MockNttManagerWithExecutor.deploy()) as MockNttManagerWithExecutor
 
-    fixture = loadFixture(tbtcVault.address)
+    fixture = loadFixture(await tbtcVault.getAddress())
 
     const TestL1BTCDepositorNttWithExecutor = await ethers.getContractFactory(
       "TestL1BTCDepositorNttWithExecutor"
@@ -133,24 +132,27 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         "initialize",
         [
           bridgeAddress,
-          tbtcVault.address,
-          nttManagerWithExecutor.address,
-          underlyingNttManager.address,
+          await tbtcVault.getAddress(),
+          await nttManagerWithExecutor.getAddress(),
+          await underlyingNttManager.getAddress(),
           destinationChain,
         ]
       )
-      const proxy = await ProxyFactory.deploy(implementation.address, initData)
+      const proxy = await ProxyFactory.deploy(
+        await implementation.getAddress(),
+        initData
+      )
       return L1BTCDepositorNttWithExecutor.attach(
-        proxy.address
+        await proxy.getAddress()
       ) as L1BTCDepositorNttWithExecutor
     }
 
     depositor = await deployDepositorProxy(
-      bridge.address,
+      await bridge.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
     depositorHarness = TestL1BTCDepositorNttWithExecutor.attach(
-      depositor.address
+      await depositor.getAddress()
     ) as TestL1BTCDepositorNttWithExecutor
   })
 
@@ -167,10 +169,10 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       WORMHOLE_CHAIN_DESTINATION
     )
     expect(await depositor.nttManagerWithExecutor()).to.equal(
-      nttManagerWithExecutor.address
+      await nttManagerWithExecutor.getAddress()
     )
     expect(await depositor.underlyingNttManager()).to.equal(
-      underlyingNttManager.address
+      await underlyingNttManager.getAddress()
     )
   })
 
@@ -178,10 +180,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     // The shim has no quote function: it pays the underlying NttManager's
     // delivery price and the executor value out of the attached ETH.
     const [, relayer] = await ethers.getSigners()
-    const executorArgs = buildExecutorArgs(
-      BigNumber.from(70000),
-      relayer.address
-    )
+    const executorArgs = buildExecutorArgs(70000n, relayer.address)
     const feeArgs = buildFeeArgs()
 
     await depositor
@@ -189,13 +188,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       .setExecutorParameters(executorArgs, feeArgs)
 
     const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
-    const expectedQuote = (await underlyingNttManager.MOCK_DELIVERY_PRICE())
-      .add(
-        await underlyingNttManager.chainSpecificPrices(
-          WORMHOLE_CHAIN_DESTINATION
-        )
-      )
-      .add(executorArgs.value)
+    const expectedQuote =
+      (await underlyingNttManager.MOCK_DELIVERY_PRICE()) +
+      (await underlyingNttManager.chainSpecificPrices(
+        WORMHOLE_CHAIN_DESTINATION
+      )) +
+      executorArgs.value
 
     expect(quote).to.equal(expectedQuote)
   })
@@ -213,6 +211,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   it("does not retarget the destination chain once a deposit is initialized", async () => {
     const [, relayer] = await ethers.getSigners()
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -223,7 +222,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     await expect(
       depositor.initializeV2DestinationChain(UPDATED_WORMHOLE_CHAIN_DESTINATION)
-    ).to.be.revertedWith("Deposits already initialized")
+    ).to.be.revertedWith("Destination chain confirmed")
 
     expect(await depositor.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
@@ -242,7 +241,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       WORMHOLE_CHAIN_DESTINATION
     )
     await setLegacyDefaultSupportedChain(
-      upgraded.address,
+      await upgraded.getAddress(),
       UPDATED_WORMHOLE_CHAIN_DESTINATION
     )
     expect(await upgraded.destinationChainId()).to.equal(
@@ -268,13 +267,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       .withArgs(UPDATED_WORMHOLE_CHAIN_DESTINATION, WORMHOLE_CHAIN_DESTINATION)
     await expect(migration)
       .to.emit(upgraded, "BridgeUpdated")
-      .withArgs(codelessBridge, bridge.address)
+      .withArgs(codelessBridge, await bridge.getAddress())
 
     expect(await upgraded.destinationChainId()).to.equal(
       WORMHOLE_CHAIN_DESTINATION
     )
-    expect(await upgraded.bridge()).to.equal(bridge.address)
+    expect(await upgraded.bridge()).to.equal(await bridge.getAddress())
 
+    await upgraded.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await upgraded
       .connect(relayer)
       .initializeDeposit(
@@ -291,7 +291,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   })
 
   it("rejects the V2 migration when the vault reports no Bridge", async () => {
-    await tbtcVault.setBridge(ethers.constants.AddressZero)
+    await tbtcVault.setBridge(ethers.ZeroAddress)
 
     await expect(
       depositor.initializeV2DestinationChain(WORMHOLE_CHAIN_DESTINATION)
@@ -300,14 +300,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("backfills an unset fixed destination chain once during upgrade", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorArgs = buildExecutorArgs(
-      BigNumber.from(70000),
-      relayer.address
-    )
+    const executorArgs = buildExecutorArgs(70000n, relayer.address)
     const feeArgs = buildFeeArgs()
 
     await clearDestinationChainIdSlot(
-      depositor.address,
+      await depositor.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
     expect(await depositor.destinationChainId()).to.equal(0)
@@ -331,13 +328,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       .setExecutorParameters(executorArgs, feeArgs)
 
     const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
-    const expectedQuote = (await underlyingNttManager.MOCK_DELIVERY_PRICE())
-      .add(
-        await underlyingNttManager.chainSpecificPrices(
-          UPDATED_WORMHOLE_CHAIN_DESTINATION
-        )
-      )
-      .add(executorArgs.value)
+    const expectedQuote =
+      (await underlyingNttManager.MOCK_DELIVERY_PRICE()) +
+      (await underlyingNttManager.chainSpecificPrices(
+        UPDATED_WORMHOLE_CHAIN_DESTINATION
+      )) +
+      executorArgs.value
     expect(quote).to.equal(expectedQuote)
 
     await expect(
@@ -349,7 +345,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     const [, relayer] = await ethers.getSigners()
 
     await clearDestinationChainIdSlot(
-      depositor.address,
+      await depositor.getAddress(),
       WORMHOLE_CHAIN_DESTINATION
     )
 
@@ -366,7 +362,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("sets only active default parameters", async () => {
     const [, , platformFeeRecipient] = await ethers.getSigners()
-    const gasLimit = BigNumber.from(800000)
+    const gasLimit = 800000n
     const platformFeeDbps = 100
 
     await expect(
@@ -403,11 +399,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("passes the EVM deposit owner and encoded instructions to NTT with executor", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -422,12 +419,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     const deposit = await bridge.deposits(fixture.expectedDepositKey)
     const [, , depositTxMaxFee] = await bridge.depositParameters()
-    const tbtcAmount = BigNumber.from(deposit.amount)
-      .sub(deposit.treasuryFee)
-      .sub(depositTxMaxFee)
-      .mul(TBTC_SATOSHI_MULTIPLIER)
+    const tbtcAmount =
+      (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+      TBTC_SATOSHI_MULTIPLIER
 
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -440,7 +436,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       })
 
     expect(await nttManagerWithExecutor.lastNttManager()).to.equal(
-      underlyingNttManager.address
+      await underlyingNttManager.getAddress()
     )
     expect(await nttManagerWithExecutor.lastAmount()).to.equal(tbtcAmount)
     expect(await nttManagerWithExecutor.lastRecipientChain()).to.equal(
@@ -465,34 +461,27 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("stages a quote without the relayer delivery", async () => {
       const [, relayer] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        relayer.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, relayer.address)
 
       await depositor
         .connect(relayer)
         .setExecutorParameters(executorArgs, buildFeeArgs())
 
       expect(await depositor.connect(relayer).quoteFinalizeDeposit()).to.equal(
-        (await underlyingNttManager.MOCK_DELIVERY_PRICE())
-          .add(
-            await underlyingNttManager.chainSpecificPrices(
-              WORMHOLE_CHAIN_DESTINATION
-            )
-          )
-          .add(executorArgs.value)
+        (await underlyingNttManager.MOCK_DELIVERY_PRICE()) +
+          (await underlyingNttManager.chainSpecificPrices(
+            WORMHOLE_CHAIN_DESTINATION
+          )) +
+          executorArgs.value
       )
     })
 
     it("finalizes with instructions that skip the relayer delivery", async () => {
       const [, relayer] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        relayer.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, relayer.address)
 
       await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
       await depositor
         .connect(relayer)
         .initializeDeposit(
@@ -502,7 +491,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         )
       await bridge.sweepDeposit(fixture.expectedDepositKey)
       await tbtcToken.mint(
-        depositor.address,
+        await depositor.getAddress(),
         await calculateTbtcAmount(bridge, fixture.expectedDepositKey)
       )
       await depositor
@@ -557,6 +546,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     await depositor.setDestinationChainId(SOLANA_WORMHOLE_CHAIN_ID)
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
 
+    await depositor.confirmDestinationChain(SOLANA_WORMHOLE_CHAIN_ID)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -572,7 +562,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("passes a full 32-byte deposit owner to a non-EVM destination without masking", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
@@ -580,6 +570,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     await nttManagerWithExecutor.setSupportedChain(SUI_WORMHOLE_CHAIN_ID, true)
     await depositor.setDestinationChainId(SUI_WORMHOLE_CHAIN_ID)
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(SUI_WORMHOLE_CHAIN_ID)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -596,7 +587,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -618,7 +609,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("decodes unmarked legacy packed recipients with executor", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
@@ -636,7 +627,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -656,7 +647,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("rejects unmarked legacy packed recipients for a different chain with executor", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
@@ -674,7 +665,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -689,7 +680,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("rejects unmarked legacy recipients an EVM destination cannot receive with executor", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
@@ -707,7 +698,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -722,11 +713,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("reverts when executor payment omits the NTT delivery price", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -738,12 +730,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     const deposit = await bridge.deposits(fixture.expectedDepositKey)
     const [, , depositTxMaxFee] = await bridge.depositParameters()
-    const tbtcAmount = BigNumber.from(deposit.amount)
-      .sub(deposit.treasuryFee)
-      .sub(depositTxMaxFee)
-      .mul(TBTC_SATOSHI_MULTIPLIER)
+    const tbtcAmount =
+      (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+      TBTC_SATOSHI_MULTIPLIER
 
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -757,11 +748,12 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("reverts when the NTT delivery price rose after staging", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -775,7 +767,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -788,31 +780,32 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     // forwards.
     await underlyingNttManager.setChainSpecificPrice(
       WORMHOLE_CHAIN_DESTINATION,
-      (
-        await underlyingNttManager.chainSpecificPrices(
-          WORMHOLE_CHAIN_DESTINATION
-        )
-      ).add(1)
+      (await underlyingNttManager.chainSpecificPrices(
+        WORMHOLE_CHAIN_DESTINATION
+      )) + 1n
     )
     const [, currentNttDeliveryPrice] =
       await underlyingNttManager.quoteDeliveryPrice(
         WORMHOLE_CHAIN_DESTINATION,
         SKIP_RELAYER_TRANSCEIVER_INSTRUCTIONS
       )
-    const forwardedNttPayment = stagedPayment.sub(executorValue)
+    const forwardedNttPayment = stagedPayment - executorValue
 
     await expect(
       depositor
         .connect(relayer)
         .finalizeDeposit(fixture.expectedDepositKey, { value: stagedPayment })
-    ).to.be.revertedWith(
-      `DeliveryPaymentTooLow(${currentNttDeliveryPrice}, ${forwardedNttPayment})`
     )
+      .to.be.revertedWithCustomError(
+        nttManagerWithExecutor,
+        "DeliveryPaymentTooLow"
+      )
+      .withArgs(currentNttDeliveryPrice, forwardedNttPayment)
   })
 
   it("forces platform fee payments to the configured platform recipient", async () => {
     const [, relayer, platformFeeRecipient] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = {
       dbps: 100,
@@ -823,6 +816,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     await depositor.setDefaultPlatformFeeDbps(feeArgs.dbps)
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -834,12 +828,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     const deposit = await bridge.deposits(fixture.expectedDepositKey)
     const [, , depositTxMaxFee] = await bridge.depositParameters()
-    const tbtcAmount = BigNumber.from(deposit.amount)
-      .sub(deposit.treasuryFee)
-      .sub(depositTxMaxFee)
-      .mul(TBTC_SATOSHI_MULTIPLIER)
+    const tbtcAmount =
+      (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+      TBTC_SATOSHI_MULTIPLIER
 
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -859,15 +852,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("defaults the destination refund to the deposit recipient", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
-    expect(await depositor.destinationRefundAddress()).to.equal(
-      ethers.constants.HashZero
-    )
+    expect(await depositor.destinationRefundAddress()).to.equal(ethers.ZeroHash)
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -881,7 +873,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -901,19 +893,20 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
   it("routes the destination refund to the configured refund address", async () => {
     const [, relayer] = await ethers.getSigners()
-    const executorValue = BigNumber.from(70000)
+    const executorValue = 70000n
     const executorArgs = buildExecutorArgs(executorValue, relayer.address)
     const feeArgs = buildFeeArgs()
 
     const configuredRefund = `0x${"ab".repeat(32)}`
     await expect(depositor.setDestinationRefundAddress(configuredRefund))
       .to.emit(depositor, "DestinationRefundAddressUpdated")
-      .withArgs(ethers.constants.HashZero, configuredRefund)
+      .withArgs(ethers.ZeroHash, configuredRefund)
     expect(await depositor.destinationRefundAddress()).to.equal(
       configuredRefund
     )
 
     await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
     await depositor
       .connect(relayer)
       .initializeDeposit(
@@ -927,7 +920,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       bridge,
       fixture.expectedDepositKey
     )
-    await tbtcToken.mint(depositor.address, tbtcAmount)
+    await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     await depositor
       .connect(relayer)
       .setExecutorParameters(executorArgs, feeArgs)
@@ -953,10 +946,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   describe("executor parameter management", () => {
     it("refreshes existing nonce for same user before expiry", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
 
       await depositor.connect(user).setExecutorParameters(executorArgs, feeArgs)
@@ -971,7 +961,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         .withArgs(
           user.address,
           nonce1,
-          ethers.utils.arrayify(executorArgs.signedQuote).length,
+          ethers.getBytes(executorArgs.signedQuote).length,
           executorArgs.value
         )
 
@@ -983,16 +973,13 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("mints new nonce for same user after expiry", async () => {
       const [owner, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
 
       await depositor.connect(user).setExecutorParameters(executorArgs, feeArgs)
 
       const expiry = await depositor.parameterExpirationTime()
-      await helpers.time.increaseTime(expiry.add(1).toNumber())
+      await helpers.time.increaseTime(Number(expiry + 1n))
       await ethers.provider.send("evm_mine", [])
 
       await expect(
@@ -1000,15 +987,13 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       ).to.emit(depositor, "ExecutorParametersSet")
     })
 
-    it("reverts finalize if parameters expired", async () => {
+    it("rejects expired parameters for quoting and finalization", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
 
       await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
       await depositor
         .connect(user)
         .initializeDeposit(
@@ -1022,13 +1007,18 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         bridge,
         fixture.expectedDepositKey
       )
-      await tbtcToken.mint(depositor.address, tbtcAmount)
+      await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
       await depositor.connect(user).setExecutorParameters(executorArgs, feeArgs)
 
       const expiry = await depositor.parameterExpirationTime()
-      await helpers.time.increaseTime(expiry.add(1).toNumber())
+      await helpers.time.increaseTime(Number(expiry + 1n))
       await ethers.provider.send("evm_mine", [])
 
+      await expect(
+        depositor.connect(user).quoteFinalizeDeposit()
+      ).to.be.revertedWith("Executor parameters expired")
+      expect((await depositor.connect(user).areExecutorParametersSet()).isSet)
+        .to.be.false
       await expect(
         depositor.connect(user).finalizeDeposit(fixture.expectedDepositKey)
       ).to.be.revertedWith("Executor parameters expired")
@@ -1036,14 +1026,8 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("isolates nonce state between different users", async () => {
       const [, user1, user2] = await ethers.getSigners()
-      const executorArgs1 = buildExecutorArgs(
-        BigNumber.from(70000),
-        user1.address
-      )
-      const executorArgs2 = buildExecutorArgs(
-        BigNumber.from(80000),
-        user2.address
-      )
+      const executorArgs1 = buildExecutorArgs(70000n, user1.address)
+      const executorArgs2 = buildExecutorArgs(80000n, user2.address)
       const feeArgs = buildFeeArgs()
 
       await depositor
@@ -1084,10 +1068,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("clears own executor parameters", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
 
       await depositor.connect(user).setExecutorParameters(executorArgs, feeArgs)
@@ -1110,18 +1091,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   describe("retrieveTokens", () => {
     it("allows owner to retrieve tokens", async () => {
       const [owner, , recipient] = await ethers.getSigners()
-      await tbtcToken.mint(depositor.address, BigNumber.from(1000))
+      await tbtcToken.mint(await depositor.getAddress(), 1000n)
 
       const initialBalance = await tbtcToken.balanceOf(recipient.address)
       await depositor
         .connect(owner)
-        .retrieveTokens(
-          tbtcToken.address,
-          recipient.address,
-          BigNumber.from(1000)
-        )
+        .retrieveTokens(await tbtcToken.getAddress(), recipient.address, 1000n)
       expect(await tbtcToken.balanceOf(recipient.address)).to.equal(
-        initialBalance.add(1000)
+        initialBalance + 1000n
       )
     })
 
@@ -1130,11 +1107,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       await expect(
         depositor
           .connect(nonOwner)
-          .retrieveTokens(
-            tbtcToken.address,
-            nonOwner.address,
-            BigNumber.from(1000)
-          )
+          .retrieveTokens(await tbtcToken.getAddress(), nonOwner.address, 1000n)
       ).to.be.revertedWith("Ownable: caller is not the owner")
     })
   })
@@ -1146,16 +1119,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         depositor.connect(owner).updateUnderlyingNttManager(newManager.address)
       )
         .to.emit(depositor, "UnderlyingNttManagerUpdated")
-        .withArgs(underlyingNttManager.address, newManager.address)
+        .withArgs(await underlyingNttManager.getAddress(), newManager.address)
 
       expect(await depositor.underlyingNttManager()).to.equal(
         newManager.address
       )
 
       await expect(
-        depositor
-          .connect(owner)
-          .updateUnderlyingNttManager(ethers.constants.AddressZero)
+        depositor.connect(owner).updateUnderlyingNttManager(ethers.ZeroAddress)
       ).to.be.revertedWith("NTT Manager address cannot be zero")
     })
 
@@ -1167,7 +1138,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
           .updateNttManagerWithExecutor(newManager.address)
       )
         .to.emit(depositor, "NttManagerWithExecutorUpdated")
-        .withArgs(nttManagerWithExecutor.address, newManager.address)
+        .withArgs(await nttManagerWithExecutor.getAddress(), newManager.address)
 
       expect(await depositor.nttManagerWithExecutor()).to.equal(
         newManager.address
@@ -1176,7 +1147,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       await expect(
         depositor
           .connect(owner)
-          .updateNttManagerWithExecutor(ethers.constants.AddressZero)
+          .updateNttManagerWithExecutor(ethers.ZeroAddress)
       ).to.be.revertedWith("Address cannot be zero")
     })
 
@@ -1196,10 +1167,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
   describe("setExecutorParameters input validation", () => {
     it("reverts if empty signed quote", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       executorArgs.signedQuote = "0x"
       const feeArgs = buildFeeArgs()
 
@@ -1212,10 +1180,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("reverts if refund address mismatch", async () => {
       const [, user, other] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        other.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, other.address)
       const feeArgs = buildFeeArgs()
 
       await expect(
@@ -1225,10 +1190,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("reverts if fee exceeds maximum", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
       feeArgs.dbps = 10001 // Assuming MAX is 10000
 
@@ -1239,10 +1201,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
     it("reverts if fee does not equal default", async () => {
       const [, user] = await ethers.getSigners()
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
       feeArgs.dbps += 1
 
@@ -1257,10 +1216,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         WORMHOLE_CHAIN_DESTINATION,
         false
       )
-      const executorArgs = buildExecutorArgs(
-        BigNumber.from(70000),
-        user.address
-      )
+      const executorArgs = buildExecutorArgs(70000n, user.address)
       const feeArgs = buildFeeArgs()
 
       await expect(
@@ -1296,7 +1252,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       await expect(
         depositor
           .connect(owner)
-          .setDefaultPlatformFeeRecipient(ethers.constants.AddressZero)
+          .setDefaultPlatformFeeRecipient(ethers.ZeroAddress)
       ).to.be.revertedWith(
         "Recipient address cannot be zero when platform fee is set"
       )
@@ -1325,7 +1281,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       await expect(
         depositor
           .connect(owner)
-          .setDefaultParameters(800000, 100, ethers.constants.AddressZero)
+          .setDefaultParameters(800000, 100, ethers.ZeroAddress)
       ).to.be.revertedWith(
         "Platform fee recipient cannot be zero when platform fee is set"
       )
@@ -1363,10 +1319,11 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       )
     })
 
-    it("locks once the first deposit has been initialized", async () => {
+    it("keeps the destination locked after an open deposit", async () => {
       const [, relayer] = await ethers.getSigners()
 
       await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
       await depositor
         .connect(relayer)
         .initializeDeposit(
@@ -1377,14 +1334,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
       await expect(
         depositor.setDestinationChainId(UPDATED_WORMHOLE_CHAIN_DESTINATION)
-      ).to.be.revertedWith("Deposits already initialized")
+      ).to.be.revertedWith("Destination chain confirmed")
     })
   })
 
   describe("executor finalize path revalidation", () => {
     it("reverts finalization when the destination chain was retargeted after staging", async () => {
       const [, relayer] = await ethers.getSigners()
-      const executorValue = BigNumber.from(70000)
+      const executorValue = 70000n
       const executorArgs = buildExecutorArgs(executorValue, relayer.address)
       const feeArgs = buildFeeArgs()
 
@@ -1392,12 +1349,15 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         .connect(relayer)
         .setExecutorParameters(executorArgs, feeArgs)
 
-      // Retarget the destination chain before any deposit has been
-      // initialized -- setDestinationChainId locks permanently once the
-      // first deposit exists.
+      const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
+
+      // Retarget the destination before confirming it for public deposits.
       await depositor.setDestinationChainId(UPDATED_WORMHOLE_CHAIN_DESTINATION)
 
       await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await depositor.confirmDestinationChain(
+        UPDATED_WORMHOLE_CHAIN_DESTINATION
+      )
       await depositor
         .connect(relayer)
         .initializeDeposit(
@@ -1411,9 +1371,13 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         bridge,
         fixture.expectedDepositKey
       )
-      await tbtcToken.mint(depositor.address, tbtcAmount)
+      await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
 
-      const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
+      await expect(
+        depositor.connect(relayer).quoteFinalizeDeposit()
+      ).to.be.revertedWith(
+        "Executor parameters bound to a different destination chain"
+      )
       await expect(
         depositor
           .connect(relayer)
@@ -1423,24 +1387,35 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       )
     })
 
-    it("reverts finalization when the default platform fee changed after staging", async () => {
+    it("requires re-staging after a change to the platform fee rate or recipient", async () => {
       const [owner, relayer, platformFeeRecipient] = await ethers.getSigners()
-      const executorValue = BigNumber.from(70000)
-      const executorArgs = buildExecutorArgs(executorValue, relayer.address)
+      const executorArgs = buildExecutorArgs(70000n, relayer.address)
       const feeArgs = buildFeeArgs()
 
       await depositor
         .connect(relayer)
         .setExecutorParameters(executorArgs, feeArgs)
+      const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
 
-      // Owner changes the live default platform fee after parameters were
-      // staged, so the staged fee no longer matches the current default.
+      // A recipient-only change invalidates the stage even at the same rate.
       await depositor
         .connect(owner)
         .setDefaultPlatformFeeRecipient(platformFeeRecipient.address)
+      await expect(
+        depositor.connect(relayer).quoteFinalizeDeposit()
+      ).to.be.revertedWith("Fee no longer matches current default")
+      await depositor
+        .connect(relayer)
+        .setExecutorParameters(executorArgs, feeArgs)
+      expect(await depositor.connect(relayer).quoteFinalizeDeposit()).to.equal(
+        quote
+      )
+
+      // A rate-only change requires fresh terms as well.
       await depositor.connect(owner).setDefaultPlatformFeeDbps(100)
 
       await bridge.setNextDepositKey(fixture.expectedDepositKey)
+      await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
       await depositor
         .connect(relayer)
         .initializeDeposit(
@@ -1454,14 +1429,42 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         bridge,
         fixture.expectedDepositKey
       )
-      await tbtcToken.mint(depositor.address, tbtcAmount)
+      await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
 
-      const quote = await depositor.connect(relayer).quoteFinalizeDeposit()
+      await expect(
+        depositor.connect(relayer).quoteFinalizeDeposit()
+      ).to.be.revertedWith("Fee no longer matches current default")
+      expect(
+        (await depositor.connect(relayer).areExecutorParametersSet()).isSet
+      ).to.be.false
+      expect(
+        (await depositor.getUserWorkflowStatus(relayer.address))
+          .hasActiveWorkflow
+      ).to.be.false
+      expect(
+        (await depositor.getUserWorkflowInfo(relayer.address)).timeRemaining
+      ).to.equal(0)
+      expect(await depositor.canUserStartNewWorkflow(relayer.address)).to.be
+        .true
       await expect(
         depositor
           .connect(relayer)
           .finalizeDeposit(fixture.expectedDepositKey, { value: quote })
       ).to.be.revertedWith("Fee no longer matches current default")
+
+      await expect(
+        depositor
+          .connect(relayer)
+          .setExecutorParameters(executorArgs, { ...feeArgs, dbps: 100 })
+      ).to.emit(depositor, "ExecutorParametersRefreshed")
+      const refreshed = await depositor.connect(relayer).quoteFinalizeDeposit()
+      await depositor
+        .connect(relayer)
+        .finalizeDeposit(fixture.expectedDepositKey, { value: refreshed })
+      expect(await nttManagerWithExecutor.lastFeeDbps()).to.equal(100)
+      expect(await nttManagerWithExecutor.lastFeePayee()).to.equal(
+        platformFeeRecipient.address
+      )
     })
   })
 
@@ -1471,15 +1474,19 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     // `finalizeDeposit`. These tests confirm that refund cannot be used to
     // re-enter `finalizeDeposit` and either double-finalize the same deposit
     // or replay staged executor parameters against a second one.
+    beforeEach(async () => {
+      await depositor.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    })
+
     const decodeRevertReason = (data: string): string => {
       if (!data || data.length < 138) return ""
       const reasonData = `0x${data.slice(10)}`
-      return ethers.utils.defaultAbiCoder.decode(["string"], reasonData)[0]
+      return ethers.AbiCoder.defaultAbiCoder().decode(["string"], reasonData)[0]
     }
 
     const signedQuote = `0x${"1".repeat(128)}`
     const instructions = `0x${"2".repeat(64)}`
-    const executorValue = ethers.utils.parseEther("0.01")
+    const executorValue = ethers.parseEther("0.01")
 
     // The depositor computes the real deposit key on-chain as
     // `keccak256(hash256(fundingTx) | fundingOutputIndex)` (see
@@ -1499,9 +1506,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         "MaliciousReentrantRefundReceiver"
       )
       const maliciousReceiver = (await MaliciousFactory.deploy(
-        depositor.address
+        await depositor.getAddress()
       )) as MaliciousReentrantRefundReceiver
-      await maliciousReceiver.deployed()
+      await maliciousReceiver.waitForDeployment()
       return maliciousReceiver
     }
 
@@ -1515,7 +1522,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     }
 
     const quoteRequiredPayment = async () =>
-      (await quoteNttDeliveryPrice()).add(executorValue)
+      (await quoteNttDeliveryPrice()) + executorValue
 
     // A delivery price drop after staging leaves an excess that the shim
     // refunds to the staging caller.
@@ -1538,7 +1545,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         )
       await bridge.sweepDeposit(depositKey)
       const tbtcAmount = await calculateTbtcAmount(bridge, depositKey)
-      await tbtcToken.mint(depositor.address, tbtcAmount)
+      await tbtcToken.mint(await depositor.getAddress(), tbtcAmount)
     }
 
     it("should prevent reentrancy during ETH refund step when attacking same deposit", async () => {
@@ -1554,11 +1561,9 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       const requiredPayment = await quoteRequiredPayment()
       await initializeAndFundDeposit(1, depositKey)
       await lowerNttDeliveryPrice()
-      const priceDrop = stagedNttDeliveryPrice.sub(
-        await quoteNttDeliveryPrice()
-      )
+      const priceDrop = stagedNttDeliveryPrice - (await quoteNttDeliveryPrice())
       const balanceBefore = await ethers.provider.getBalance(
-        maliciousReceiver.address
+        await maliciousReceiver.getAddress()
       )
 
       // Configure the malicious receiver to re-enter finalizeDeposit on the
@@ -1578,8 +1583,8 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       expect(revertReason).to.equal("Wrong deposit state")
       // The shim charges the current NTT quote and refunds only the rest.
       expect(
-        await ethers.provider.getBalance(maliciousReceiver.address)
-      ).to.equal(balanceBefore.add(priceDrop))
+        await ethers.provider.getBalance(await maliciousReceiver.getAddress())
+      ).to.equal(balanceBefore + priceDrop)
     })
 
     it("should prevent reentrancy parameter reuse during ETH refund step on second deposit", async () => {
@@ -1644,8 +1649,8 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
     context("when the finalizer is reimbursed", () => {
       // Large next to the gas cost of a finalization, so the pool payout
       // shows whether the refunded price drop was reimbursed as well.
-      const stagedChainPrice = ethers.utils.parseEther("0.5")
-      const gasPrice = ethers.utils.parseUnits("1", "gwei")
+      const stagedChainPrice = ethers.parseEther("0.5")
+      const gasPrice = ethers.parseUnits("1", "gwei")
       const gasLimit = 2_000_000
 
       let reimbursementPool: ReimbursementPool
@@ -1670,12 +1675,14 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         reimbursementPool = (await (
           await ethers.getContractFactory("ReimbursementPool")
         ).deploy(10000, gasPrice)) as ReimbursementPool
-        await reimbursementPool.authorize(depositor.address)
+        await reimbursementPool.authorize(await depositor.getAddress())
         await owner.sendTransaction({
-          to: reimbursementPool.address,
-          value: ethers.utils.parseEther("2"),
+          to: await reimbursementPool.getAddress(),
+          value: ethers.parseEther("2"),
         })
-        await depositor.updateReimbursementPool(reimbursementPool.address)
+        await depositor.updateReimbursementPool(
+          await reimbursementPool.getAddress()
+        )
         await depositor.updateReimbursementAuthorization(relayer.address, true)
       })
 
@@ -1695,26 +1702,28 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
       // Finalizes as the relayer and returns what the pool paid it.
       const finalizeAndMeasurePayout = async (
         depositKey: string,
-        payment: BigNumber
+        payment: bigint
       ) => {
         const [, relayer] = await ethers.getSigners()
         const poolBalanceBefore = await ethers.provider.getBalance(
-          reimbursementPool.address
+          await reimbursementPool.getAddress()
         )
         await depositor
           .connect(relayer)
           .finalizeDeposit(depositKey, { value: payment, gasPrice, gasLimit })
-        return poolBalanceBefore.sub(
-          await ethers.provider.getBalance(reimbursementPool.address)
+        return (
+          poolBalanceBefore -
+          (await ethers.provider.getBalance(
+            await reimbursementPool.getAddress()
+          ))
         )
       }
 
       // The most the pool can add for gas: everything the transaction may
       // burn plus the depositor's finalization gas offset.
       const gasCostBound = async () =>
-        BigNumber.from(gasLimit)
-          .add(await depositor.finalizeDepositGasOffset())
-          .mul(gasPrice)
+        (BigInt(gasLimit) + (await depositor.finalizeDepositGasOffset())) *
+        gasPrice
 
       it("reimburses only the net delivery payment after a price drop", async () => {
         const stagedPayment = await stageExecutorParameters()
@@ -1728,7 +1737,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
 
         expect(payout).to.be.gte(netPayment)
         expect(payout).to.be.lt(stagedPayment)
-        expect(payout.sub(netPayment)).to.be.lte(await gasCostBound())
+        expect(payout - netPayment).to.be.lte(await gasCostBound())
       })
 
       it("reimburses the full payment when the price holds", async () => {
@@ -1740,13 +1749,13 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         )
 
         expect(payout).to.be.gte(stagedPayment)
-        expect(payout.sub(stagedPayment)).to.be.lte(await gasCostBound())
+        expect(payout - stagedPayment).to.be.lte(await gasCostBound())
       })
 
       it("reimburses a finalization re-entered from the shim's refund only for its own payment", async () => {
         const maliciousReceiver = await deployMaliciousReceiver()
         await depositor.updateReimbursementAuthorization(
-          maliciousReceiver.address,
+          await maliciousReceiver.getAddress(),
           true
         )
         await maliciousReceiver.stageExecutorParameters(
@@ -1767,7 +1776,7 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         )
         await maliciousReceiver.setRestageBeforeAttack(true)
         const poolBalanceBefore = await ethers.provider.getBalance(
-          reimbursementPool.address
+          await reimbursementPool.getAddress()
         )
 
         await maliciousReceiver.finalize(DEPOSIT_KEY_OUTPUT_INDEX_1, {
@@ -1776,15 +1785,15 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
           gasLimit,
         })
 
-        const payout = poolBalanceBefore.sub(
-          await ethers.provider.getBalance(reimbursementPool.address)
-        )
+        const payout =
+          poolBalanceBefore -
+          (await ethers.provider.getBalance(
+            await reimbursementPool.getAddress()
+          ))
         expect(await maliciousReceiver.attackSucceeded()).to.be.true
-        expect(payout).to.be.gte(netPayment.mul(2))
+        expect(payout).to.be.gte(netPayment * 2n)
         expect(payout).to.be.lt(stagedPayment)
-        expect(payout.sub(netPayment.mul(2))).to.be.lte(
-          (await gasCostBound()).mul(2)
-        )
+        expect(payout - netPayment * 2n).to.be.lte((await gasCostBound()) * 2n)
       })
 
       it("does not carry a price drop over to the next finalization", async () => {
@@ -1802,16 +1811,13 @@ describe("L1BTCDepositorNttWithExecutor fixed destination", () => {
         )
 
         expect(payout).to.be.gte(stagedPayment)
-        expect(payout.sub(stagedPayment)).to.be.lte(await gasCostBound())
+        expect(payout - stagedPayment).to.be.lte(await gasCostBound())
       })
     })
   })
 })
 
-function buildExecutorArgs(
-  value: BigNumber,
-  refundAddress = ethers.constants.AddressZero
-) {
+function buildExecutorArgs(value: bigint, refundAddress = ethers.ZeroAddress) {
   return {
     value,
     refundAddress,
@@ -1823,7 +1829,7 @@ function buildExecutorArgs(
 function buildFeeArgs() {
   return {
     dbps: 0,
-    payee: ethers.constants.AddressZero,
+    payee: ethers.ZeroAddress,
   }
 }
 
@@ -1834,10 +1840,10 @@ async function calculateTbtcAmount(
   const deposit = await bridge.deposits(depositKey)
   const [, , depositTxMaxFee] = await bridge.depositParameters()
 
-  return BigNumber.from(deposit.amount)
-    .sub(deposit.treasuryFee)
-    .sub(depositTxMaxFee)
-    .mul(TBTC_SATOSHI_MULTIPLIER)
+  return (
+    (deposit.amount - deposit.treasuryFee - depositTxMaxFee) *
+    TBTC_SATOSHI_MULTIPLIER
+  )
 }
 
 async function setLegacyDefaultSupportedChain(
@@ -1846,8 +1852,8 @@ async function setLegacyDefaultSupportedChain(
 ) {
   await ethers.provider.send("hardhat_setStorageAt", [
     contractAddress,
-    ethers.utils.hexValue(LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT),
-    ethers.utils.hexZeroPad(BigNumber.from(chainId).toHexString(), 32),
+    ethers.toQuantity(LEGACY_DEFAULT_SUPPORTED_CHAIN_SLOT),
+    ethers.zeroPadValue(ethers.toBeHex(chainId), 32),
   ])
 }
 
@@ -1857,24 +1863,21 @@ async function clearDestinationChainIdSlot(
 ) {
   const destinationChainIdSlot = await findStorageSlot(
     contractAddress,
-    ethers.utils.hexZeroPad(
-      BigNumber.from(currentDestinationChainId).toHexString(),
-      32
-    )
+    ethers.zeroPadValue(ethers.toBeHex(currentDestinationChainId), 32)
   )
 
   await ethers.provider.send("hardhat_setStorageAt", [
     contractAddress,
     destinationChainIdSlot,
-    ethers.constants.HashZero,
+    ethers.ZeroHash,
   ])
 }
 
 async function findStorageSlot(contractAddress: string, expectedValue: string) {
   const storageSlots = await Promise.all(
     Array.from({ length: 300 }, async (_, slot) => {
-      const slotKey = ethers.utils.hexValue(slot)
-      const value = await ethers.provider.getStorageAt(contractAddress, slotKey)
+      const slotKey = ethers.toQuantity(slot)
+      const value = await ethers.provider.getStorage(contractAddress, slotKey)
 
       return { slotKey, value }
     })

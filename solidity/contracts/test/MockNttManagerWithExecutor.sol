@@ -149,11 +149,10 @@ contract MockNttManagerWithExecutor {
     }
 
     /// @notice Calculate fee matching real implementation
-    function calculateFee(uint256 amount, uint16 dbps)
-        public
-        pure
-        returns (uint256 fee)
-    {
+    function calculateFee(
+        uint256 amount,
+        uint16 dbps
+    ) public pure returns (uint256 fee) {
         unchecked {
             uint256 q = amount / 100000;
             uint256 r = amount % 100000;
