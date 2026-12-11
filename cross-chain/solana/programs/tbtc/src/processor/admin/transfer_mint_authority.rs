@@ -52,8 +52,9 @@ pub struct TransferMintAuthority<'info> {
     )]
     guardian: Signer<'info>,
 
-    /// CHECK: Target SPL mint authority, typically the Wormhole NTT token authority PDA
+    /// Target SPL mint authority, typically the Wormhole NTT token authority PDA
     /// or a Token Program multisig that includes that PDA.
+    /// CHECK: The two signers choose the non-default SPL authority by its address.
     #[account(
         constraint = new_authority.key() != Pubkey::default()
             @ TbtcError::NewMintAuthorityCannotBeDefault
