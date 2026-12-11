@@ -109,11 +109,8 @@ contract L1BTCDepositorNtt is AbstractFixedDestinationNttDepositor {
     ///      the cost of one extra SSTORE per deposit on this contract only.
     mapping(uint256 => bool) public fixedDestinationDeposits;
 
-    /// @notice One-shot lock preventing further corrections to the fixed
-    ///         destination chain once the first deposit has been
-    ///         initialized.
-    /// @dev Set by `_lockDestinationChain` inside `_afterDepositInitialized`.
-    bool private destinationChainLocked;
+    /// @notice Whether the owner has confirmed the route for permissionless deposits.
+    bool public destinationChainLocked;
 
     /// @notice Emitted when tokens are transferred via NTT Hub-and-Spoke framework
     /// @param amount Amount of tBTC transferred and locked on L1

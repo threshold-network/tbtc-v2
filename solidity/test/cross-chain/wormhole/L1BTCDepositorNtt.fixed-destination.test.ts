@@ -145,6 +145,53 @@ describe("L1BTCDepositorNtt fixed destination", () => {
     )
   })
 
+  it("keeps the correction window open until the owner confirms the destination", async () => {
+    const [, relayer] = await ethers.getSigners()
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    const reveal = () =>
+      l1BtcDepositorNtt
+        .connect(relayer)
+        .initializeDeposit(
+          fixture.fundingTx,
+          fixture.reveal,
+          destinationChainDepositOwner
+        )
+
+    await expect(reveal()).to.be.revertedWith("Destination unconfirmed")
+    expect(await bridge.wasInitializeDepositCalled()).to.be.false
+    await expect(
+      l1BtcDepositorNtt
+        .connect(relayer)
+        .confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Ownable: caller is not the owner")
+
+    await l1BtcDepositorNtt.setDestinationChainId(
+      UPDATED_WORMHOLE_CHAIN_DESTINATION
+    )
+    await expect(
+      l1BtcDepositorNtt.confirmDestinationChain(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Unexpected destination")
+    await expect(reveal()).to.be.revertedWith("Destination unconfirmed")
+    await expect(
+      l1BtcDepositorNtt.confirmDestinationChain(
+        UPDATED_WORMHOLE_CHAIN_DESTINATION
+      )
+    )
+      .to.emit(l1BtcDepositorNtt, "DestinationChainConfirmed")
+      .withArgs(UPDATED_WORMHOLE_CHAIN_DESTINATION)
+
+    expect(await l1BtcDepositorNtt.destinationChainLocked()).to.be.true
+    await expect(
+      l1BtcDepositorNtt.setDestinationChainId(WORMHOLE_CHAIN_DESTINATION)
+    ).to.be.revertedWith("Destination chain confirmed")
+    await reveal()
+    expect(
+      await l1BtcDepositorNtt.fixedDestinationDeposits(
+        fixture.expectedDepositKey
+      )
+    ).to.be.true
+  })
+
   it("backfills an unset fixed destination chain once during upgrade", async () => {
     await clearDestinationChainIdSlot(
       await l1BtcDepositorNtt.getAddress(),
@@ -192,6 +239,40 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         destinationChainDepositOwner
       )
     ).to.be.revertedWith("Destination chain not configured")
+  })
+
+  it("bridges whole satoshis after deducting a fractional optimistic minting fee", async () => {
+    const feeDivisor = 3000n
+    await tbtcVault.setOptimisticMintingFeeDivisor(feeDivisor)
+    await bridge.setNextDepositKey(fixture.expectedDepositKey)
+    await l1BtcDepositorNtt.initializeDeposit(
+      fixture.fundingTx,
+      fixture.reveal,
+      destinationChainDepositOwner
+    )
+    const deposit = await bridge.deposits(fixture.expectedDepositKey)
+    const amountAfterTreasury =
+      (deposit.amount - deposit.treasuryFee) * TBTC_SATOSHI_MULTIPLIER
+    await tbtcVault.setDepositInfo(
+      fixture.expectedDepositKey,
+      l1BtcDepositorNtt.target,
+      amountAfterTreasury
+    )
+    const minted = amountAfterTreasury - amountAfterTreasury / feeDivisor
+    await tbtcToken.mint(l1BtcDepositorNtt.target, minted)
+
+    const [, , txMaxFeeSat] = await bridge.depositParameters()
+    const amountAfterFees = minted - txMaxFeeSat * TBTC_SATOSHI_MULTIPLIER
+    const dust = amountAfterFees % TBTC_SATOSHI_MULTIPLIER
+    expect(dust).to.be.gt(0)
+    const transferable = amountAfterFees - dust
+    await l1BtcDepositorNtt.finalizeDeposit(fixture.expectedDepositKey, {
+      value: await l1BtcDepositorNtt.quoteFinalizeDeposit(),
+    })
+    expect(await nttManager.lastAmount()).to.equal(transferable)
+    expect(
+      await tbtcToken.allowance(l1BtcDepositorNtt.target, nttManager.target)
+    ).to.equal(transferable)
   })
 
   it("passes the full 32-byte deposit owner to NTT without masking", async () => {
@@ -466,7 +547,7 @@ describe("L1BTCDepositorNtt fixed destination", () => {
         l1BtcDepositorNtt.setDestinationChainId(
           UPDATED_WORMHOLE_CHAIN_DESTINATION
         )
-      ).to.be.revertedWith("Deposits already initialized")
+      ).to.be.revertedWith("Destination chain confirmed")
     })
   })
 })
