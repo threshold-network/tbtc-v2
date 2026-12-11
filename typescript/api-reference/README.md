@@ -178,9 +178,14 @@
 - [backoffRetrier](README.md#backoffretrier)
 - [chainIdFromSigner](README.md#chainidfromsigner)
 - [computeElectrumScriptHash](README.md#computeelectrumscripthash)
+- [decodeDestinationReceiver](README.md#decodedestinationreceiver)
+- [encodeDestinationReceiver](README.md#encodedestinationreceiver)
 - [ethereumAddressFromSigner](README.md#ethereumaddressfromsigner)
 - [ethereumCrossChainContractsLoader](README.md#ethereumcrosschaincontractsloader)
 - [extractBitcoinRawTxVectors](README.md#extractbitcoinrawtxvectors)
+- [getChainIdFromEncodedReceiver](README.md#getchainidfromencodedreceiver)
+- [getRecipientFromEncodedReceiver](README.md#getrecipientfromencodedreceiver)
+- [isValidEncodedReceiver](README.md#isvalidencodedreceiver)
 - [isValidNttRecipient](README.md#isvalidnttrecipient)
 - [loadArbitrumCrossChainContracts](README.md#loadarbitrumcrosschaincontracts)
 - [loadArbitrumCrossChainInterfaces](README.md#loadarbitrumcrosschaininterfaces)
@@ -1160,7 +1165,7 @@ routes and Native Token Transfer (NTT) peers.
 **`Example`**
 
 ```typescript
-import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2"
+import { WORMHOLE_CHAIN_IDS, Chains } from "@keep-network/tbtc-v2.ts"
 
 const baseWormholeChain = WORMHOLE_CHAIN_IDS[Chains.Base.BaseSepolia]
 ```
@@ -1385,6 +1390,69 @@ Electrum script hash as a hex string.
 
 ___
 
+### decodeDestinationReceiver
+
+▸ **decodeDestinationReceiver**(`encodedReceiver`): `Object`
+
+Reads the chain ID and recipient from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`Object`
+
+The encoded Wormhole chain ID and hex recipient.
+
+| Name | Type |
+| :------ | :------ |
+| `chainId` | `number` |
+| `recipient` | `string` |
+
+**`Deprecated`**
+
+Fixed-destination depositors store the chain ID in their
+configuration and the full recipient in the extra data.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:88](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L88)
+
+___
+
+### encodeDestinationReceiver
+
+▸ **encodeDestinationReceiver**(`chainId`, `recipient`): [`Hex`](classes/Hex.md)
+
+Packs the Wormhole chain ID and a 20-byte recipient for legacy depositors.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `chainId` | `number` | The legacy depositor's uint16 Wormhole chain ID. |
+| `recipient` | `string` | A 20-byte address prefixed with 0x. |
+
+#### Returns
+
+[`Hex`](classes/Hex.md)
+
+The legacy 32-byte packed receiver.
+
+**`Deprecated`**
+
+Use `normalizeNttRecipient` for fixed-destination deposits.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:66](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L66)
+
+___
+
 ### ethereumAddressFromSigner
 
 ▸ **ethereumAddressFromSigner**(`signer`): `Promise`\<[`EthereumAddress`](classes/EthereumAddress.md) \| `undefined`\>
@@ -1473,6 +1541,90 @@ Transaction data with fields represented as un-prefixed hex strings.
 
 ___
 
+### getChainIdFromEncodedReceiver
+
+▸ **getChainIdFromEncodedReceiver**(`encodedReceiver`): `number`
+
+Reads the chain ID from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`number`
+
+The Wormhole chain ID in the first two bytes.
+
+**`Deprecated`**
+
+Read the fixed-destination depositor's configured chain ID.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:133](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L133)
+
+___
+
+### getRecipientFromEncodedReceiver
+
+▸ **getRecipientFromEncodedReceiver**(`encodedReceiver`): `string`
+
+Reads the recipient from a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The 32-byte packed deposit extra data. |
+
+#### Returns
+
+`string`
+
+The hex recipient from the low 30 bytes.
+
+**`Deprecated`**
+
+Fixed-destination deposits carry the full recipient as extra data.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:145](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L145)
+
+___
+
+### isValidEncodedReceiver
+
+▸ **isValidEncodedReceiver**(`encodedReceiver`): `boolean`
+
+Checks the encoding of a legacy packed receiver.
+
+#### Parameters
+
+| Name | Type | Description |
+| :------ | :------ | :------ |
+| `encodedReceiver` | `string` \| [`Hex`](classes/Hex.md) | The packed deposit extra data to check. |
+
+#### Returns
+
+`boolean`
+
+True if the input encodes 32 bytes of hex.
+
+**`Deprecated`**
+
+Use `isValidNttRecipient` for fixed-destination deposits.
+
+#### Defined in
+
+[src/lib/utils/ntt.ts:115](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L115)
+
+___
+
 ### isValidNttRecipient
 
 ▸ **isValidNttRecipient**(`recipient`): `boolean`
@@ -1493,7 +1645,7 @@ True if the recipient is a 20-byte address or 32-byte Wormhole recipient.
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:48](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L48)
+[src/lib/utils/ntt.ts:50](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L50)
 
 ___
 
@@ -1734,6 +1886,8 @@ ___
 ▸ **normalizeNttRecipient**(`recipient`): [`Hex`](classes/Hex.md)
 
 Normalizes an NTT recipient into the bytes32 format expected by Wormhole NTT.
+This helper checks hex and length. Before funding, verify the intended
+recipient for the destination and the depositor's confirmed route on L1.
 
 #### Parameters
 
@@ -1756,7 +1910,7 @@ const recipient = normalizeNttRecipient("0x1234567890123456789012345678901234567
 
 #### Defined in
 
-[src/lib/utils/ntt.ts:23](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L23)
+[src/lib/utils/ntt.ts:25](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/utils/ntt.ts#L25)
 
 ___
 

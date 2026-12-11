@@ -19,7 +19,7 @@ Normalizes a recipient into the 32-byte format expected by Wormhole NTT.
 **Example:**
 
 ```typescript
-import { normalizeNttRecipient } from "@keep-network/tbtc-v2"
+import { normalizeNttRecipient } from "@keep-network/tbtc-v2.ts"
 
 const recipient = normalizeNttRecipient(
   "0x1234567890123456789012345678901234567890"
@@ -39,23 +39,17 @@ Validates that a recipient can be normalized to a 32-byte NTT recipient.
 
 **Returns:** `boolean` - True for 20-byte or 32-byte hex recipients.
 
-## Usage In NTT Bridges
+## Before funding a fixed-destination deposit
 
-Use `normalizeNttRecipient` when building deposit extra data for a fixed-destination NTT depositor:
+Read `destinationChainId()` and `destinationChainLocked()` on the deployed L1 depositor. Verify that the Wormhole chain ID identifies the intended destination and that the route is confirmed. Do this before paying the Bitcoin address because the funding script commits to the extra data.
 
-```typescript
-import { normalizeNttRecipient } from "@keep-network/tbtc-v2"
+`isValidNttRecipient` checks only the hex encoding and length. Select the recipient for the destination before using either helper. For EVM routes, use a nonzero 20-byte EVM address or its 32-byte representation with 12 leading zero bytes. A Solana public key requires its original 32 bytes. Sui is transitioning to exit-only operation with a zero mint limit.
 
-const evmRecipient = normalizeNttRecipient(
-  "0x1234567890123456789012345678901234567890"
-)
+## Legacy packed receipts
 
-const fullBytes32Recipient = normalizeNttRecipient(
-  "0xabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
-)
-```
+A fixed-destination receipt stores the full recipient in its extra data. A legacy receipt stores its Wormhole chain ID in the first two bytes and its recipient in the remaining 30 bytes. Identify the format using the depositor contract and version that created the receipt.
 
-Do not encode a destination chain ID into the recipient. Chain selection is part of the deployed depositor configuration.
+The SDK retains five deprecated helpers for legacy integrations. `encodeDestinationReceiver` packs the destination and recipient. `decodeDestinationReceiver`, `getChainIdFromEncodedReceiver`, and `getRecipientFromEncodedReceiver` read those fields. `isValidEncodedReceiver` checks the packed format. For new fixed-destination deposits use `normalizeNttRecipient` with the recipient only. Existing funded receipts must keep their original extra data.
 
 ## Error Handling
 
