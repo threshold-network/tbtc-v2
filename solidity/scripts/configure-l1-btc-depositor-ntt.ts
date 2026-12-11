@@ -1,40 +1,23 @@
 /* eslint-disable no-console */
-import { ethers } from "hardhat"
-import { HardhatRuntimeEnvironment } from "hardhat/types"
+import { ethers, network } from "hardhat"
 
 /**
  * L1BTCDepositorNtt Configuration Script
  *
- * Validates a fixed-destination L1BTCDepositorNtt deployment and prints the
- * NTT Manager peer/rate-limit calls required for that destination. Each
- * destination chain uses a separate L1BTCDepositorNtt instance so the full
- * 32-byte deposit extra data remains available for the destination recipient.
+ * Reads the fixed-destination depositor and its hub NTT manager. Compares
+ * the configured destination, Bridge and peer to the expected route before
+ * the owner confirms it. This script never sends a transaction.
  *
  * Usage:
  *   NTT_DESTINATION=base \
  *   L1_BTC_DEPOSITOR_NTT_ADDRESS=0x... \
+ *   NTT_SPOKE_MANAGER_ADDRESS=0x... \
  *   npx hardhat run scripts/configure-l1-btc-depositor-ntt.ts --network mainnet
  *
- * Supported NTT_DESTINATION values:
- *   - arbitrum
- *   - base
- *   - optimism
- *
- * Environment Variables:
- *   L1_BTC_DEPOSITOR_NTT_ADDRESS - Address of deployed L1BTCDepositorNtt contract
- *   NTT_DESTINATION - Destination key for this depositor instance
- *   NTT_MANAGER_ADDRESS - Optional expected NTT Manager address
- *
- * NOTE: The Solana/Sui block in SPOKE_MIGRATION_BLOCKED_DESTINATIONS is an
- * off-chain release-gating checklist for the operator, not a technical
- * enforcement mechanism. Readiness is independently enforced by each spoke
- * chain's on-chain gates (e.g., Solana: dual-signer+guardian in
- * transfer_mint_authority; Sui: retire_gateway_for_ntt pause/balance checks).
- *
- * NOTE: This script only validates/configures L1BTCDepositorNtt and does NOT
- * support L1BTCDepositorNttWithExecutor (which exposes nttManagerWithExecutor()/
- * underlyingNttManager() instead of nttManager()). Running it against an
- * executor-variant deployment will fail.
+ * Set NTT_DEPOSITOR_VARIANT=executor for L1BTCDepositorNttWithExecutor.
+ * NTT_SPOKE_MANAGER_ADDRESS is the verified EVM manager address on the
+ * destination chain. It is required when no deployment is recorded below.
+ * NTT_MANAGER_ADDRESS optionally pins the expected hub manager address.
  */
 
 interface DestinationConfig {
@@ -53,15 +36,6 @@ export interface NetworkConfiguration {
 
 const ZERO_PEER_ADDRESS =
   "0x0000000000000000000000000000000000000000000000000000000000000000"
-const SPOKE_MIGRATION_BLOCKED_DESTINATIONS = new Set(["solana", "sui"])
-
-/**
- * NOTE: The Solana/Sui block here is an off-chain release-gating checklist for
- * the operator, not a technical enforcement mechanism. Actual readiness is
- * enforced independently by each spoke chain's own on-chain gates. This
- * guard is currently unreachable-by-construction as neither network is
- * present in the destinations map.
- */
 
 const WORMHOLE_CHAIN_IDS = {
   arbitrum: {
@@ -167,7 +141,13 @@ export function selectDestination(
 
   const key = destinationKey.toLowerCase()
 
-  if (SPOKE_MIGRATION_BLOCKED_DESTINATIONS.has(key)) {
+  if (key === "sui") {
+    throw new Error(
+      "Sui is exit-only with a gateway mint-limit target of zero."
+    )
+  }
+
+  if (key === "solana") {
     throw new Error(
       `NTT destination "${key}" is blocked until spoke-side NTT ` +
         "deployment plus token-authority and legacy lockbox migration are complete."
@@ -186,10 +166,48 @@ export function selectDestination(
   return [key, destinationConfig]
 }
 
+export function validateHubPeer(
+  config: DestinationConfig,
+  peer: { peerAddress: string; tokenDecimals: number | bigint },
+  spokeManagerAddress?: string
+): void {
+  const recorded = config.peerAddress
+  const expected = spokeManagerAddress
+    ? evmPeerAddress(ethers.getAddress(spokeManagerAddress))
+    : recorded
+  if (!expected || expected === ZERO_PEER_ADDRESS) {
+    throw new Error(
+      `Set NTT_SPOKE_MANAGER_ADDRESS to the verified ${config.name} manager address.`
+    )
+  }
+  if (
+    recorded &&
+    recorded !== ZERO_PEER_ADDRESS &&
+    expected.toLowerCase() !== recorded.toLowerCase()
+  ) {
+    throw new Error(
+      "NTT_SPOKE_MANAGER_ADDRESS differs from the recorded deployment."
+    )
+  }
+  if (peer.peerAddress === ZERO_PEER_ADDRESS) {
+    throw new Error(
+      `Missing hub peer for ${config.name}. After verifying the spoke deployment, ` +
+        `the manager owner must configure setPeer(${config.chainId}, "${expected}", ` +
+        `${config.peerDecimals}, "${config.inboundLimitAmount}").`
+    )
+  }
+  if (
+    peer.peerAddress.toLowerCase() !== expected.toLowerCase() ||
+    Number(peer.tokenDecimals) !== config.peerDecimals
+  ) {
+    throw new Error(
+      `Hub peer mismatch for ${config.name}: expected ${expected} with ` +
+        `${config.peerDecimals} decimals, got ${peer.peerAddress} with ${peer.tokenDecimals}.`
+    )
+  }
+}
+
 async function main() {
-  // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires
-  const hre = require("hardhat") as HardhatRuntimeEnvironment
-  const { network } = hre
   const networkName = network.name
 
   console.log(`\nConfiguring L1BTCDepositorNtt on ${networkName}...`)
@@ -219,20 +237,25 @@ async function main() {
     `Destination: ${destinationConfig.name} (${destinationConfig.chainId})`
   )
 
-  const [deployer] = await ethers.getSigners()
-  const l1BtcDepositorNtt = await ethers.getContractAt(
-    "L1BTCDepositorNtt",
+  const variant = process.env.NTT_DEPOSITOR_VARIANT || "standard"
+  if (variant !== "standard" && variant !== "executor") {
+    throw new Error("NTT_DEPOSITOR_VARIANT must be standard or executor.")
+  }
+  const managerGetter =
+    variant === "executor" ? "underlyingNttManager" : "nttManager"
+  const depositor = new ethers.Contract(
     contractAddress,
-    deployer
+    [
+      `function ${managerGetter}() view returns (address)`,
+      "function destinationChainId() view returns (uint16)",
+      "function destinationChainLocked() view returns (bool)",
+      "function tbtcVault() view returns (address)",
+      "function bridge() view returns (address)",
+    ],
+    ethers.provider
   )
 
-  console.log(`Deployer: ${deployer.address}`)
-  console.log(
-    `Balance: ${ethers.formatEther(await ethers.provider.getBalance(deployer.address))} ETH`
-  )
-
-  const configuredDestinationChainId =
-    await l1BtcDepositorNtt.destinationChainId()
+  const configuredDestinationChainId = await depositor.destinationChainId()
   const configuredDestinationChainIdNumber = Number(
     configuredDestinationChainId
   )
@@ -243,7 +266,7 @@ async function main() {
     )
   }
 
-  const nttManagerAddress = await l1BtcDepositorNtt.nttManager()
+  const nttManagerAddress = await depositor[managerGetter]()
   if (
     process.env.NTT_MANAGER_ADDRESS &&
     process.env.NTT_MANAGER_ADDRESS.toLowerCase() !==
@@ -255,46 +278,48 @@ async function main() {
     )
   }
 
-  console.log("\nCurrent Configuration Summary:")
-  console.log(`   Network: ${config.networkName}`)
-  console.log(`   Contract: ${contractAddress}`)
-  console.log(`   NTT Manager: ${nttManagerAddress}`)
-  console.log(
-    `   Destination: ${destinationConfig.name} (${configuredDestinationChainId})`
+  const bridge = await depositor.bridge()
+  const vault = new ethers.Contract(
+    await depositor.tbtcVault(),
+    ["function bridge() view returns (address)"],
+    ethers.provider
   )
-
-  console.log("\nNext Steps for NTT Manager Configuration:")
   if (
-    destinationConfig.peerAddress &&
-    destinationConfig.peerAddress !== ZERO_PEER_ADDRESS
+    (await vault.bridge()) !== bridge ||
+    (await ethers.provider.getCode(bridge)) === "0x"
   ) {
-    console.log(
-      `   await nttManager.setPeer(${destinationConfig.chainId}, "${destinationConfig.peerAddress}", ${destinationConfig.peerDecimals}, "${destinationConfig.inboundLimitAmount}");`
-    )
-  } else {
-    console.log(
-      `   // TODO: Set peer for ${destinationConfig.name} (${destinationConfig.chainId}) when the destination NTT Manager is deployed`
+    throw new Error(
+      "The depositor must point to the deployed Bridge used by its TBTCVault."
     )
   }
 
-  console.log(
-    `   await nttManager.setOutboundLimit("${destinationConfig.outboundLimitAmount}");`
+  const manager = new ethers.Contract(
+    nttManagerAddress,
+    [
+      "function getPeer(uint16) view returns (tuple(bytes32 peerAddress, uint8 tokenDecimals))",
+    ],
+    ethers.provider
+  )
+  const peer = await manager.getPeer(destinationConfig.chainId)
+  validateHubPeer(
+    destinationConfig,
+    peer,
+    process.env.NTT_SPOKE_MANAGER_ADDRESS
   )
   console.log(
-    "   // setOutboundLimit is global for this NTT Manager. Confirm the " +
-      "manager constructor's rate-limit duration and aggregate outbound " +
-      "policy before applying."
+    `Verified hub manager ${nttManagerAddress} and peer ${peer.peerAddress}.`
   )
-
   console.log(
-    "\nSui and Solana are intentionally not configured here. They require " +
-      "spoke-side NTT deployment plus token-authority and legacy lockbox " +
-      "migration before their existing token representations can be moved " +
-      "to NTT. Do not set them as L1 NTT peers until those chain-local " +
-      "migration transactions are complete."
+    `Review the manager-wide outbound limit (suggested ${destinationConfig.outboundLimitAmount}) ` +
+      "and the reciprocal spoke configuration before enabling deposits."
   )
-
-  console.log(`\nConfiguration validation completed for ${config.networkName}.`)
+  if (!(await depositor.destinationChainLocked())) {
+    throw new Error(
+      "Destination is unconfirmed. After checking the route and migrating any legacy proxy, " +
+        `the depositor owner must call confirmDestinationChain(${destinationConfig.chainId}).`
+    )
+  }
+  console.log(`Hub configuration validated for ${destinationConfig.name}.`)
 }
 
 if (require.main === module) {
