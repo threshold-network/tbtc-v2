@@ -27,7 +27,8 @@
   "initialization": {
     "transactionDigest": "8c9JmjMd7HFeMdZDAxR9VsUxXqrFSN1Z9o8yQSEeuxxB",
     "gatewayCapabilities": "0xb0faec8d0a74808108c775230967d9617acf0952425c2a559cac95588f187901",
-    "minterCap": "0x0ee96ad714d690753b5b4cd62d952c658dfc9e152195394395460f63cfac26b2",
+    "minterCap": "0x5100a311ef26d253c2e8337bd3e83bd631e083318c3f7636d4262b0e24729e10",
+    "wrappedTokenTreasury": "0x0ee96ad714d690753b5b4cd62d952c658dfc9e152195394395460f63cfac26b2",
     "isInitialized": true,
     "mintingLimit": "18446744073709551615"
   }
