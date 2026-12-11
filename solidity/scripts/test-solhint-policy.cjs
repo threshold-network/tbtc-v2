@@ -29,7 +29,7 @@ test("the repository Solhint policy rejects regressions", async (context) => {
   // These are the actual empirical counts from the current tree, matching
   // the baseline documented in docs/toolchain-upgrades.md.
   const expectedWarningCounts = {
-    ordering: 45,
+    ordering: 43,
     "func-name-mixedcase": 5,
     "event-name-capwords": 3,
     "max-states-count": 2,
