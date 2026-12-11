@@ -79,11 +79,11 @@ const WORMHOLE_CHAIN_IDS = {
 } as const
 
 function tbtcAmount(amount: string): string {
-  return ethers.utils.parseEther(amount).toString()
+  return ethers.parseEther(amount).toString()
 }
 
 function evmPeerAddress(address: string): string {
-  return ethers.utils.hexZeroPad(address, 32)
+  return ethers.zeroPadValue(address, 32)
 }
 
 function destination(
@@ -228,7 +228,7 @@ async function main() {
 
   console.log(`Deployer: ${deployer.address}`)
   console.log(
-    `Balance: ${ethers.utils.formatEther(await deployer.getBalance())} ETH`
+    `Balance: ${ethers.formatEther(await ethers.provider.getBalance(deployer.address))} ETH`
   )
 
   const configuredDestinationChainId =

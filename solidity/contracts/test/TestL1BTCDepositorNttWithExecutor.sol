@@ -12,9 +12,10 @@ import "../cross-chain/wormhole/L1BTCDepositorNttWithExecutor.sol";
 /// @dev Test-only: never deployed outside the test suite. `initialize` is
 ///      inherited unchanged from `L1BTCDepositorNttWithExecutor`.
 contract TestL1BTCDepositorNttWithExecutor is L1BTCDepositorNttWithExecutor {
-    function setFixedDestinationDepositForTest(uint256 depositKey, bool value)
-        external
-    {
+    function setFixedDestinationDepositForTest(
+        uint256 depositKey,
+        bool value
+    ) external {
         fixedDestinationDeposits[depositKey] = value;
     }
 }

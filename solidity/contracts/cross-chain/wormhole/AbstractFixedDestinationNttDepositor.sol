@@ -10,8 +10,8 @@ import "../AbstractL1BTCDepositor.sol";
 abstract contract AbstractFixedDestinationNttDepositor is
     AbstractL1BTCDepositor
 {
-    uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK =
-        type(uint240).max;
+    uint256 private constant LEGACY_DESTINATION_RECEIVER_MASK = type(uint240)
+        .max;
 
     /// @notice Emitted when the fixed NTT destination chain is migrated.
     event DestinationChainUpdated(
@@ -33,11 +33,9 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///      upgrade -- once any deposit is accepted, `setDestinationChainId`
     ///      permanently locks (see below), so any storage-slot correction
     ///      must happen before the first deposit.
-    function initializeV2DestinationChain(uint16 _destinationChainId)
-        external
-        onlyOwner
-        reinitializer(2)
-    {
+    function initializeV2DestinationChain(
+        uint16 _destinationChainId
+    ) external onlyOwner reinitializer(2) {
         require(
             _destinationChainIdValue() == 0,
             "Destination chain already configured"
@@ -58,10 +56,9 @@ abstract contract AbstractFixedDestinationNttDepositor is
     ///      the first deposit is initialized (see the pre-upgrade checklist
     ///      on `initializeV2DestinationChain`), so any correction must
     ///      happen before this contract accepts its first deposit.
-    function setDestinationChainId(uint16 _destinationChainId)
-        external
-        onlyOwner
-    {
+    function setDestinationChainId(
+        uint16 _destinationChainId
+    ) external onlyOwner {
         require(!_destinationChainLocked(), "Deposits already initialized");
         _updateDestinationChain(_destinationChainId);
     }
@@ -88,9 +85,9 @@ abstract contract AbstractFixedDestinationNttDepositor is
         _lockDestinationChain();
     }
 
-    function _setDestinationChainId(uint16 _destinationChainId)
-        internal
-        virtual;
+    function _setDestinationChainId(
+        uint16 _destinationChainId
+    ) internal virtual;
 
     function _markFixedDestinationDeposit(uint256 depositKey) internal virtual;
 
@@ -142,9 +139,7 @@ abstract contract AbstractFixedDestinationNttDepositor is
 
     function _destinationChainIdValue() internal view virtual returns (uint16);
 
-    function _isFixedDestinationDeposit(uint256 depositKey)
-        internal
-        view
-        virtual
-        returns (bool);
+    function _isFixedDestinationDeposit(
+        uint256 depositKey
+    ) internal view virtual returns (bool);
 }
