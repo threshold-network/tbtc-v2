@@ -111,10 +111,14 @@ describe("Bridge - Reservation", () => {
     await bridge
       .connect(bridgeGovernanceSigner)
       .setVaultStatus(reservationVault.address, true)
+    await setReservationVault(reservationVault.address)
+  }
+
+  async function setReservationVault(vault: string) {
     await bridge
       .connect(bridgeGovernanceSigner)
       .updateReservationParameters(
-        reservationVault.address,
+        vault,
         RESERVATION_MIN_AMOUNT,
         RESERVATION_TX_MAX_FEE,
         RESERVATION_DISSOLUTION_TX_MAX_FEE,
@@ -1960,6 +1964,10 @@ describe("Bridge - Reservation", () => {
         refundPubKeyHash,
         futureRefundLocktime
       )
+      const depositOutput = {
+        valueSat: BigNumber.from(3000000),
+        script: p2wshScript(depositScript),
+      }
       fundingTx = buildTx(
         [
           {
@@ -1967,12 +1975,7 @@ describe("Bridge - Reservation", () => {
             index: 0,
           },
         ],
-        [
-          {
-            valueSat: BigNumber.from(3000000),
-            script: p2wshScript(depositScript),
-          },
-        ]
+        [depositOutput, depositOutput]
       )
 
       await bridge.connect(thirdParty).revealDeposit(fundingTx.info, {
@@ -1999,6 +2002,74 @@ describe("Bridge - Reservation", () => {
 
     after(async () => {
       await restoreSnapshot()
+    })
+
+    // Other proposals create active reservations, which block vault changes.
+    beforeEach(async () => {
+      await createSnapshot()
+    })
+
+    afterEach(async () => {
+      await restoreSnapshot()
+    })
+
+    context("when anchor eligibility changes after reveal", () => {
+      it("rejects a new anchor after the wallet starts moving funds", async () => {
+        await bridge.setWallet(walletPubKeyHash, {
+          ...(await bridge.wallets(walletPubKeyHash)),
+          state: walletState.MovingFunds,
+          movingFundsRequestedAt: await lastBlockTime(),
+        })
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee: 1500 },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Wallet must be in Live state")
+      })
+
+      it("preserves reveal-time classification across a reservation vault swap", async () => {
+        // Reveal the other output as an ordinary deposit to the future vault.
+        await bridge.connect(thirdParty).revealDeposit(fundingTx.info, {
+          fundingOutputIndex: 1,
+          blindingFactor,
+          walletPubKeyHash,
+          refundPubKeyHash,
+          refundLocktime: futureRefundLocktime,
+          vault: tbtcVault.address,
+        })
+        await increaseTime(7300)
+        await setReservationVault(tbtcVault.address)
+
+        expect(
+          await validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee: 1500 },
+            depositExtraInfo
+          )
+        ).to.be.true
+        await expect(
+          validator.validateReservationAnchorProposal(
+            {
+              walletPubKeyHash,
+              depositKey: { ...depositKey, fundingOutputIndex: 1 },
+              anchorTxFee: 1500,
+            },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Deposit was not revealed as reserved")
+      })
+
+      it("rejects a previously reserved deposit while reservations are disabled", async () => {
+        await setReservationVault(ZERO_ADDRESS)
+
+        await expect(
+          validator.validateReservationAnchorProposal(
+            { walletPubKeyHash, depositKey, anchorTxFee: 1500 },
+            depositExtraInfo
+          )
+        ).to.be.revertedWith("Reservations are disabled")
+      })
     })
 
     it("rejects sweep proposals containing reserved deposits", async () => {
@@ -2196,8 +2267,8 @@ describe("Bridge - Reservation", () => {
       })
     }
 
-    // Reveals a fresh reserved deposit and proves its anchor transaction.
-    async function makeAcceptedReservation(anchorValue?: BigNumber) {
+    // Reveal a fresh reserved deposit and construct its anchor before proof.
+    async function prepareReservationAnchor(anchorValue?: BigNumber) {
       const fundingTx = buildTx(
         [
           {
@@ -2240,6 +2311,13 @@ describe("Bridge - Reservation", () => {
         ]
       )
 
+      return { fundingTx, anchorTx }
+    }
+
+    async function makeAcceptedReservation(anchorValue?: BigNumber) {
+      const { fundingTx, anchorTx } = await prepareReservationAnchor(
+        anchorValue
+      )
       const acceptTx = await bridge
         .connect(spvMaintainer)
         .submitReservationProof(
@@ -2332,6 +2410,50 @@ describe("Bridge - Reservation", () => {
             0
           )
       ).to.be.revertedWith("Deposit already swept")
+    })
+
+    it("accepts an outstanding anchor proof after the wallet starts moving funds", async () => {
+      const { anchorTx } = await prepareReservationAnchor()
+      await bridge.setWallet(walletPubKeyHash, {
+        ...(await bridge.wallets(walletPubKeyHash)),
+        state: walletState.MovingFunds,
+        movingFundsRequestedAt: await lastBlockTime(),
+      })
+
+      await expect(
+        bridge
+          .connect(spvMaintainer)
+          .submitReservationProof(
+            ProofType.Acceptance,
+            anchorTx.info,
+            proofFor(anchorTx.txHash),
+            NO_MAIN_UTXO_PARAM,
+            0
+          )
+      ).to.emit(bridge, "ReservationAccepted")
+    })
+
+    it("refuses to finalize closing while the wallet still custodies a reservation", async () => {
+      const { reservationKey } = await makeAcceptedReservation()
+      expect(
+        (await bridge.reservations(reservationKey)).walletPubKeyHash
+      ).to.equal(walletPubKeyHash)
+
+      // Isolate the final closing guard from the transitions into Closing.
+      await bridge.setWallet(walletPubKeyHash, {
+        ...(await bridge.wallets(walletPubKeyHash)),
+        closingStartedAt: await lastBlockTime(),
+        state: walletState.Closing,
+      })
+      const { walletClosingPeriod } = await bridge.walletParameters()
+      await increaseTime(walletClosingPeriod + 1)
+
+      await expect(
+        bridge.notifyWalletClosingPeriodElapsed(walletPubKeyHash)
+      ).to.be.revertedWith("Wallet still custodies reservations")
+      expect((await bridge.wallets(walletPubKeyHash)).state).to.equal(
+        walletState.Closing
+      )
     })
 
     it("does not accept an ordinary deposit after its vault becomes the reservation vault", async () => {

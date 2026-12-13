@@ -959,9 +959,9 @@ contract WalletProposalValidator {
     /// @return True if the proposal is valid. Reverts otherwise.
     /// @dev Requirements:
     ///      - Reservations must be enabled (reservation vault set),
-    ///      - The wallet must be in the Live or MovingFunds state,
-    ///      - The deposit must be revealed, old enough, not swept, and
-    ///        routed to the reservation vault,
+    ///      - The wallet must be in the Live state,
+    ///      - The deposit must have been revealed as reserved, be old
+    ///        enough, and not have been swept,
     ///      - The proposed fee must be positive, within the reservation
     ///        transaction max fee, and must leave an anchor amount above
     ///        the reservation minimum,
@@ -987,7 +987,14 @@ contract WalletProposalValidator {
 
         require(reservationVault != address(0), "Reservations are disabled");
 
-        requireWalletLiveOrMovingFunds(proposal.walletPubKeyHash);
+        // Only Live wallets can accept new in-kind redemption requests.
+        // This check is for signing a new anchor. A previously signed
+        // anchor must remain provable if the wallet starts moving funds.
+        require(
+            bridge.wallets(proposal.walletPubKeyHash).state ==
+                Wallets.WalletState.Live,
+            "Wallet must be in Live state"
+        );
 
         uint256 depositKeyUint = uint256(
             keccak256(
@@ -1012,14 +1019,11 @@ contract WalletProposalValidator {
 
         require(depositRequest.sweptAt == 0, "Deposit already swept");
 
+        // As in Reservation.resolveAcceptedDeposit, a vault change cannot
+        // alter whether the deposit was reserved at reveal.
         require(
             bridge.isReservedDeposit(depositKeyUint),
             "Deposit was not revealed as reserved"
-        );
-
-        require(
-            depositRequest.vault == reservationVault,
-            "Deposit not routed to the reservation vault"
         );
 
         require(
