@@ -4,22 +4,16 @@ import type { SignerWithAddress } from "@nomiclabs/hardhat-ethers/signers"
 
 import bridgeFixture from "../fixtures/bridge"
 import reservationRouterStorageLayoutSnapshot from "../fixtures/reservation-router-storage-layout.snapshot.json"
-import type {
-  Bridge,
-  BridgeGovernance,
-  BridgeStub,
-  ReservationRouter,
-} from "../../typechain"
+import type { Bridge, BridgeStub, ReservationRouter } from "../../typechain"
 import {
   getStorageLayout,
   getBridgeStorageLayout,
   canonicalLayout,
 } from "../helpers/storage-layout"
 
-const { createSnapshot, restoreSnapshot } = helpers.snapshot
+const fullFormat = ethers.utils.FormatTypes.full
 
 describe("ReservationRouter", () => {
-  let governance: SignerWithAddress
   let thirdParty: SignerWithAddress
   let deployer: SignerWithAddress
   let bridge: Bridge & BridgeStub & ReservationRouter
@@ -31,8 +25,9 @@ describe("ReservationRouter", () => {
 
   before(async () => {
     // eslint-disable-next-line @typescript-eslint/no-extra-semi
-    ;({ governance, thirdParty, deployer, bridge, deployBridge } =
-      await waffle.loadFixture(bridgeFixture))
+    ;({ thirdParty, deployer, bridge, deployBridge } = await waffle.loadFixture(
+      bridgeFixture
+    ))
 
     routerAddress = (await helpers.contracts.getContract("ReservationRouter"))
       .address
@@ -72,25 +67,10 @@ describe("ReservationRouter", () => {
     })
 
     it("should match the storage layout snapshot pinned when the router was introduced", async () => {
-      // The other two tests in this block compare the router against
-      // Bridge/BridgeStub freshly recompiled from the SAME commit, so they
-      // can't detect drift between the deployed, immutable router (it can
-      // never be redeployed post-deployment -- replacing router code
-      // requires a Bridge implementation upgrade instead, see invariant 4)
-      // and a `BridgeState.Storage` that keeps evolving in later PRs. A
-      // later PR could violate the append-only storage policy and this
-      // in-commit comparison would still trivially pass, since both sides
-      // would recompile from the same (already-drifted) source.
-      //
-      // No mainnet deployment of the router exists yet to pin against (see
-      // `Bridge.StorageLayout.test.ts`, which compares against a real
-      // deployment artifact for exactly this reason). This checked-in
-      // snapshot, captured at the commit that introduces the router, is
-      // the closest available proxy: from this PR's merge onward the
-      // router's storage expectations are permanently fixed, so pinning
-      // against a frozen baseline now is equivalent in spirit and starts
-      // enforcing the invariant immediately rather than only after the
-      // first real deployment.
+      // Both contracts recompile against the same BridgeState. Compare with
+      // the pinned layout as well so a shared change can't silently pass.
+      // Review any append and the corresponding gap reduction before
+      // regenerating the snapshot.
       const routerLayout = await getStorageLayout(
         "contracts/bridge/ReservationRouter.sol",
         "ReservationRouter"
@@ -158,14 +138,8 @@ describe("ReservationRouter", () => {
 
   describe("event declaration parity with the Reservation library", () => {
     it("should keep every re-declared event identical to its Reservation library counterpart", async () => {
-      // The router re-declares every event the `Reservation` library emits
-      // (library events aren't part of any contract ABI under solc 0.8.17,
-      // so the router -- the ABI home of the reservation surface --
-      // declares its own copy for off-chain consumers). Drive the
-      // comparison from the library side: the router ABI also carries
-      // events with no library counterpart by design (`GovernanceTransferred`
-      // and `Initialized` from its `Governable`/`Initializable` bases,
-      // `ReservationRouterSet` declared in `BridgeState` instead).
+      // The router exposes the library's events to clients using the Bridge
+      // address. Only require parity for events the library declares.
       const routerArtifact = await artifacts.readArtifact("ReservationRouter")
       const reservationArtifact = await artifacts.readArtifact("Reservation")
 
@@ -174,78 +148,44 @@ describe("ReservationRouter", () => {
         reservationArtifact.abi
       )
 
-      const routerEventsByName = new Map(
-        Object.values(routerInterface.events).map((fragment) => [
-          fragment.name,
-          fragment,
-        ])
-      )
-
       const reservationEvents = Object.values(reservationInterface.events)
       expect(reservationEvents).to.not.be.empty
 
-      reservationEvents.forEach((reservationEvent) => {
-        const routerEvent = routerEventsByName.get(reservationEvent.name)
-        expect(
-          routerEvent,
-          `ReservationRouter has no re-declared counterpart for ${reservationEvent.name}`
-        ).to.not.be.undefined
-        // Comparing the sighash-format string (name + parameter types, no
-        // `indexed` info) catches added/removed/reordered/retyped fields;
-        // comparing the full format additionally catches a mismatched
-        // `indexed` flag, which changes the event's topic layout without
-        // changing topic0.
-        expect(
-          routerInterface.getEventTopic(routerEvent!),
-          `${reservationEvent.name} topic0 diverged from the Reservation library`
-        ).to.equal(reservationInterface.getEventTopic(reservationEvent))
-        expect(
-          routerEvent!.format(),
-          `${reservationEvent.name} indexed-field layout diverged from the Reservation library`
-        ).to.equal(reservationEvent.format())
+      reservationEvents.forEach((event) => {
+        // The event signature alone omits indexed flags.
+        const routerEvent = routerInterface.getEvent(event.format())
+        expect(routerEvent.format(fullFormat)).to.equal(
+          event.format(fullFormat)
+        )
       })
     })
   })
 
   describe("IReservationBridge / IReservationBridgeGovernance conformance", () => {
     it("should implement every interface member with an identical signature", async () => {
-      // The router does not (and cannot) declare `is IReservationBridge` --
-      // it doesn't implement `treasury()`, which is the Bridge's own field,
-      // included in the interface only so consumers can use one handle
-      // against the Bridge address. A signature drift would otherwise
-      // compile cleanly and only fail at runtime as a bare fallback revert.
+      // The governance interface extends the consumer interface. Bridge
+      // implements treasury() directly and routes the remaining functions.
+      const bridgeArtifact = await artifacts.readArtifact("Bridge")
       const routerArtifact = await artifacts.readArtifact("ReservationRouter")
       const governanceInterfaceArtifact = await artifacts.readArtifact(
         "IReservationBridgeGovernance"
       )
 
+      const bridgeInterface = new ethers.utils.Interface(bridgeArtifact.abi)
       const routerInterface = new ethers.utils.Interface(routerArtifact.abi)
       const governanceInterface = new ethers.utils.Interface(
         governanceInterfaceArtifact.abi
       )
 
-      const routerSignaturesByName = new Map(
-        Object.values(routerInterface.functions).map((fragment) => [
-          fragment.name,
-          fragment,
-        ])
-      )
-
-      Object.values(governanceInterface.functions)
-        .filter((fragment) => fragment.name !== "treasury")
-        .forEach((interfaceFragment) => {
-          const routerFragment = routerSignaturesByName.get(
-            interfaceFragment.name
-          )
-          expect(
-            routerFragment,
-            `ReservationRouter has no member for ${interfaceFragment.name}`
-          ).to.not.be.undefined
-          expect(
-            routerInterface.getSighash(routerFragment!),
-            `${interfaceFragment.name} selector diverged from IReservationBridgeGovernance`
-          ).to.equal(governanceInterface.getSighash(interfaceFragment))
-        })
+      Object.values(governanceInterface.functions).forEach((fragment) => {
+        const target =
+          fragment.name === "treasury" ? bridgeInterface : routerInterface
+        const implementation = target.getFunction(fragment.format())
+        // Selectors alone omit return types and state mutability.
+        expect(implementation.format(fullFormat)).to.equal(
+          fragment.format(fullFormat)
+        )
+      })
     })
   })
 
@@ -690,23 +630,15 @@ describe("ReservationRouter", () => {
     })
 
     context("delegatecall dispatch overhead", () => {
-      it("should log the fixed per-call overhead of the fallback hop over a direct router call", async () => {
-        // Quantifies the PR's own "0-8 gas measured hot-path diff" claim,
-        // which is scoped to the Bridge's optimizer-runs setting and does
-        // NOT measure the new delegatecall hop itself. Before this PR a
-        // reservation call was one delegatecall hop (proxy -> Bridge
-        // implementation); after, it's two (proxy -> Bridge implementation
-        // -> ReservationRouter). Both `treasury()` and
-        // `reservationParameters()` below are called through the same
-        // proxy, so the pre-existing outer proxy hop's cost is present
-        // in, and cancels out of, both measurements; the delta isolates
-        // only the new fallback-dispatch cost (cold SLOAD of the router
-        // slot, cold-address delegatecall surcharge under EIP-2929, and
-        // the extra `calldatacopy`/`returndatacopy` framing) -- not the
-        // proxy's own delegatecall hop, which every Bridge call already
-        // pays today regardless of this PR.
-        const baselineGas = await bridge.estimateGas.treasury()
-        const routedGas = await bridge.estimateGas.reservationParameters()
+      it("should bound the extra gas for reading the router address via fallback", async () => {
+        // Both getters read the same slot and return one address through the
+        // same proxy. The fallback warms the slot before the routed read,
+        // so this delta is specific to this getter.
+        expect(await bridge.getReservationRouter()).to.equal(
+          await bridge.reservationRouter()
+        )
+        const baselineGas = await bridge.estimateGas.getReservationRouter()
+        const routedGas = await bridge.estimateGas.reservationRouter()
         const overhead = routedGas.sub(baselineGas)
 
         // eslint-disable-next-line no-console
@@ -715,15 +647,9 @@ describe("ReservationRouter", () => {
             `(baseline: ${baselineGas.toString()}, routed: ${routedGas.toString()})`
         )
 
-        // Bounded around the measured overhead of routing through the
-        // ReservationRouter fallback relative to a same-proxy call that
-        // never reaches it (matches `hardhat.config.ts`'s own citation of
-        // this test). Tightened from a loose `within(0, 15000)` so a real
-        // regression (e.g. an accidental extra cold SLOAD added to the
-        // dispatch path) or an unexpected drop (e.g. the router silently
-        // not being invoked) both fail, while still tolerating
-        // compiler/EVM-version gas-cost drift.
-        expect(overhead.toNumber()).to.be.within(10000, 15000)
+        // The observed delta is about 3,200 gas. Allow small compiler
+        // differences while catching an extra cold storage read.
+        expect(overhead.toNumber()).to.be.within(2500, 4000)
       })
     })
   })
