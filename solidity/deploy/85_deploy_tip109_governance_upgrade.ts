@@ -2,7 +2,7 @@ import fs from "fs"
 import path from "path"
 import https from "https"
 import { HardhatRuntimeEnvironment } from "hardhat/types"
-import { DeployFunction, DeployOptions } from "hardhat-deploy/types"
+import { DeployFunction, Deployment, DeployOptions } from "hardhat-deploy/types"
 import { utils, constants, providers } from "ethers"
 
 // EIP-1967 transparent proxy admin storage slot. Defined by the standard
@@ -287,12 +287,14 @@ function logCalldataAction(
  */
 function buildVerificationChecks(addresses: {
   bridgeProxy: string
-  bridgeImpl: string
+  bridgeImpl: Deployment
   rebateStakingProxy: string
   rebateImpl: string
   depositLib: string
   redemptionLib: string
 }): VerificationCheck[] {
+  const { address: implementation, abi } = addresses.bridgeImpl
+  const selectorCount = abi.filter((entry) => entry.type === "function").length
   return [
     {
       command: `cast call ${addresses.bridgeProxy} "getRebateStaking()(address)"`,
@@ -301,7 +303,7 @@ function buildVerificationChecks(addresses: {
         "After Bridge upgrade with initializeV5 repair, rebate staking getter should return address(0)",
     },
     {
-      command: `cast code ${addresses.bridgeImpl}`,
+      command: `cast code ${implementation}`,
       expectedResult:
         "Bytecode should contain embedded library address fragments: " +
         `${addresses.depositLib.slice(2).toLowerCase()} (Deposit) and ` +
@@ -316,10 +318,10 @@ function buildVerificationChecks(addresses: {
         "Existing P2SH deposits should remain unaffected by the Bridge upgrade",
     },
     {
-      command: `cast call ${addresses.bridgeImpl} "..." | grep -c "^" -- or inspect ABI for 56 public/external selectors`,
-      expectedResult: "56 selectors",
+      command: `cast selectors "$(cast code ${implementation})" | wc -l`,
+      expectedResult: `${selectorCount} selectors`,
       description:
-        "Bridge implementation should expose exactly 56 public/external function selectors",
+        "Compare the Bridge implementation selector count with its ABI. Routed selectors belong to ReservationRouter.",
     },
     {
       command: `cast storage ${addresses.rebateStakingProxy} ${EIP_1967_IMPLEMENTATION_SLOT}`,
@@ -331,13 +333,13 @@ function buildVerificationChecks(addresses: {
       command:
         `cast storage ${addresses.bridgeProxy} 79 && ` +
         `cast storage ${addresses.bridgeProxy} 80 && ` +
-        `cast storage ${addresses.bridgeProxy} 81`,
+        `cast storage ${addresses.bridgeProxy} 88 && ` +
+        `cast call ${addresses.bridgeProxy} "getReservationRouter()(address)"`,
       expectedResult:
-        "Slot 79 = redemptionWatchtower address, " +
-        "slot 80 = rebate staking address, " +
-        "slots 81-128 = zero (__gap[48], gap size unchanged)",
+        "The low 20 bytes of slots 79 and 80 hold the watchtower and rebate staking addresses. " +
+        "Slot 88 must match getReservationRouter() (zero if wiring was deferred).",
       description:
-        "Bridge storage layout: slot 79=redemptionWatchtower, slot 80=rebate staking, slots 81-128=__gap[48] with gap size unchanged",
+        "Check Bridge storage at the proxy. Reservation fields occupy slots through 88 and the remaining gap spans slots 89-128.",
     },
     {
       command:
@@ -615,7 +617,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     libraries: bridgeLibraries,
     verificationChecks: buildVerificationChecks({
       bridgeProxy: Bridge.address,
-      bridgeImpl: bridgeImpl.address,
+      bridgeImpl,
       rebateStakingProxy: RebateStaking.address,
       rebateImpl: rebateImpl.address,
       depositLib: Deposit.address,

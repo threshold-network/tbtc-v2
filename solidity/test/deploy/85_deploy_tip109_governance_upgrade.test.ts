@@ -7,6 +7,10 @@ import chaiAsPromised from "chai-as-promised"
 import hre, { ethers, deployments } from "hardhat"
 import fs from "fs"
 import path from "path"
+import {
+  bridgeStateStorageLayout,
+  getBridgeStorageLayout,
+} from "../helpers/storage-layout"
 import func, {
   encodeRebateStakingUpgrade,
   encodeBridgeUpgradeAndCall,
@@ -717,7 +721,8 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
     beforeEach(async () => {
       cleanupSummaryFiles()
 
-      const { mockHre } = createMockHre()
+      const { abi } = await hre.artifacts.readArtifact("Bridge")
+      const { mockHre } = createMockHre({ bridgeAbi: abi })
       await func(mockHre)
 
       summaryFiles = findSummaryFiles()
@@ -954,25 +959,30 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
         expect(check.expectedResult).to.match(/address\(0\)|0x0{40}/i)
       })
 
-      it("should have a storage layout check referencing slots 79, 80, and gap 81-128", () => {
-        expect(summary).to.not.be.null
-
-        const storageCheck = summary.verificationChecks.find(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (c: any) =>
-            c.description.toLowerCase().includes("storage") ||
-            c.description.toLowerCase().includes("slot")
+      it("checks the router slot and the remaining storage gap against the compiled layout", async () => {
+        const check = summary.verificationChecks.find((entry: any) =>
+          entry.command.includes("getReservationRouter()")
         )
-        expect(
-          storageCheck,
-          "Expected a verification check referencing storage layout"
-        ).to.not.be.undefined
-
-        // Slot numbers must appear in command or expectedResult
-        const combined = `${storageCheck.command} ${storageCheck.expectedResult} ${storageCheck.description}`
-        expect(combined).to.include("79")
-        expect(combined).to.include("80")
-        expect(combined).to.match(/81|__gap|gap/)
+        const layout = await getBridgeStorageLayout()
+        const base = Number(
+          layout.storage.find((field) => field.label === "self")!.slot
+        )
+        const { storage, types } = bridgeStateStorageLayout(layout)
+        const labels = [
+          "redemptionWatchtower",
+          "rebateStaking",
+          "reservationRouter",
+        ]
+        labels.forEach((label) => {
+          const field = storage.find((entry) => entry.label === label)!
+          expect(check.command).to.include(
+            `cast storage ${BRIDGE_PROXY_ADDRESS} ${base + Number(field.slot)}`
+          )
+        })
+        const gap = storage.find((entry) => entry.label === "__gap")!
+        const first = base + Number(gap.slot)
+        const last = first + Number(types[gap.type].numberOfBytes) / 32 - 1
+        expect(check.description).to.include(`slots ${first}-${last}`)
       })
 
       it("should have a RebateStaking state preservation check with documented constants", () => {
@@ -998,20 +1008,16 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
         expect(combined.toLowerCase()).to.include(KNOWN_T_TOKEN.toLowerCase())
       })
 
-      it("should have a selector count check expecting 56", () => {
-        expect(summary).to.not.be.null
-
-        const selectorCheck = summary.verificationChecks.find(
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (c: any) => c.description.toLowerCase().includes("selector")
+      it("counts only the selectors in the compiled Bridge ABI", async () => {
+        const check = summary.verificationChecks.find((entry: any) =>
+          entry.command.startsWith("cast selectors")
         )
-        expect(
-          selectorCheck,
-          "Expected a verification check for selector count"
-        ).to.not.be.undefined
-
-        const combined = `${selectorCheck.command} ${selectorCheck.expectedResult}`
-        expect(combined).to.include("56")
+        const { abi } = await hre.artifacts.readArtifact("Bridge")
+        const count = Object.keys(
+          new ethers.utils.Interface(abi).functions
+        ).length
+        expect(check.command).to.include(`cast code ${BRIDGE_IMPL_ADDRESS}`)
+        expect(check.expectedResult).to.equal(`${count} selectors`)
       })
 
       it("should have a bytecode linkage check referencing Deposit and Redemption addresses", () => {
