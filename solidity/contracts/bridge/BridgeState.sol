@@ -443,19 +443,10 @@ library BridgeState {
         // request timed out or was vetoed before their Bitcoin transaction
         // could be proven, keyed by reservation key.
         mapping(uint256 => ReservedRedemptionSettlement) reservedRedemptionSettlements;
-        // Address of the reservation router: the delegatecall extension of
-        // the Bridge holding the UTXO-reservation external surface. The
-        // Bridge's fallback function routes calls with unmatched selectors
-        // to this address. Set exactly once, either via the
-        // governance-gated `Bridge.setReservationRouter` (fresh deployment,
-        // before governance transfer) or the ERC-1967-proxy-admin-gated
-        // `Bridge.initializeV6_SetReservationRouter` (already-deployed,
-        // governance-transferred Bridge) -- see `docs/rfc/rfc-13.adoc`
-        // invariant 4. A bad initial wire can be corrected once via the
-        // proxy-admin-gated `Bridge.initializeV7_RepairReservationRouter`.
-        // Otherwise, changing it requires a Bridge implementation upgrade,
-        // as pointing the fallback delegatecall at new code is equivalent
-        // to a Bridge implementation change.
+        // Delegatecall target for selectors the Bridge does not implement.
+        // Governance or the proxy admin (V6) can set the first router.
+        // The admin can use V7 once to set or replace it. Further changes
+        // require a new implementation. See RFC 13, invariant 4.
         address reservationRouter;
         // Reserved storage space in case we need to add more variables.
         // The convention from OpenZeppelin suggests the storage space should

@@ -52,6 +52,7 @@ describe("Bridge - Reservation", () => {
   let relay: FakeContract<IRelay>
   let walletRegistry: FakeContract<IWalletRegistry>
   let bridge: Bridge & BridgeStub
+  let deployBridge: Awaited<ReturnType<typeof bridgeFixture>>["deployBridge"]
   let tbtc: TBTC & Contract
   let tbtcVault: TBTCVault & Contract
   let bridgeGovernance: BridgeGovernance
@@ -72,6 +73,7 @@ describe("Bridge - Reservation", () => {
       relay,
       walletRegistry,
       bridge,
+      deployBridge,
       bridgeGovernance,
       tbtc,
       tbtcVault,
@@ -85,7 +87,7 @@ describe("Bridge - Reservation", () => {
 
     // The Bridge is governed by the BridgeGovernance contract in the
     // fixture; impersonate it to exercise onlyGovernance functions
-    // directly. Production wiring through BridgeGovernance is a follow-up.
+    // directly. The governance tests exercise the delayed update flow.
     bridgeGovernanceSigner = await impersonateContract(
       await bridge.governance()
     )
@@ -2017,6 +2019,23 @@ describe("Bridge - Reservation", () => {
           [depositExtraInfo]
         )
       ).to.be.revertedWith("Reserved deposits must not be swept")
+    })
+
+    it("distinguishes an unwired router from a disabled vault", async () => {
+      const [freshBridge] = await deployBridge(1, false)
+      const factory = await ethers.getContractFactory("WalletProposalValidator")
+      const freshValidator = await factory.deploy(freshBridge.address)
+      const validate = () =>
+        freshValidator.validateReservationAnchorProposal(
+          { walletPubKeyHash, depositKey, anchorTxFee: 1500 },
+          depositExtraInfo
+        )
+
+      await expect(validate()).to.be.revertedWith("Unknown function")
+      await freshBridge
+        .connect(deployer)
+        .setReservationRouter(await bridge.getReservationRouter())
+      await expect(validate()).to.be.revertedWith("Reservations are disabled")
     })
 
     it("validates a reservation anchor proposal", async () => {

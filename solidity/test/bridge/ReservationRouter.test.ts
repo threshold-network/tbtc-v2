@@ -391,13 +391,8 @@ describe("ReservationRouter", () => {
 
   describe("BridgeGovernance has no reservation-router passthrough", () => {
     it("should not expose setReservationRouter on BridgeGovernance", async () => {
-      // The one-shot-via-governance-then-permanently-unreachable design
-      // (RFC-13 invariant 4) rests on BridgeGovernance NEVER adding a
-      // `setReservationRouter` passthrough, unlike its
-      // `setRedemptionWatchtower`/`setRebateStaking` siblings which do
-      // have one. A future contributor mirroring the existing passthrough
-      // pattern would otherwise silently reopen a second wiring path with
-      // no test failing -- this test guards that absence by construction.
+      // A delayed transfer can give a new governance contract the right
+      // to wire an unset router. BridgeGovernance has no direct setter.
       const governanceArtifact = await artifacts.readArtifact(
         "BridgeGovernance"
       )
@@ -659,23 +654,29 @@ describe("ReservationRouter", () => {
         expect(params.reservationVault).to.be.properAddress
       })
 
-      it("should revert unknown selectors without executing anything", async () => {
-        await createSnapshot()
+      it("should bubble the router's error for unknown selectors", async () => {
+        await expect(
+          thirdParty.sendTransaction({
+            to: bridge.address,
+            data: "0xdeadbeef",
+          })
+        ).to.be.revertedWith("Unknown function")
+      })
+
+      it("should preserve an empty revert from a known router function", async () => {
+        // Omitting the reservation key makes Solidity's ABI decoder revert
+        // with no data. Inspect the raw RPC error before ethers decodes it.
+        const data = bridge.interface.getSighash("reservations")
         try {
-          // Pre-wiring the fallback reverts with "Unknown function"
-          // directly; post-wiring the router has no fallback of its own, so
-          // the delegatecall bubbles up empty returndata -- the fallback
-          // re-encodes the same reason in that case (see Bridge.sol). Both
-          // paths must surface the identical, message-bearing revert.
-          await expect(
-            thirdParty.sendTransaction({
-              to: bridge.address,
-              data: "0xdeadbeef",
-            })
-          ).to.be.revertedWith("Unknown function")
-        } finally {
-          await restoreSnapshot()
+          await ethers.provider.send("eth_call", [
+            { to: bridge.address, data },
+            "latest",
+          ])
+        } catch (error) {
+          expect(error).to.have.property("data", "0x")
+          return
         }
+        expect.fail("Expected reservations without a key to revert")
       })
 
       it("should not accept plain value transfers", async () => {

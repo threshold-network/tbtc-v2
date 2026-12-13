@@ -966,7 +966,10 @@ contract WalletProposalValidator {
     ///        validation.
     /// @return True if the proposal is valid. Reverts otherwise.
     /// @dev Requirements:
-    ///      - Reservations must be enabled (reservation vault set),
+    ///      - The Bridge must be wired to its reservation router. Before
+    ///        wiring, the parameter read reverts with "Unknown function".
+    ///      - The reservation vault must be set ("Reservations are disabled"
+    ///        if the router is wired but the vault is unset),
     ///      - The wallet must be in the Live or MovingFunds state,
     ///      - The deposit must be revealed, old enough, not swept, and
     ///        routed to the reservation vault,

@@ -76,7 +76,7 @@ contract Bridge is
 
     /// @dev EIP-1967 proxy admin storage slot
     ///      (`bytes32(uint256(keccak256("eip1967.proxy.admin")) - 1)`), used
-    ///      by `initializeV6_SetReservationRouter` to authorize its caller.
+    ///      by the V6 and V7 router initializers to authorize the caller.
     ///      Matches OpenZeppelin's `ERC1967Upgrade._ADMIN_SLOT`.
     bytes32 private constant _PROXY_ADMIN_SLOT =
         0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
@@ -433,37 +433,18 @@ contract Bridge is
         emit RebateStakingRepaired(oldRebateStaking, newRebateStaking);
     }
 
-    /// @notice Wires the reservation router into an already-deployed,
-    ///         governance-transferred Bridge during a proxy implementation
-    ///         upgrade.
+    /// @notice Sets the first reservation router on an existing Bridge.
     /// @param _reservationRouter Address of the reservation router.
-    /// @dev Requirements:
-    ///      - The caller must be the proxy's current ERC-1967 admin (the
-    ///        `ProxyAdmin` contract, as seen via `msg.sender` preserved
-    ///        through `ProxyAdmin.upgradeAndCall`'s inner delegatecall) --
-    ///        see requirements on `BridgeState.setReservationRouter` for
-    ///        the rest.
+    /// @dev Only the ERC-1967 proxy admin may call this reinitializer via
+    ///      `ProxyAdmin.upgradeAndCall`. It can run with the upgrade that
+    ///      introduces the router or in a later call before activation.
+    ///      Until then, calls to the reservation API revert.
     ///
-    ///      Uses `reinitializer(6)` so this can only run once, but a
-    ///      version gate alone does not restrict the caller: without the
-    ///      admin check above, any address could call this the moment a
-    ///      router-capable implementation is live, regardless of whether
-    ///      it was reached through `ProxyAdmin.upgradeAndCall` or a plain
-    ///      call to the proxy. A fresh Bridge deployment instead wires the
-    ///      router directly via `setReservationRouter` while the deployer
-    ///      still holds governance, before it is transferred to
-    ///      `BridgeGovernance` (see `06_deploy_bridge.ts`). Once governance
-    ///      is transferred, `setReservationRouter` is unreachable --
-    ///      `BridgeGovernance` provides no passthrough for it, by design
-    ///      (unlike `setRedemptionWatchtower`/`setRebateStaking`): keeping
-    ///      the only reachable wiring path behind the proxy-admin upgrade
-    ///      ceremony, rather than adding a plain governance passthrough,
-    ///      is what keeps the router's code-change authority with the
-    ///      proxy admin as documented (see `docs/rfc/rfc-13.adoc`). A
-    ///      proxy-admin upgrade that ships this function without also
-    ///      calling it (a bare `ProxyAdmin.upgrade()`) is safe -- the
-    ///      router just stays unset until a deliberate follow-up
-    ///      `ProxyAdmin.upgradeAndCall` wires it.
+    ///      `BridgeGovernance` has no passthrough for `setReservationRouter`.
+    ///      Its owner could still initiate a governance transfer and, after
+    ///      the governance delay, transfer control to a caller able to set
+    ///      the first router. See `BridgeState.setReservationRouter` for
+    ///      the checks shared by both paths.
     function initializeV6_SetReservationRouter(address _reservationRouter)
         external
         reinitializer(6)
@@ -2202,12 +2183,10 @@ contract Bridge is
     ///      - The reservation router address must not be 0x0,
     ///      - The reservation router address must contain deployed code.
     ///
-    ///      This function supports a one-time initialization of the router.
-    ///      Since the router executes via `delegatecall` on the Bridge
-    ///      storage, pointing it at new code is equivalent to a Bridge
-    ///      implementation change — replacing the router therefore
-    ///      deliberately requires a Bridge implementation upgrade (the
-    ///      proxy-admin ceremony), not a governance parameter update.
+    ///      Fresh deployments call this before transferring governance.
+    ///      The proxy admin can also set the first router via
+    ///      `initializeV6_SetReservationRouter`. Only the admin can replace
+    ///      an existing router, once, via `initializeV7_RepairReservationRouter`.
     function setReservationRouter(address _reservationRouter)
         external
         onlyGovernance
@@ -2234,13 +2213,11 @@ contract Bridge is
     ///         UTXO-reservation surface (see `ReservationRouter`) is exposed
     ///         without growing the Bridge implementation past the EIP-170
     ///         size limit.
-    /// @dev The router address can only be set once, by the governance, via
-    ///      `setReservationRouter`; replacing it requires a Bridge
-    ///      implementation upgrade. Calls made before the router is set
-    ///      revert. The fallback dispatch path itself accepts no value
-    ///      (unrelated Bridge functions such as `submitFraudChallenge`
-    ///      handle ETH deposits separately -- the Bridge as a whole does
-    ///      accept and custody ETH).
+    /// @dev Governance or the proxy admin (V6) can set the initial router.
+    ///      The admin can use V7 once for initial wiring or repair.
+    ///      Until wiring, unmatched selectors revert. Once wired, the
+    ///      router handles unknown selectors and this fallback forwards
+    ///      its return or revert data unchanged. This path accepts no ETH.
     /* solhint-disable payable-fallback, no-complex-fallback */
     fallback() external {
         address reservationRouter = self.reservationRouter;
@@ -2250,10 +2227,7 @@ contract Bridge is
         // solhint-disable-next-line no-inline-assembly
         assembly {
             calldatacopy(0, 0, calldatasize())
-            // The router address is written exactly once by the governance
-            // via `setReservationRouter` and afterwards changeable only
-            // through a Bridge implementation upgrade, so this delegatecall
-            // target is as trusted as the Bridge implementation itself.
+            // The router runs with the same authority as this implementation.
             // slither-disable-next-line controlled-delegatecall
             /// @custom:oz-upgrades-unsafe-allow delegatecall
             let result := delegatecall(
@@ -2267,21 +2241,6 @@ contract Bridge is
             returndatacopy(0, 0, returndatasize())
             switch result
             case 0 {
-                if iszero(returndatasize()) {
-                    // The router has no fallback of its own, so a
-                    // genuinely unknown selector reaching it after wiring
-                    // reverts with empty returndata. Re-encode the same
-                    // "Unknown function" reason used pre-wiring instead of
-                    // bubbling up an empty, message-less revert.
-                    mstore(
-                        0x00,
-                        0x08c379a000000000000000000000000000000000000000000000000000000000
-                    )
-                    mstore(0x04, 0x20)
-                    mstore(0x24, 16)
-                    mstore(0x44, "Unknown function")
-                    revert(0x00, 0x64)
-                }
                 revert(0, returndatasize())
             }
             default {

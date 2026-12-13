@@ -77,13 +77,11 @@ import "./Reservation.sol";
 ///         or authority — every state-changing entry point reverts. The
 ///         router needs no initialization and has no initializer.
 ///
-///      4. UPGRADE MODEL. The Bridge stores the router address in
-///         `BridgeState.Storage.reservationRouter`, settable exactly once
-///         via `Bridge.setReservationRouter`. Replacing router code
-///         afterwards requires a Bridge implementation upgrade (the same
-///         ceremony as any Bridge logic change), keeping code-change
-///         authority exactly where it is today: with the proxy admin, not
-///         with the parameter governance.
+///      4. UPGRADE MODEL. Governance can set the first router via
+///         `Bridge.setReservationRouter`. The proxy admin can do so via
+///         `Bridge.initializeV6_SetReservationRouter` and can set or replace
+///         the router once via `Bridge.initializeV7_RepairReservationRouter`.
+///         Further changes require a new Bridge implementation.
 contract ReservationRouter is
     Governable,
     Initializable,
@@ -183,6 +181,12 @@ contract ReservationRouter is
             "Caller is not SPV maintainer"
         );
         _;
+    }
+
+    /// @notice Rejects selectors unknown to both the Bridge and the router.
+    // solhint-disable-next-line payable-fallback
+    fallback() external {
+        revert("Unknown function");
     }
 
     /// @notice Single entry point for all reservation lifecycle SPV proofs:
