@@ -5,9 +5,20 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
   const { deployments, getNamedAccounts, helpers } = hre
   const { deployer } = await getNamedAccounts()
 
-  const Bank = await deployments.get("Bank")
-  const TBTCVault = await deployments.get("TBTCVault")
-  const Bridge = await deployments.get("Bridge")
+  const existingDeployment = async (name: string) => {
+    const deployment = await deployments.getOrNull(name)
+    if (!deployment) {
+      throw new Error(
+        `ReservationVault requires an existing ${name} deployment. ` +
+          "On a fresh network, run the full deployment without --tags."
+      )
+    }
+    return deployment
+  }
+
+  const Bank = await existingDeployment("Bank")
+  const TBTCVault = await existingDeployment("TBTCVault")
+  const Bridge = await existingDeployment("Bridge")
 
   const reservationVault = await deployments.deploy("ReservationVault", {
     from: deployer,
@@ -16,19 +27,18 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
     waitConfirmations: 1,
   })
 
-  // NOTE: To activate reservations, the following must happen (none of it
-  // performed by this script):
-  // 0. The reservation router must be wired into the Bridge. A fresh Bridge
-  //    deployment wires it directly (see `06_deploy_bridge.ts`, while the
-  //    deployer still holds governance). An already-deployed,
-  //    governance-transferred Bridge has no such reachable path -- it must
-  //    be wired atomically with the implementation upgrade that ships the
-  //    router, via `ProxyAdmin.upgradeAndCall` calling
-  //    `Bridge.initializeV6_SetReservationRouter(routerAddress)`.
-  // 1. While the vault remains untrusted, stage and finalize the reservation
-  //    vault and parameters through `BridgeGovernance`,
-  // 2. As the final activation step, mark the vault as trusted through
-  //    `BridgeGovernance.setVaultStatus(vault, true)`.
+  // This script leaves the vault inert. Activation is a separate process.
+  // 1. Wire the router before staging parameters. Script 06 wires a fresh
+  //    Bridge. On an existing proxy, ProxyAdmin.upgradeAndCall can invoke
+  //    initializeV6_SetReservationRouter during the upgrade or later.
+  //    initializeV7_RepairReservationRouter also permits a first wire but
+  //    consumes the one-time repair.
+  // 2. If BridgeGovernance lacks reservation parameter updates, transfer
+  //    governance to a version that supports them (48-hour delay on mainnet).
+  //    If a RedemptionWatchtower is configured, upgrade its proxy to a
+  //    version that implements getReservedRedemptionDelay.
+  // 3. Stage and finalize the vault and parameters through BridgeGovernance
+  //    while the vault is untrusted. Call setVaultStatus(vault, true) last.
 
   if (hre.network.tags.etherscan) {
     await helpers.etherscan.verify(reservationVault)
@@ -37,13 +47,7 @@ const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
 
 export default func
 
+// Keep both vault tags independent of core deploy scripts. Script 06 rejects
+// an existing Bridge and scripts 02/05/07 can redeploy live contracts when
+// bytecode changes. A full deployment runs them before this script by filename.
 func.tags = ["ReservationVault"]
-// The Bridge is read above but deliberately not a dependency: listing it would
-// make this tag and `ReservationVaultOwnership` run `06_deploy_bridge.ts`,
-// which throws once a Bridge deployment exists. A network that already has a
-// Bridge deploys the vault through this tag; its dependencies re-run the Bank,
-// TBTC and TBTCVault scripts, which redeploy any of those contracts whose
-// build differs from its saved record. A network without a Bridge gets the
-// vault from the full deployment, which runs `06_deploy_bridge.ts` before
-// this script.
-func.dependencies = ["Bank", "TBTCVault"]

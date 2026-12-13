@@ -1,8 +1,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { deployments } from "hardhat"
-import { expect } from "chai"
+import chai, { expect } from "chai"
+import chaiAsPromised from "chai-as-promised"
 import func from "../../deploy/95_deploy_reservation_vault"
+
+chai.use(chaiAsPromised)
 
 describe("Deploy Script 95: ReservationVault", () => {
   const deployer = "0x1234567890123456789012345678901234567890"
@@ -11,11 +14,7 @@ describe("Deploy Script 95: ReservationVault", () => {
   const bridge = "0x0000000000000000000000000000000000000003"
   const reservationVault = "0x0000000000000000000000000000000000000004"
 
-  it("does not recursively execute the Bridge deployment", () => {
-    expect(func.dependencies).to.deep.equal(["Bank", "TBTCVault"])
-  })
-
-  it("reads the existing Bridge address for the vault constructor", async () => {
+  function mockDeployment(missing?: string) {
     const getCalls: string[] = []
     const deployCalls: Array<{ name: string; options: any }> = []
     const addresses: Record<string, string> = {
@@ -26,9 +25,9 @@ describe("Deploy Script 95: ReservationVault", () => {
 
     const mockHre: any = {
       deployments: {
-        get: async (name: string) => {
+        getOrNull: async (name: string) => {
           getCalls.push(name)
-          return { address: addresses[name] }
+          return name === missing ? null : { address: addresses[name] }
         },
         deploy: async (name: string, options: any) => {
           deployCalls.push({ name, options })
@@ -44,9 +43,29 @@ describe("Deploy Script 95: ReservationVault", () => {
       network: { tags: {} },
     }
 
+    return { mockHre, getCalls, deployCalls }
+  }
+
+  it("does not recursively execute core deployments", () => {
+    expect(func.dependencies).to.be.undefined
+  })
+
+  const prerequisites = ["Bank", "TBTCVault", "Bridge"]
+  prerequisites.forEach((name) => {
+    it(`requires an existing ${name} before deploying the vault`, async () => {
+      const { mockHre, deployCalls } = mockDeployment(name)
+      await expect(func(mockHre)).to.be.rejectedWith(
+        new RegExp(`existing ${name} deployment.*full deployment`)
+      )
+      expect(deployCalls).to.be.empty
+    })
+  })
+
+  it("reads the existing addresses for the vault constructor", async () => {
+    const { mockHre, getCalls, deployCalls } = mockDeployment()
     await func(mockHre)
 
-    expect(getCalls).to.deep.equal(["Bank", "TBTCVault", "Bridge"])
+    expect(getCalls).to.deep.equal(prerequisites)
     expect(deployCalls).to.have.lengthOf(1)
     expect(deployCalls[0]).to.deep.equal({
       name: "ReservationVault",
@@ -59,12 +78,6 @@ describe("Deploy Script 95: ReservationVault", () => {
     })
   })
 
-  // The full fixture stands in for a live network whose deployment records
-  // already hold every contract, the Bridge included. Re-running a tag on it
-  // runs the tag's dependency scripts the way `hardhat deploy --tags` does.
-  // `06_deploy_bridge.ts` throws on such a network, as its proxy deployment
-  // refuses an existing Bridge record, so a tag run that completes also shows
-  // that the tag left the Bridge script out.
   describe("when the network already has a Bridge", () => {
     const runOptions = {
       resetMemory: false,
@@ -75,6 +88,9 @@ describe("Deploy Script 95: ReservationVault", () => {
     const readDeployedAddresses = async () => {
       const bridgeDeployment = await deployments.get("Bridge")
       return {
+        bank: (await deployments.get("Bank")).address,
+        tbtc: (await deployments.get("TBTC")).address,
+        tbtcVault: (await deployments.get("TBTCVault")).address,
         bridge: bridgeDeployment.address,
         bridgeImplementation: bridgeDeployment.implementation,
         reservationRouter: (await deployments.get("ReservationRouter")).address,
@@ -86,20 +102,29 @@ describe("Deploy Script 95: ReservationVault", () => {
       await deployments.fixture()
     })
 
-    it("runs the ReservationVault tag without redeploying the Bridge, the router or the vault", async () => {
-      const addressesBefore = await readDeployedAddresses()
+    const tags = ["ReservationVault", "ReservationVaultOwnership"]
+    tags.forEach((tag) => {
+      it(`runs ${tag} without attempting to redeploy core contracts`, async () => {
+        const addressesBefore = await readDeployedAddresses()
 
-      await deployments.run(["ReservationVault"], runOptions)
+        // A same-build fixture reuses the original addresses even if core
+        // scripts run. Check every deploy attempt so a different live build
+        // cannot turn a silent reuse into a redeployment.
+        const { deploy } = deployments
+        const attempts: string[] = []
+        deployments.deploy = (name, options) => {
+          attempts.push(name)
+          return deploy(name, options)
+        }
+        try {
+          await deployments.run([tag], runOptions)
+        } finally {
+          deployments.deploy = deploy
+        }
 
-      expect(await readDeployedAddresses()).to.deep.equal(addressesBefore)
-    })
-
-    it("runs the ReservationVaultOwnership tag without redeploying the Bridge, the router or the vault", async () => {
-      const addressesBefore = await readDeployedAddresses()
-
-      await deployments.run(["ReservationVaultOwnership"], runOptions)
-
-      expect(await readDeployedAddresses()).to.deep.equal(addressesBefore)
+        expect(attempts).to.deep.equal(["ReservationVault"])
+        expect(await readDeployedAddresses()).to.deep.equal(addressesBefore)
+      })
     })
   })
 })
