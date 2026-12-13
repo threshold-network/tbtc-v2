@@ -899,21 +899,18 @@ describe("Bridge - Reservation", () => {
       await increaseTime(redemptionTimeout + 1)
 
       const wallet = await bridge.wallets(liveWalletPubKeyHash)
+      // smock also records calls from gas estimation. Supply the gas limit
+      // so only the mined transaction contributes to the seize count.
       const tx = await bridge
         .connect(thirdParty)
-        .notifyReservedRedemptionTimeout(liveReservationKey, walletMembersIDs)
+        .notifyReservedRedemptionTimeout(liveReservationKey, walletMembersIDs, {
+          gasLimit: 2_000_000,
+        })
 
       await expect(tx)
         .to.emit(bridge, "ReservedRedemptionTimedOut")
         .withArgs(liveReservationKey, liveWalletPubKeyHash)
-      // The timeout notify is routed through the ReservationRouter
-      // delegatecall, under which the smock wallet-registry fake records
-      // the single `seize` external call twice (proved one on-chain call
-      // with a temporary library-level counter). Assert with `calledWith`
-      // rather than `calledOnceWith`, which the duplicate smock record
-      // breaks; the semantic assertion -- the timeout slashes the wallet
-      // with exactly these parameters from the notifier -- is preserved.
-      expect(walletRegistry.seize).to.have.been.calledWith(
+      expect(walletRegistry.seize).to.have.been.calledOnceWith(
         redemptionTimeoutSlashingAmount,
         redemptionTimeoutNotifierRewardMultiplier,
         await thirdParty.getAddress(),
