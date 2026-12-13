@@ -2,7 +2,7 @@ import fs from "fs"
 import path from "path"
 import { HardhatRuntimeEnvironment } from "hardhat/types"
 import { DeployFunction, DeployOptions } from "hardhat-deploy/types"
-import { providers, utils } from "ethers"
+import { constants, providers, utils } from "ethers"
 
 import {
   EIP_1967_ADMIN_SLOT,
@@ -28,6 +28,15 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const { deploy, get, save } = deployments
   const { deployer } = await getNamedAccounts()
   const { ethers } = hre
+
+  const Bridge = await get("Bridge")
+  await assertReservationRouterNotSilentlyShipped(
+    Bridge.address,
+    ethers.provider,
+    encodeUpgrade(Bridge.address, constants.AddressZero),
+    "a bare ProxyAdmin.upgrade() with no initializer call"
+  )
+  const RebateStaking = await get("RebateStaking")
 
   // Patch ethers.js v5 Formatter to handle empty-string `to` field returned
   // by some RPC providers for contract-creation transactions. Without this
@@ -73,7 +82,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const Wallets = await get("Wallets")
   const Fraud = await get("Fraud")
   const MovingFunds = await get("MovingFunds")
-  const Reservation = await get("Reservation")
 
   // --- Step 4: Deploy new Bridge implementation ---
   // Linked to existing Deposit + new Redemption + unchanged libs.
@@ -93,10 +101,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     skipIfAlreadyDeployed: false,
     libraries: bridgeLibraries,
   })
-
-  // --- Step 4b: Guard against silently shipping the reservation router
-  //     unwired --- see the actual guard call below, once this script's
-  //     Bridge upgrade calldata has been generated.
 
   // --- Step 5: Deploy new RebateStaking implementation (PR #939) ---
   console.log("\n--- Deploying RebateStaking implementation ---")
@@ -120,9 +124,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   // proxy artifact with the new implementation address and ABI so that
   // hardhat-deploy and downstream tooling reflect the upgraded state.
   console.log("\n--- Updating proxy deployment artifacts ---")
-
-  const Bridge = await get("Bridge")
-  const RebateStaking = await get("RebateStaking")
 
   const bridgeArtifact = artifacts.readArtifactSync("Bridge")
   await save("Bridge", {
@@ -178,16 +179,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   console.log(`    Selector: ${bridgeUpgradeCalldata.slice(0, 10)}`)
   console.log(`    Proxy: ${Bridge.address}`)
   console.log(`    New impl: ${bridgeImpl.address}`)
-
-  // --- Step 4b (continued): Guard against silently shipping the
-  //     reservation router unwired --- checked against the actual
-  //     generated calldata and live on-chain state now that both exist.
-  await assertReservationRouterNotSilentlyShipped(
-    Bridge.address,
-    ethers.provider,
-    bridgeUpgradeCalldata,
-    "a bare `ProxyAdmin.upgrade()` with no initializer call"
-  )
 
   // --- Step 8: Save deployment summary JSON ---
   const chainId = await hre.getChainId()

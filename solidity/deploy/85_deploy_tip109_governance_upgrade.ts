@@ -33,69 +33,37 @@ export const KNOWN_COUNCIL_SAFE = "0x9F6e831c8f8939dc0c830c6e492e7cef4f9c2f5f"
 export const KNOWN_T_TOKEN = "0xCdF7028ceAB81fA0C6971208e83fa7872994beE5"
 
 /**
- * Fails loudly if this script's actual, already-encoded Bridge proxy
- * upgrade calldata would leave the reservation router unwired on an
- * already-governance-transferred Bridge that isn't wired yet. Checks two
- * things, not the compiled implementation's ABI (which -- from this
- * commit on -- unconditionally includes the router-wiring functions in
- * every build, so ABI presence alone can never distinguish "operator
- * forgot to wire the router" from "router already wired on the target
- * proxy"):
+ * Check the planned ProxyAdmin call and the live Bridge before deploying.
+ * The implementation address is unknown until deployment. Both scripts use
+ * their final encoder with a zero placeholder for that argument alone, which
+ * leaves the proxy address and any initializer calldata unchanged.
  *
- *   1. Whether `upgradeCalldata` (the exact bytes this script sends to
- *      `ProxyAdmin`) itself calls `initializeV6_SetReservationRouter` --
- *      decoded from the `upgradeAndCall` inner-call field, if present.
- *   2. If not, whether the router is already wired on-chain by querying
- *      `Bridge.getReservationRouter()` directly against
- *      `bridgeProxyAddress`. A revert (the current on-chain implementation
- *      predates that function entirely) is treated as "not wired".
- *
- * Only throws when both are false: the upgrade doesn't wire it, and it
- * isn't wired already.
- *
- * `initializeV6_SetReservationRouter` is gated to the ERC-1967 proxy admin
- * (see `Bridge.sol`), so shipping it unwired is not a hijack risk -- the
- * router just stays disabled until a deliberate follow-up
- * `ProxyAdmin.upgradeAndCall(bridgeImpl, initializeV6Calldata)`. This guard
- * exists so that follow-up doesn't get silently forgotten.
- *
- * Shared by scripts 85 and 86, whose Bridge proxy upgrades ship the new
- * implementation differently (one via `upgradeAndCall` with an unrelated
- * inner call, the other via a bare `upgrade()`).
- *
- * @param bridgeProxyAddress - Address of the Bridge proxy being upgraded.
- * @param ethersProvider - Provider used for the live `getReservationRouter`
- *        read.
- * @param upgradeCalldata - The exact calldata this script sends to
- *        `ProxyAdmin` for the Bridge upgrade (`upgrade()` or
- *        `upgradeAndCall()`).
- * @param upgradeShape - Human-readable description of `upgradeCalldata`,
- *        used only in the thrown error message.
+ * A proxy without a router may still be upgraded with an explicit operator
+ * acknowledgement. Reservations stay disabled until a later wiring call.
  */
 export async function assertReservationRouterNotSilentlyShipped(
   bridgeProxyAddress: string,
-  ethersProvider: providers.Provider,
+  ethersProvider: Pick<providers.Provider, "call">,
   upgradeCalldata: string,
   upgradeShape: string
 ): Promise<void> {
-  let wiresRouterInThisUpgrade = false
   try {
-    const decoded = proxyAdminInterface.decodeFunctionData(
+    const [proxy, , data] = proxyAdminInterface.decodeFunctionData(
       "upgradeAndCall",
       upgradeCalldata
     )
-    const innerData = decoded[2] as string
-    wiresRouterInThisUpgrade =
-      innerData !== "0x" &&
-      innerData.slice(0, 10) ===
-        bridgeInterface.getSighash("initializeV6_SetReservationRouter")
+    const initializer = bridgeInterface.parseTransaction({ data })
+    // V7 also accepts a first wire when the router slot is still empty.
+    if (
+      proxy === utils.getAddress(bridgeProxyAddress) &&
+      (initializer.name === "initializeV6_SetReservationRouter" ||
+        initializer.name === "initializeV7_RepairReservationRouter") &&
+      initializer.args[0] !== constants.AddressZero
+    ) {
+      return
+    }
   } catch {
-    // Not an `upgradeAndCall` (e.g. script 86's bare `upgrade()`) -- no
-    // inner call, so it cannot wire the router either.
-  }
-
-  if (wiresRouterInThisUpgrade) {
-    return
+    // A bare upgrade or unrecognized initializer cannot establish wiring.
   }
 
   let currentlyWired = false
@@ -109,9 +77,8 @@ export async function assertReservationRouterNotSilentlyShipped(
       utils.defaultAbiCoder.decode(["address"], raw)[0] !==
         constants.AddressZero
   } catch {
-    // The current on-chain Bridge implementation predates
-    // `getReservationRouter()` entirely (no matching selector, no
-    // fallback) -- that unambiguously means "not wired".
+    // Older implementations lack the getter. Treat an unreadable slot as
+    // unwired so the operator must explicitly acknowledge the upgrade.
   }
 
   if (
@@ -121,11 +88,10 @@ export async function assertReservationRouterNotSilentlyShipped(
     throw new Error(
       "This upgrade would leave the UTXO-reservation router unwired on an " +
         `already-governance-transferred Bridge (${bridgeProxyAddress}): ` +
-        `it generates ${upgradeShape}, and the router is not wired on-chain ` +
-        "either. Either (a) wire the router in the same upgrade via " +
-        "`upgradeAndCall` + `initializeV6_SetReservationRouter`, or (b) set " +
-        "DEPLOY_TIP109_ACK_RESERVATION_ROUTER=true to acknowledge this and " +
-        "proceed with the router left unset for now."
+        `it generates ${upgradeShape}. To defer wiring, set ` +
+        "DEPLOY_TIP109_ACK_RESERVATION_ROUTER=true and schedule a separate " +
+        "ProxyAdmin.upgradeAndCall with initializeV6_SetReservationRouter " +
+        "before activating reservations."
     )
   }
 }
@@ -141,6 +107,7 @@ const PROXY_ADMIN_ABI = [
 const BRIDGE_ABI = [
   "function initializeV5_RepairRebateStaking(address newRebateStaking)",
   "function initializeV6_SetReservationRouter(address _reservationRouter)",
+  "function initializeV7_RepairReservationRouter(address _reservationRouter)",
   "function getReservationRouter() view returns (address)",
 ]
 
@@ -422,6 +389,17 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   console.log(`Network: ${hre.network.name}`)
   console.log(`Deployer: ${deployer}`)
 
+  const Bridge = await get("Bridge")
+  await assertReservationRouterNotSilentlyShipped(
+    Bridge.address,
+    ethers.provider,
+    encodeBridgeUpgradeAndCall(Bridge.address, constants.AddressZero),
+    "a ProxyAdmin.upgradeAndCall that already uses its inner call for " +
+      "initializeV5_RepairRebateStaking"
+  )
+  const RebateStaking = await get("RebateStaking")
+  const BridgeGovernance = await get("BridgeGovernance")
+
   // --- Step 1: Deploy new library versions ---
   // Deposit has rebate integration changes; Redemption has the balanceOwner
   // fix. Both require fresh deployments.
@@ -437,7 +415,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const Wallets = await get("Wallets")
   const Fraud = await get("Fraud")
   const MovingFunds = await get("MovingFunds")
-  const Reservation = await get("Reservation")
 
   console.log("Existing library addresses:")
   console.log(`  DepositSweep: ${DepositSweep.address}`)
@@ -466,10 +443,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     libraries: bridgeLibraries,
   })
 
-  // --- Step 3b: Guard against silently shipping the reservation router
-  //     unwired --- see the actual guard call below, once this script's
-  //     Bridge upgrade calldata has been generated.
-
   // --- Step 4: Deploy RebateStaking implementation ---
   // Implementation-only (NOT a proxy). Uses a distinct artifact name to
   // avoid overwriting the existing RebateStaking proxy artifact. The actual
@@ -494,7 +467,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   // The Bridge proxy stores the ProxyAdmin address in the EIP-1967
   // admin storage slot. Reading it on-chain avoids hardcoding.
   console.log("\n--- Discovering ProxyAdmin ---")
-  const Bridge = await get("Bridge")
   const adminData = await ethers.provider.getStorageAt(
     Bridge.address,
     EIP_1967_ADMIN_SLOT
@@ -524,9 +496,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   //                     BridgeGovernance.beginDepositTreasuryFeeDivisorUpdate()
   //                     -> [wait 48h] -> finalizeDepositTreasuryFeeDivisorUpdate()
   console.log("\n--- Generating governance calldata ---")
-
-  const RebateStaking = await get("RebateStaking")
-  const BridgeGovernance = await get("BridgeGovernance")
 
   // Timelock actions array: RebateStaking upgrade FIRST, Bridge upgradeAndCall
   // SECOND. This ordering ensures the RebateStaking proxy has the new 3-arg
@@ -561,18 +530,6 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
       "New impl": bridgeImpl.address,
       "Inner call": "initializeV5_RepairRebateStaking(address(0))",
     }
-  )
-
-  // --- Step 3b (continued): Guard against silently shipping the
-  //     reservation router unwired --- checked against the actual
-  //     generated calldata and live on-chain state now that both exist.
-  await assertReservationRouterNotSilentlyShipped(
-    Bridge.address,
-    ethers.provider,
-    bridgeUpgradeCalldata,
-    "a `ProxyAdmin.upgradeAndCall()` whose inner call is " +
-      "`initializeV5_RepairRebateStaking`, which does not wire the router " +
-      "either"
   )
 
   // Council Safe direct action: setRebateStaking on BridgeGovernance

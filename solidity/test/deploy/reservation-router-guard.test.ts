@@ -1,11 +1,13 @@
 import chai, { expect } from "chai"
 import chaiAsPromised from "chai-as-promised"
 import { utils, constants } from "ethers"
+import type { HardhatRuntimeEnvironment } from "hardhat/types"
 
 import {
   assertReservationRouterNotSilentlyShipped,
   encodeBridgeUpgradeAndCall,
 } from "../../deploy/85_deploy_tip109_governance_upgrade"
+import deployHotfix from "../../deploy/86_deploy_tip109_hotfix"
 
 chai.use(chaiAsPromised)
 
@@ -97,25 +99,49 @@ describe("assertReservationRouterNotSilentlyShipped", () => {
     ).to.be.rejectedWith(/bare `ProxyAdmin.upgrade\(\)`/)
   })
 
-  it("should not throw when the upgrade calldata itself wires the router via initializeV6", async () => {
-    // A future script that really does wire the router in the same
-    // `upgradeAndCall` must pass even though not currently wired.
+  const wiringInitializers = [
+    "initializeV6_SetReservationRouter",
+    "initializeV7_RepairReservationRouter",
+  ]
+  wiringInitializers.forEach((initializer) => {
+    it(`accepts a first wire through ${initializer}`, async () => {
+      const initData = new utils.Interface([
+        `function ${initializer}(address)`,
+      ]).encodeFunctionData(initializer, [WIRED_ROUTER])
+      const upgradeCalldata = proxyAdminInterface.encodeFunctionData(
+        "upgradeAndCall",
+        [BRIDGE_PROXY, NEW_IMPL, initData]
+      )
+
+      await expect(
+        assertReservationRouterNotSilentlyShipped(
+          BRIDGE_PROXY,
+          providerWith(NOT_WIRED_CALL_RESULT),
+          upgradeCalldata,
+          "a ProxyAdmin.upgradeAndCall wiring the router"
+        )
+      ).to.not.be.rejected
+    })
+  })
+
+  it("does not count a V7 call for another proxy as wiring the Bridge", async () => {
     const initData = new utils.Interface([
-      "function initializeV6_SetReservationRouter(address _reservationRouter)",
-    ]).encodeFunctionData("initializeV6_SetReservationRouter", [WIRED_ROUTER])
+      "function initializeV7_RepairReservationRouter(address)",
+    ]).encodeFunctionData("initializeV7_RepairReservationRouter", [
+      WIRED_ROUTER,
+    ])
     const upgradeCalldata = proxyAdminInterface.encodeFunctionData(
       "upgradeAndCall",
-      [BRIDGE_PROXY, NEW_IMPL, initData]
+      [WIRED_ROUTER, NEW_IMPL, initData]
     )
-
     await expect(
       assertReservationRouterNotSilentlyShipped(
         BRIDGE_PROXY,
         providerWith(NOT_WIRED_CALL_RESULT),
         upgradeCalldata,
-        "a `ProxyAdmin.upgradeAndCall()` wiring the router"
+        "an upgrade of a different proxy"
       )
-    ).to.not.be.rejected
+    ).to.be.rejectedWith(/unwired/)
   })
 
   it("should not throw when the router is already wired on-chain", async () => {
@@ -162,6 +188,26 @@ describe("assertReservationRouterNotSilentlyShipped", () => {
         "a bare `ProxyAdmin.upgrade()` with no initializer call"
       )
     ).to.not.be.rejected
+  })
+
+  it("stops script 86 before deploying or saving any artifacts on an unwired Bridge", async () => {
+    const writes: string[] = []
+    const hre = {
+      getNamedAccounts: async () => ({ deployer: NEW_IMPL }),
+      ethers: { provider: providerWith(NOT_WIRED_CALL_RESULT) },
+      deployments: {
+        get: async (name: string) => {
+          expect(name).to.equal("Bridge")
+          return { address: BRIDGE_PROXY }
+        },
+        deploy: async (name: string) => writes.push(name),
+        save: async (name: string) => writes.push(name),
+      },
+    } as unknown as HardhatRuntimeEnvironment
+    await expect(deployHotfix(hre)).to.be.rejectedWith(
+      /unwired.*bare ProxyAdmin\.upgrade/
+    )
+    expect(writes).to.be.empty
   })
 
   it("should detect a bare upgrade() (script 86) as not wiring the router", async () => {

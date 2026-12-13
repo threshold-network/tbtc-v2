@@ -30,7 +30,6 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
   const MOVING_FUNDS_ADDRESS = "0x0000000000000000000000000000000000000006"
   const BRIDGE_IMPL_ADDRESS = "0x0000000000000000000000000000000000000007"
   const REBATE_IMPL_ADDRESS = "0x0000000000000000000000000000000000000008"
-  const RESERVATION_ADDRESS = "0x0000000000000000000000000000000000000009"
   const BRIDGE_PROXY_ADDRESS = "0x5e4861a80B55f035D899f66772117F00FA0E8e7B"
   const REBATE_STAKING_PROXY_ADDRESS =
     "0x0184739c02d51bFc1cc2E3a2bF6bbBe31e265a45"
@@ -49,7 +48,6 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
     Wallets: WALLETS_ADDRESS,
     Fraud: FRAUD_ADDRESS,
     MovingFunds: MOVING_FUNDS_ADDRESS,
-    Reservation: RESERVATION_ADDRESS,
     Bridge: BRIDGE_PROXY_ADDRESS,
     RebateStaking: REBATE_STAKING_PROXY_ADDRESS,
     BridgeGovernance: BRIDGE_GOV_ADDRESS,
@@ -261,9 +259,9 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
           "Wallets",
           "Fraud",
           "MovingFunds",
-          "Reservation",
         ]
         const getNames = getCalls.map((c) => c.name)
+        expect(getNames).not.to.include("Reservation")
 
         expectedLibraries.forEach((lib) => {
           expect(getNames).to.include(
@@ -351,13 +349,8 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
       before(async () => {
         originalEnv = process.env.DEPLOY_TIP109
         process.env.DEPLOY_TIP109 = "true"
-        // The current Bridge source includes the UTXO-reservation router
-        // wiring surface (`setReservationRouter` /
-        // `initializeV6_SetReservationRouter`), which this script's guard
-        // (see "Step 3b") would otherwise reject deploying via a bare
-        // `ProxyAdmin.upgrade()`. This integration test exercises the
-        // deployment mechanics only, not the router-wiring safety
-        // guard -- that guard has its own dedicated test below.
+        // Script 85 uses the initializer for V5. Exercise deployment
+        // independently of the wiring preflight tested below.
         originalAckEnv = process.env.DEPLOY_TIP109_ACK_RESERVATION_ROUTER
         process.env.DEPLOY_TIP109_ACK_RESERVATION_ROUTER = "true"
         await deployments.fixture()
@@ -438,15 +431,6 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
   })
 
   describe("reservation router wiring guard", () => {
-    // From this commit on the compiled Bridge ABI unconditionally contains
-    // the router-wiring functions, so the guard can no longer key on ABI
-    // presence; it decides on the actual generated calldata (does the
-    // upgrade wire the router?) and live on-chain state (is the router
-    // already wired?). These tests drive those two inputs via the mock
-    // provider (`callBehavior`) and inspect the real `func` end-to-end,
-    // including the script's `upgradeAndCall` inner
-    // `initializeV5_RepairRebateStaking` call (which never wires the
-    // router).
     let originalAckEnv: string | undefined
 
     beforeEach(() => {
@@ -462,11 +446,14 @@ describe("Deploy Script 85: TIP-109 Governance Upgrade", () => {
       }
     })
 
-    it("should throw when the upgrade doesn't wire the router, it isn't wired on-chain, and no ack env var is set", async () => {
-      const { mockHre } = createMockHre({ callBehavior: "notWired" })
+    it("stops before deployment and explains how to defer wiring after V5", async () => {
+      const { mockHre, deployCalls } = createMockHre({
+        callBehavior: "notWired",
+      })
       await expect(func(mockHre)).to.be.rejectedWith(
-        /would leave the UTXO-reservation router unwired/
+        /initializeV5_RepairRebateStaking.*separate ProxyAdmin\.upgradeAndCall with initializeV6_SetReservationRouter/
       )
+      expect(deployCalls).to.be.empty
     })
 
     it("should not throw when the ack env var is set to true", async () => {
