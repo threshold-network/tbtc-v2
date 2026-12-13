@@ -1,6 +1,13 @@
 import type { HardhatRuntimeEnvironment } from "hardhat/types"
 import type { DeployFunction } from "hardhat-deploy/types"
 
+// Keep reservations disabled on the temporary storage layout. Before
+// activation on the final router layout, ensure Bridge governance is held
+// by a BridgeGovernance that supports reservation parameter updates and
+// upgrade any configured RedemptionWatchtower proxy to support
+// isSafeReservedRedemption, getReservedRedemptionDelay and raiseReservedObjection.
+// When replacing a vault, revoke its trust before changing the designation.
+// Otherwise pooled deposits can incur an additional initiation fee.
 const func: DeployFunction = async (hre: HardhatRuntimeEnvironment) => {
   const { deployments, getNamedAccounts, helpers } = hre
   const { deployer } = await getNamedAccounts()
