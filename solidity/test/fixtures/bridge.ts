@@ -169,7 +169,7 @@ export default async function bridgeFixture(): Promise<{
   // Deploys a new instance of Bridge contract behind a proxy. Allows to
   // specify txProofDifficultyFactor. The new instance is deployed with
   // a random name to do not conflict with the main deployed instance.
-  // Same parameters as in `05_deploy_bridge.ts` deployment script are used.
+  // Same parameters as in `06_deploy_bridge.ts` deployment script are used.
   const deployBridge = async (
     txProofDifficultyFactor: number,
     wireReservationRouter = true
@@ -205,14 +205,9 @@ export default async function bridgeFixture(): Promise<{
         },
         proxyOpts: {
           kind: "transparent",
-          // Allow external libraries linking. We need to ensure manually that the
-          // external  libraries we link are upgrade safe, as the OpenZeppelin plugin
-          // doesn't perform such a validation yet.
-          // See: https://docs.openzeppelin.com/upgrades-plugins/1.x/faq#why-cant-i-use-external-libraries
-          // The Bridge's fallback delegatecalls into the ReservationRouter
-          // (see docs/rfc/rfc-13.adoc); this is guarded so it can only be
-          // triggered through the proxy, not on the implementation itself.
-          unsafeAllow: ["external-library-linking", "delegatecall"],
+          // OpenZeppelin cannot validate linked libraries. The fallback
+          // has its own scoped delegatecall annotation.
+          unsafeAllow: ["external-library-linking"],
         },
       }
     )

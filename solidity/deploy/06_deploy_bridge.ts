@@ -1,4 +1,3 @@
-import { constants } from "ethers"
 import { HardhatRuntimeEnvironment } from "hardhat/types"
 import { DeployFunction, DeployOptions } from "hardhat-deploy/types"
 
@@ -79,49 +78,21 @@ const func: DeployFunction = async function deployBridge(
       },
       proxyOpts: {
         kind: "transparent",
-        // Allow external libraries linking. We need to ensure manually that the
-        // external  libraries we link are upgrade safe, as the OpenZeppelin plugin
-        // doesn't perform such a validation yet.
-        // See: https://docs.openzeppelin.com/upgrades-plugins/1.x/faq#why-cant-i-use-external-libraries
-        // The Bridge's fallback delegatecalls into the ReservationRouter
-        // (see docs/rfc/rfc-13.adoc); this is guarded so it can only be
-        // triggered through the proxy, not on the implementation itself.
-        unsafeAllow: ["external-library-linking", "delegatecall"],
+        // OpenZeppelin cannot validate linked libraries. The fallback
+        // has its own scoped delegatecall annotation.
+        unsafeAllow: ["external-library-linking"],
       },
     }
   )
 
-  // Point the Bridge's fallback at the reservation router. The deployer
-  // holds the Bridge governance right after initialization (it is
-  // transferred to the governance account in a later script), so this
-  // one-time wiring can be done here.
-  //
-  // The write is idempotent: re-running this script against an existing
-  // Bridge that is already wired to the *same* router is a no-op (the
-  // underlying `setReservationRouter` reverts "Reservation router already
-  // set" on a second write, so without this guard a redeploy would abort
-  // the whole script). If the existing Bridge is wired to a *different*
-  // router, throw a named, actionable error rather than surfacing a
-  // generic revert from the governance setter.
-  const bridgeContract = await ethers.getContractAt("Bridge", bridge.address)
-  const wiredRouter = await bridgeContract.getReservationRouter()
-  if (
-    wiredRouter.toLowerCase() !== constants.AddressZero &&
-    wiredRouter.toLowerCase() !== ReservationRouter.address.toLowerCase()
-  ) {
-    throw new Error(
-      "Bridge is already wired to a different reservation router " +
-        `(${wiredRouter}) than this script would deploy (${ReservationRouter.address}); ` +
-        "refusing to overwrite. Re-run with the deployed router address or " +
-        "use the proxy-admin repair path (Bridge.initializeV7_RepairReservationRouter) " +
-        "to recover."
-    )
-  }
-  if (wiredRouter.toLowerCase() === constants.AddressZero) {
-    await bridgeContract
-      .connect(await ethers.getSigner(deployer))
-      .setReservationRouter(ReservationRouter.address)
-  }
+  // deployProxy only returns for a fresh Bridge. Confirm the one-time
+  // wiring while the deployer still holds governance.
+  await deployments.execute(
+    "Bridge",
+    { from: deployer, log: true, waitConfirmations: 1 },
+    "setReservationRouter",
+    ReservationRouter.address
+  )
 
   if (hre.network.tags.etherscan) {
     await helpers.etherscan.verify(Deposit)
