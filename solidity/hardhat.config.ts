@@ -85,48 +85,20 @@ const config: HardhatUserConfig = {
       "@keep-network/ecdsa/contracts/WalletRegistry.sol":
         ecdsaSolidityCompilerConfig,
       "contracts/bridge/BridgeGovernance.sol": bridgeGovernanceCompilerConfig,
-      // Preserve the Bridge's EIP-170 deployment margin. Even with the
-      // UTXO-reservation surface moved out to the delegatecall
-      // ReservationRouter (and the rebased core reservation model on top),
-      // the post-move Bridge sits ~1,672 bytes over the limit at
-      // runs=1000 (26,248 B measured); the runs=90 setting used below
-      // leaves an 843 B margin (23,733 B measured; both figures are
-      // measured on this branch).
-      // The runtime-gas cost of the lower runs value on the
-      // deposit/redemption hot paths is expected to be small -- the
-      // Bridge is a thin dispatch shell over linked libraries (Deposit,
-      // DepositSweep, Redemption, ...) that stay at runs=1000 -- but is
-      // not currently backed by a committed gas-diff test, so treat it as
-      // an estimate rather than a measured fact. New reservation code
-      // goes into the ReservationRouter, which has its own EIP-170
-      // budget. Separately, the fallback's own delegatecall dispatch adds
-      // a measured fixed overhead per reservation call, isolated by
-      // comparing two calls through the same proxy (one that reaches the
-      // router, one that does not) so the pre-existing proxy hop cancels
-      // out of the comparison -- see the "delegatecall dispatch overhead"
-      // test in ReservationRouter.test.ts for the exact figure and bound.
-      // This is unrelated to the runs=1000-vs-90 setting above; it is
-      // the cost of the router architecture itself.
+      // Even with the reservation API in its own router, the Bridge
+      // exceeds EIP-170 at the default 1000 runs. See RFC 13 for sizes.
+      // The linked hot-path libraries keep their own optimizer settings.
       "contracts/bridge/Bridge.sol": {
         version: "0.8.17",
         settings: {
           optimizer: {
             enabled: true,
-            runs: 1,
+            runs: 90,
           },
         },
       },
-      // Reservation's external functions (requestReservedRedemption,
-      // notifyReservedRedemptionTimeout/Veto, extendReservation,
-      // updateReservationParameters) deploy as their own standalone
-      // library contract, separate from the internal-function bytecode
-      // Bridge.sol inlines. Without this override that standalone
-      // deployment fell back to the default runs=1000, pushing it past
-      // the EIP-170 limit on its own after the settlement-overwrite,
-      // Terminated-wallet, one-free-retry, and dust-value correctness
-      // fixes added real new logic. Matches Bridge.sol's runs=1 for the
-      // same reason: this is a thin dispatch shell, not a gas-critical
-      // hot loop.
+      // The linked Reservation library has a separate EIP-170 limit.
+      // Keep its size-oriented override independent of the Bridge.
       "contracts/bridge/Reservation.sol": {
         version: "0.8.17",
         settings: {

@@ -46,34 +46,24 @@ backing/fee model and the wallet lifecycle integration.
 
 === Problem
 
-Before this refactor, the monolithic Bridge (reservation surface still
-inline) had only ~400 bytes of EIP-170 deployed-code headroom left --
-not enough for the reservation surface, let alone its planned two-phase
-settlement state machine. Moving that surface out to a delegatecall
-`ReservationRouter` is necessary, but on its own it is not sufficient to
-fit within the mainnet-standard optimizer setting:
+The Bridge had too little room for two-phase settlement. Moving the
+reservation API into a separate router gives the router its own EIP-170
+budget. The Bridge and the linked `Reservation` library still need
+separate optimizer overrides to fit the 24,576-byte limit.
+
+The following sizes use solc 0.8.17 after moving the API into the router.
+`ReservationRouter.test.ts` checks the deployed bytecode of all three
+production artifacts because the test network permits larger stubs.
 
 [cols="2,1,1,1"]
 |===
-|Bridge variant |Optimizer `runs` |Deployed size |vs. EIP-170 limit (24,576 B)
+|Contract |Optimizer `runs` |Deployed size |EIP-170 margin
 
-|Post-move (this branch, with the rebased core reservation model)
-|1000 (mainnet standard)
-|26,248 B
-|~1,672 B over
-
-|Post-move (this branch, with the rebased core reservation model)
-|90 (reduced, see `solidity/hardhat.config.ts`)
-|23,733 B
-|843 B margin
+|Bridge (default, for comparison) |1000 |26,350 B |1,774 B over
+|Bridge |90 |23,802 B |774 B
+|ReservationRouter |1000 |4,557 B |20,019 B
+|Reservation |1 |22,662 B |1,914 B
 |===
-
-Both rows measure the *same*, already-refactored Bridge (23,733 B at the
-shipped `runs=90` setting); there is no post-move build that fits at
-`runs=1000`. The router's value is its own, independent 24 kB EIP-170
-budget for the reservation surface -- not "restored" Bridge headroom,
-since the Bridge itself still needs the reduced `runs=90` setting to fit
-even after the surface has moved out.
 
 === Considered shapes
 
@@ -89,7 +79,15 @@ removes, plus a brand-new trusted-party surface.
 with the address of a `ReservationRouter` contract and routes every call
 with an unmatched function selector to it via `delegatecall` from its
 fallback. Router code executes at the Bridge address, on Bridge storage,
-with Bridge Bank authority. Selectors and log topics observable at the Bridge address are unchanged at runtime; however the published Bridge contract ABI no longer includes the moved functions/views/events, so off-chain consumers use the `IReservationBridge`/`ReservationRouter` ABI alongside the Bridge ABI to reach the full surface.
+with Bridge Bank authority. The Bridge forwards return and revert data
+unchanged, including empty reverts. The router rejects unknown selectors
+with `Unknown function`. Before wiring, the Bridge itself returns that
+error for every unmatched selector.
+
+Selectors and log topics remain observable at the Bridge address.
+Clients use the `ReservationRouter` ABI there for the moved functions and
+events alongside the Bridge ABI. `IReservationBridge` covers the subset
+needed by on-chain consumers.
 
 *Placement rule*: not every reservation-adjacent read moves to the router.
 `Bridge.deposits`/`Bridge.isReservedDeposit` stay Bridge-side because they
@@ -105,35 +103,31 @@ re-anchor, dissolution, parameters) move to the router.
    the shared `BridgeState.Storage self`. All new reservation state is
    appended to `BridgeState.Storage` with a matching `__gap` reduction. A
    storage-layout parity test compares the canonicalized solc layouts of
-   `Bridge`, `BridgeStub` (prefix) and `ReservationRouter`, plus a fourth,
-   frozen-snapshot comparison that pins the layout at deploy time to guard
-   against future `BridgeState.Storage` drift once the router is live.
+   `Bridge`, `BridgeStub` (prefix) and `ReservationRouter`. A separate
+   comparison with a checked-in snapshot catches changes shared by all
+   three contracts.
 2. *No selector shadowing.* A selector declared by the Bridge never reaches
    the router. A test asserts selector disjointness (the `Governable`
    members inherited by both are identical by construction and exempt).
 3. *No standalone authority.* Direct calls to the router execute on its own
    empty storage: no governance, no SPV maintainer, no vault, no Bank
    authority — every state-changing entry point reverts.
-4. *Upgrade model.* The router address is set exactly once, either via
-   `Bridge.setReservationRouter` (governance-gated, fresh deployment
-   before governance transfer) or `Bridge.initializeV6_SetReservationRouter`
-   (ERC-1967-proxy-admin-gated retrofit path for an already-deployed,
-   governance-transferred Bridge). A bad initial wire can be corrected
-   once more via the proxy-admin-gated
-   `Bridge.initializeV7_RepairReservationRouter`; beyond that, replacing
-   router code requires a Bridge implementation upgrade. Pointing a
-   delegatecall target at new code *is* an implementation change, so it
-   deliberately carries implementation-upgrade ceremony, not
-   parameter-governance ceremony.
+4. *Upgrade model.* Governance can set the first router with
+   `Bridge.setReservationRouter`. Fresh deployments do so before handing
+   control to `BridgeGovernance`. That contract has no passthrough for
+   the setter, but its owner can transfer governance after the configured
+   delay. The new governor could then set an unset router.
+   The proxy admin can set the first router with
+   `Bridge.initializeV6_SetReservationRouter`. It can also use
+   `Bridge.initializeV7_RepairReservationRouter` once to set or replace
+   the router. Using V7 first consumes that repair and precludes V6.
+   Further changes require a new Bridge implementation.
 
-The Bridge remains at a reduced optimizer `runs` setting: it is a thin
-dispatch shell over external libraries that keep `runs=1000`, so the
-runtime-gas cost of the lower `runs` value on hot paths is expected to be
-small, though not backed by a committed gas-diff test as of this writing
-(see `solidity/hardhat.config.ts`'s compiler-override comment); the
-843 B deployment-size margin at the shipped `runs=90` setting is
-measured directly (23,733 B; see the Problem section). The router has
-its own, independent EIP-170 budget for the settlement machine below.
+The dispatch benchmark compares `getReservationRouter()` and
+`reservationRouter()` through the same proxy. Both read the router slot
+and return one address. The fallback warms that slot before the router
+reads it again, so the measured difference applies to this getter.
+It does not measure the gas impact of changing the optimizer settings.
 
 == Two-phase settlement machine
 
@@ -410,17 +404,31 @@ decisions* surfaced for sign-off:
 
 == Storage layout policy
 
-`BridgeState.Storage` is append-only: every new field decrements `__gap`
-(43 at the start of this track) by exactly the slots added; mappings append
-freely; nothing is ever reordered. The same discipline applies to the
-`RedemptionWatchtower` (upgradeable) — its reservation-generation keying
-reuses the existing veto mappings under generation-scoped keys, adding no
-new storage prefix requirements.
+`BridgeState.Storage` is append-only. Adding the router address consumes
+one slot and reduces `__gap` from 41 to 40. For each subsequent append,
+review the new slots and matching gap reduction before updating the
+checked-in layout snapshot. Existing fields must keep their slots,
+offsets and types. `RedemptionWatchtower` reuses its veto mappings with
+generation-scoped keys.
 
 == Deployment sequencing
 
-Reservations activate only on the router architecture: the vault is
-deployed inert (`reservationVault == 0` in Bridge parameters), the router
-ships with the Bridge implementation upgrade, and governance enables the
-vault last. No live reservation state ever exists on the pre-router
-layout, so there is no live-state migration.
+On a fresh network, run the full deployment. On an existing network, the
+`ReservationVault` and `ReservationVaultOwnership` tags reuse the deployed
+Bank, TBTCVault and Bridge. The vault starts untrusted. Reservations are
+first activated on the router architecture, so the upgrade requires no
+migration of live reservations.
+
+. Wire the router before staging parameters. On an existing Bridge,
+  `ProxyAdmin.upgradeAndCall` can invoke V6 with the implementation
+  upgrade or in a separate call. Script 85 already uses its initializer
+  for V5. If wiring is deferred, the reservation API remains unavailable.
+. The recorded mainnet `BridgeGovernance` lacks the reservation parameter
+  methods. Call `beginBridgeGovernanceTransfer` with a compatible
+  governance contract, wait for the configured delay (48 hours in the
+  mainnet deployment), then call `finalizeBridgeGovernanceTransfer`.
+. Upgrade any configured `RedemptionWatchtower` proxy to support
+  `getReservedRedemptionDelay` before enabling reserved redemptions.
+. With the vault still untrusted, begin and finalize the reservation
+  parameter update through `BridgeGovernance`, observing its delay.
+  Call `setVaultStatus(vault, true)` last.

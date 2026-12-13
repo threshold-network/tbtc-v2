@@ -33,6 +33,20 @@ describe("ReservationRouter", () => {
       .address
   })
 
+  describe("EIP-170 deployment size", () => {
+    // The local network allows oversized test stubs. Check the actual
+    // deployment artifacts, each compiled with its own optimizer settings.
+    const contracts = ["Bridge", "ReservationRouter", "Reservation"]
+    contracts.forEach((name) => {
+      it(`keeps ${name} within the deployed bytecode limit`, async () => {
+        const { deployedBytecode } = await artifacts.readArtifact(name)
+        // Link placeholders have the same width as their final addresses.
+        const size = (deployedBytecode.length - 2) / 2
+        expect(size).to.be.at.most(24576)
+      })
+    })
+  })
+
   describe("storage layout parity", () => {
     it("should give the router the exact storage layout of the Bridge", async () => {
       const bridgeLayout = await getBridgeStorageLayout()
