@@ -1,0 +1,9 @@
+# Anchor starts a separate validator for the one-way mint authority handoff.
+[scripts]
+test = "npx ts-mocha -p ./tsconfig.json -t 1000000 migration-tests/mint-authority.ts"
+
+[test.validator]
+url = "https://api.mainnet-beta.solana.com"
+
+[[test.validator.clone]]
+address = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"

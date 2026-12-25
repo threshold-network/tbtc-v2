@@ -1,0 +1,44 @@
+= Threshold cross-chain - Solana
+
+== NTT migration
+
+The existing Solana deployment uses a Wormhole Token Bridge lockbox gateway. The
+custom tBTC program owns the SPL mint through its `config` PDA, and the gateway
+custodian mints canonical tBTC against wrapped Wormhole tBTC held in custody.
+
+Before enabling an L1 NTT peer for Solana:
+
+1. Set the legacy Wormhole gateway's minting limit to zero with
+   `update_minting_limit`. Incoming transfers then deliver wrapped tokens.
+   Keep outbound transfers available while holders return their canonical tBTC.
+2. Drain canonical supply through the legacy gateway. Its send instructions
+   burn canonical tokens, reduce `Custodian.minted_amount`, and release the
+   corresponding wrapped tBTC. An ordinary SPL burn reduces only mint supply.
+3. Check the canonical mint supply, the gateway's minted amount, and its
+   wrapped-token custody balance at the same finalized slot. From
+   `cross-chain/solana`, set `SOLANA_RPC_URL` to the intended cluster and run
+   the read-only check with the deployed tBTC and gateway program IDs.
++
+[source,shell]
+----
+node scripts/check-ntt-custody.js "$TBTC_PROGRAM_ID" "$GATEWAY_PROGRAM_ID"
+----
++
+The check prints the slot, addresses and balances in base units. It exits with
+an error if any balance or the minting limit is nonzero. If custody exceeds
+canonical supply, reconcile the difference and arrange an approved disposition
+of residual assets before cutover. A zero canonical supply alone cannot account
+for the lockbox.
+4. Remove every registered legacy minter and pause the tBTC program. Verify that
+   two distinct guardians are registered and a guardian independent of the
+   authority is available to co-sign.
+5. Prepare the NTT manager and transceiver in burning mode. Recheck the custody
+   snapshot before authorizing the handoff. The tBTC authority and one registered
+   guardian then co-sign `transfer_mint_authority`, setting the SPL mint authority
+   to the NTT token authority PDA or the intended SPL multisig.
+
+The tBTC instruction enforces the pause, zero canonical supply, zero registered
+minters, at least two registered guardians, and a non-default new mint authority.
+It checks that the co-signing guardian and authority have different keys. The
+operators establish their independent custody and verify the legacy gateway
+balances separately.

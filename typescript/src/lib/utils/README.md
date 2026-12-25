@@ -1,120 +1,59 @@
 # NTT Utilities
 
-This module provides utility functions for NTT (Native Token Transfer) bridges. These functions were removed from on-chain contracts to reduce bytecode size but are available off-chain for encoding and decoding destination chain and recipient data.
+This module provides helpers for fixed-destination NTT (Native Token Transfer) direct depositors.
+
+Each L1 NTT depositor instance has a single configured destination chain. The deposit extra data is the full destination recipient in `bytes32` format; it does not pack a chain ID into the high bytes.
 
 ## Functions
 
-### `encodeDestinationReceiver(chainId, recipient)`
+### `normalizeNttRecipient(recipient)`
 
-Encodes a destination chain ID and recipient address into a 32-byte value.
+Normalizes a recipient into the 32-byte format expected by Wormhole NTT.
 
 **Parameters:**
 
-- `chainId` (number): Wormhole chain ID of the destination chain (0-65535)
-- `recipient` (string): Recipient address on the destination chain (20 bytes, hex format)
+- `recipient` (`Hex | string`): 20-byte EVM address or 32-byte Wormhole recipient.
 
-**Returns:** `Hex` - The encoded receiver data as a 32-byte hex string
+**Returns:** `Hex` - The recipient as a 32-byte hex string.
 
 **Example:**
 
 ```typescript
-import {
-  encodeDestinationReceiver,
-  WORMHOLE_CHAIN_IDS,
-  Chains,
-} from "@keep-network/tbtc-v2"
+import { normalizeNttRecipient } from "@keep-network/tbtc-v2.ts"
 
-const encoded = encodeDestinationReceiver(
-  WORMHOLE_CHAIN_IDS[Chains.Ethereum.Sepolia], // 10002
+const recipient = normalizeNttRecipient(
   "0x1234567890123456789012345678901234567890"
 )
-console.log(encoded.toPrefixedString())
-// Output: "0x2712000000000000000000001234567890123456789012345678901234567890"
+
+// "0x0000000000000000000000001234567890123456789012345678901234567890"
+console.log(recipient.toPrefixedString())
 ```
 
-### `decodeDestinationReceiver(encodedReceiver)`
+### `isValidNttRecipient(recipient)`
 
-Decodes destination chain ID and recipient address from encoded receiver data.
-
-**Parameters:**
-
-- `encodedReceiver` (Hex | string): The encoded receiver data (32 bytes)
-
-**Returns:** `{ chainId: number, recipient: string }` - Object containing the decoded chain ID and recipient address
-
-**Example:**
-
-```typescript
-import { decodeDestinationReceiver } from "@keep-network/tbtc-v2"
-
-const { chainId, recipient } = decodeDestinationReceiver(encoded)
-console.log(chainId) // 10002
-console.log(recipient) // "0x1234567890123456789012345678901234567890"
-```
-
-### `isValidEncodedReceiver(encodedReceiver)`
-
-Validates that an encoded receiver has the correct format.
+Validates that a recipient can be normalized to a 32-byte NTT recipient.
 
 **Parameters:**
 
-- `encodedReceiver` (Hex | string): The encoded receiver data to validate
+- `recipient` (`Hex | string`): Recipient data to validate.
 
-**Returns:** `boolean` - True if the format is valid, false otherwise
+**Returns:** `boolean` - True for 20-byte or 32-byte hex recipients.
 
-### `getChainIdFromEncodedReceiver(encodedReceiver)`
+## Before funding a fixed-destination deposit
 
-Gets the chain ID from encoded receiver data without full decoding.
+Read `destinationChainId()` and `destinationChainLocked()` on the deployed L1 depositor. Verify that the Wormhole chain ID identifies the intended destination and that the route is confirmed. Do this before paying the Bitcoin address because the funding script commits to the extra data.
 
-**Parameters:**
+`isValidNttRecipient` checks only the hex encoding and length. Select the recipient for the destination before using either helper. For EVM routes, use a nonzero 20-byte EVM address or its 32-byte representation with 12 leading zero bytes. A Solana public key requires its original 32 bytes. Sui is transitioning to exit-only operation with a zero mint limit.
 
-- `encodedReceiver` (Hex | string): The encoded receiver data
+## Legacy packed receipts
 
-**Returns:** `number` - The chain ID
+A fixed-destination receipt stores the full recipient in its extra data. A legacy receipt stores its Wormhole chain ID in the first two bytes and its recipient in the remaining 30 bytes. Identify the format using the depositor contract and version that created the receipt.
 
-### `getRecipientFromEncodedReceiver(encodedReceiver)`
-
-Gets the recipient address from encoded receiver data without full decoding.
-
-**Parameters:**
-
-- `encodedReceiver` (Hex | string): The encoded receiver data
-
-**Returns:** `string` - The recipient address
-
-## Usage in NTT Bridges
-
-These utilities are particularly useful for NTT bridges where you need to encode destination chain and recipient information for cross-chain transfers.
-
-```typescript
-import {
-  encodeDestinationReceiver,
-  decodeDestinationReceiver,
-  WORMHOLE_CHAIN_IDS,
-  Chains,
-} from "@keep-network/tbtc-v2"
-
-// Encode destination chain and recipient.
-const recipient = "0x1234567890123456789012345678901234567890"
-const encoded = encodeDestinationReceiver(
-  WORMHOLE_CHAIN_IDS[Chains.Ethereum.Sepolia],
-  recipient
-)
-
-// Use the encoded value in your NTT bridge operations
-// ...
-
-// Later, decode to get the original values
-const { chainId, recipient: decodedRecipient } =
-  decodeDestinationReceiver(encoded)
-```
+The SDK retains five deprecated helpers for legacy integrations. `encodeDestinationReceiver` packs the destination and recipient. `decodeDestinationReceiver`, `getChainIdFromEncodedReceiver`, and `getRecipientFromEncodedReceiver` read those fields. `isValidEncodedReceiver` checks the packed format. For new fixed-destination deposits use `normalizeNttRecipient` with the recipient only. Existing funded receipts must keep their original extra data.
 
 ## Error Handling
 
-All functions include proper error handling for invalid inputs:
+The helpers reject:
 
-- Invalid chain IDs (outside 0-65535 range)
-- Invalid recipient addresses (wrong format or length)
-- Invalid encoded data (wrong length or format)
-
-Make sure to handle these errors appropriately in your application.
+- Non-hex input
+- Recipient values that are not 20 bytes or 32 bytes

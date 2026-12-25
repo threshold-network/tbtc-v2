@@ -1,270 +1,332 @@
 /* eslint-disable no-console */
-import { ethers } from "hardhat"
-import { HardhatRuntimeEnvironment } from "hardhat/types"
+import { ethers, network } from "hardhat"
 
 /**
  * L1BTCDepositorNtt Configuration Script
  *
- * Configures L1BTCDepositorNtt contract for different networks
- * Sets supported chains, NTT Manager settings, and other parameters
+ * Reads the fixed-destination depositor and its hub NTT manager. Compares
+ * the configured destination, Bridge and peer to the expected route before
+ * the owner confirms it. This script never sends a transaction.
  *
  * Usage:
- *   npx hardhat run scripts/configure-l1-btc-depositor-ntt.ts --network baseSepolia
- *   npx hardhat run scripts/configure-l1-btc-depositor-ntt.ts --network sepolia
+ *   NTT_DESTINATION=base \
+ *   L1_BTC_DEPOSITOR_NTT_ADDRESS=0x... \
+ *   NTT_SPOKE_MANAGER_ADDRESS=0x... \
  *   npx hardhat run scripts/configure-l1-btc-depositor-ntt.ts --network mainnet
  *
- * Environment Variables:
- *   L1_BTC_DEPOSITOR_NTT_ADDRESS - Address of deployed L1BTCDepositorNtt contract
- *   NTT_MANAGER_ADDRESS - Address of NTT Manager contract (optional, will be read from contract)
+ * Set NTT_DEPOSITOR_VARIANT=executor for L1BTCDepositorNttWithExecutor.
+ * NTT_SPOKE_MANAGER_ADDRESS is the verified EVM manager address on the
+ * destination chain. It is required when no deployment is recorded below.
+ * NTT_MANAGER_ADDRESS optionally pins the expected hub manager address.
  */
 
-interface ChainConfig {
+interface DestinationConfig {
   chainId: number
   name: string
-  enabled: boolean
-  peerAddress?: string // NTT Manager address on destination chain
-  rateLimitAmount?: string // Amount in tBTC (18 decimals)
-  rateLimitDuration?: number // Duration in seconds
+  peerAddress?: string
+  peerDecimals: number
+  inboundLimitAmount: string
+  outboundLimitAmount: string
 }
 
-interface NetworkConfiguration {
+export interface NetworkConfiguration {
   networkName: string
-  contractAddress?: string
-  nttManagerAddress?: string
-  supportedChains: ChainConfig[]
-  defaultRateLimit: {
-    amount: string // Default rate limit amount
-    duration: number // Default duration (1 hour = 3600)
+  destinations: Record<string, DestinationConfig>
+}
+
+const ZERO_PEER_ADDRESS =
+  "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+const WORMHOLE_CHAIN_IDS = {
+  arbitrum: {
+    mainnet: 23,
+    sepolia: 10003,
+  },
+  optimism: {
+    mainnet: 24,
+    sepolia: 10005,
+  },
+  base: {
+    mainnet: 30,
+    sepolia: 10004,
+  },
+} as const
+
+function tbtcAmount(amount: string): string {
+  return ethers.parseEther(amount).toString()
+}
+
+function evmPeerAddress(address: string): string {
+  return ethers.zeroPadValue(address, 32)
+}
+
+function destination(
+  chainId: number,
+  name: string,
+  inboundLimitAmount: string,
+  outboundLimitAmount: string,
+  peerAddress = ZERO_PEER_ADDRESS
+): DestinationConfig {
+  return {
+    chainId,
+    name,
+    peerAddress,
+    peerDecimals: 18,
+    inboundLimitAmount: tbtcAmount(inboundLimitAmount),
+    outboundLimitAmount: tbtcAmount(outboundLimitAmount),
   }
 }
 
 const NETWORK_CONFIGURATIONS: Record<string, NetworkConfiguration> = {
-  // Base Sepolia - Testing configuration
-  baseSepolia: {
-    networkName: "Base Sepolia",
-    supportedChains: [
-      {
-        chainId: 10002, // Ethereum Sepolia
-        name: "Ethereum Sepolia",
-        enabled: true,
-        peerAddress: "0x06413c42e913327Bc9a08B7C1E362BAE7C0b9598", // Sepolia NTT Manager
-        rateLimitAmount: ethers.parseEther("1000").toString(), // 1000 tBTC
-        rateLimitDuration: 3600, // 1 hour
-      },
-    ],
-    defaultRateLimit: {
-      amount: ethers.parseEther("500").toString(), // 500 tBTC default
-      duration: 3600, // 1 hour
-    },
-  },
-
-  // Ethereum Sepolia - Hub configuration
   sepolia: {
     networkName: "Ethereum Sepolia",
-    supportedChains: [
-      {
-        chainId: 10004, // Base Sepolia
-        name: "Base Sepolia",
-        enabled: true,
-        peerAddress: "0x8b9E328bE1b1Bc7501B413d04EBF7479B110775c", // Base Sepolia NTT Manager
-        rateLimitAmount: ethers.parseEther("1000").toString(), // 1000 tBTC
-        rateLimitDuration: 3600, // 1 hour
-      },
-    ],
-    defaultRateLimit: {
-      amount: ethers.parseEther("2000").toString(), // 2000 tBTC default
-      duration: 3600, // 1 hour
+    destinations: {
+      arbitrum: destination(
+        WORMHOLE_CHAIN_IDS.arbitrum.sepolia,
+        "Arbitrum Sepolia",
+        "1000",
+        "1000"
+      ),
+      base: destination(
+        WORMHOLE_CHAIN_IDS.base.sepolia,
+        "Base Sepolia",
+        "1000",
+        "1000",
+        evmPeerAddress("0x8b9E328bE1b1Bc7501B413d04EBF7479B110775c")
+      ),
+      optimism: destination(
+        WORMHOLE_CHAIN_IDS.optimism.sepolia,
+        "Optimism Sepolia",
+        "1000",
+        "1000"
+      ),
     },
   },
-
-  // Ethereum Mainnet - Hub configuration
   mainnet: {
     networkName: "Ethereum Mainnet",
-    supportedChains: [
-      {
-        chainId: 8453, // Base Mainnet
-        name: "Base Mainnet",
-        enabled: true,
-        peerAddress: "0x0000000000000000000000000000000000000000", // TODO: Base Mainnet NTT Manager
-        rateLimitAmount: ethers.parseEther("100000").toString(), // 100,000 tBTC
-        rateLimitDuration: 86400, // 24 hours
-      },
-    ],
-    defaultRateLimit: {
-      amount: ethers.parseEther("25000").toString(), // 25,000 tBTC default
-      duration: 86400, // 24 hours
+    destinations: {
+      arbitrum: destination(
+        WORMHOLE_CHAIN_IDS.arbitrum.mainnet,
+        "Arbitrum One",
+        "100000",
+        "100000"
+      ),
+      base: destination(
+        WORMHOLE_CHAIN_IDS.base.mainnet,
+        "Base Mainnet",
+        "100000",
+        "100000"
+      ),
+      optimism: destination(
+        WORMHOLE_CHAIN_IDS.optimism.mainnet,
+        "Optimism Mainnet",
+        "100000",
+        "100000"
+      ),
     },
   },
+}
+
+export function selectDestination(
+  config: NetworkConfiguration,
+  destinationKey?: string
+): [string, DestinationConfig] {
+  if (!destinationKey) {
+    throw new Error(
+      `Set NTT_DESTINATION to one of: ${Object.keys(config.destinations).join(
+        ", "
+      )}`
+    )
+  }
+
+  const key = destinationKey.toLowerCase()
+
+  if (key === "sui") {
+    throw new Error(
+      "Sui is exit-only with a gateway mint-limit target of zero."
+    )
+  }
+
+  if (key === "solana") {
+    throw new Error(
+      `NTT destination "${key}" is blocked until spoke-side NTT ` +
+        "deployment plus token-authority and legacy lockbox migration are complete."
+    )
+  }
+
+  const destinationConfig = config.destinations[key]
+  if (!destinationConfig) {
+    throw new Error(
+      `Unsupported NTT_DESTINATION "${key}" for ${
+        config.networkName
+      }. Supported values: ${Object.keys(config.destinations).join(", ")}`
+    )
+  }
+
+  return [key, destinationConfig]
+}
+
+export function validateHubPeer(
+  config: DestinationConfig,
+  peer: { peerAddress: string; tokenDecimals: number | bigint },
+  spokeManagerAddress?: string
+): void {
+  const recorded = config.peerAddress
+  const expected = spokeManagerAddress
+    ? evmPeerAddress(ethers.getAddress(spokeManagerAddress))
+    : recorded
+  if (!expected || expected === ZERO_PEER_ADDRESS) {
+    throw new Error(
+      `Set NTT_SPOKE_MANAGER_ADDRESS to the verified ${config.name} manager address.`
+    )
+  }
+  if (
+    recorded &&
+    recorded !== ZERO_PEER_ADDRESS &&
+    expected.toLowerCase() !== recorded.toLowerCase()
+  ) {
+    throw new Error(
+      "NTT_SPOKE_MANAGER_ADDRESS differs from the recorded deployment."
+    )
+  }
+  if (peer.peerAddress === ZERO_PEER_ADDRESS) {
+    throw new Error(
+      `Missing hub peer for ${config.name}. After verifying the spoke deployment, ` +
+        `the manager owner must configure setPeer(${config.chainId}, "${expected}", ` +
+        `${config.peerDecimals}, "${config.inboundLimitAmount}").`
+    )
+  }
+  if (
+    peer.peerAddress.toLowerCase() !== expected.toLowerCase() ||
+    Number(peer.tokenDecimals) !== config.peerDecimals
+  ) {
+    throw new Error(
+      `Hub peer mismatch for ${config.name}: expected ${expected} with ` +
+        `${config.peerDecimals} decimals, got ${peer.peerAddress} with ${peer.tokenDecimals}.`
+    )
+  }
 }
 
 async function main() {
-  // eslint-disable-next-line global-require, @typescript-eslint/no-var-requires
-  const hre = require("hardhat") as HardhatRuntimeEnvironment
-  const { network } = hre
   const networkName = network.name
 
-  console.log(`\n🔧 Configuring L1BTCDepositorNtt on ${networkName}...`)
+  console.log(`\nConfiguring L1BTCDepositorNtt on ${networkName}...`)
 
-  // Get configuration for this network
   const config = NETWORK_CONFIGURATIONS[networkName]
   if (!config) {
-    throw new Error(`No configuration found for network: ${networkName}`)
+    throw new Error(
+      `No L1 NTT depositor configuration found for network: ${networkName}. ` +
+        "This script only configures Ethereum hub deployments."
+    )
   }
 
-  // Get contract address
-  const contractAddress =
-    process.env.L1_BTC_DEPOSITOR_NTT_ADDRESS || config.contractAddress
+  const [destinationKey, destinationConfig] = selectDestination(
+    config,
+    process.env.NTT_DESTINATION
+  )
 
+  const contractAddress = process.env.L1_BTC_DEPOSITOR_NTT_ADDRESS
   if (!contractAddress) {
     throw new Error(
-      "Contract address not provided. Set L1_BTC_DEPOSITOR_NTT_ADDRESS environment variable " +
-        "or run deployment script first."
+      "Contract address not provided. Set L1_BTC_DEPOSITOR_NTT_ADDRESS."
     )
   }
 
-  console.log(`📄 Contract Address: ${contractAddress}`)
+  console.log(`Contract Address: ${contractAddress}`)
+  console.log(
+    `Destination: ${destinationConfig.name} (${destinationConfig.chainId})`
+  )
 
-  // Get contract instance
-  const [deployer] = await ethers.getSigners()
-  const l1BtcDepositorNtt = await ethers.getContractAt(
-    "L1BTCDepositorNtt",
+  const variant = process.env.NTT_DEPOSITOR_VARIANT || "standard"
+  if (variant !== "standard" && variant !== "executor") {
+    throw new Error("NTT_DEPOSITOR_VARIANT must be standard or executor.")
+  }
+  const managerGetter =
+    variant === "executor" ? "underlyingNttManager" : "nttManager"
+  const depositor = new ethers.Contract(
     contractAddress,
-    deployer
+    [
+      `function ${managerGetter}() view returns (address)`,
+      "function destinationChainId() view returns (uint16)",
+      "function destinationChainLocked() view returns (bool)",
+      "function tbtcVault() view returns (address)",
+      "function bridge() view returns (address)",
+    ],
+    ethers.provider
   )
 
-  console.log(`👤 Deployer: ${deployer.address}`)
-  console.log(
-    `💰 Balance: ${ethers.formatEther(
-      await ethers.provider.getBalance(deployer.address)
-    )} ETH`
+  const configuredDestinationChainId = await depositor.destinationChainId()
+  const configuredDestinationChainIdNumber = Number(
+    configuredDestinationChainId
   )
-
-  // Configure supported chains
-  console.log(`\n🌐 Configuring supported chains for ${config.networkName}...`)
-
-  // Process chains sequentially to avoid nonce conflicts
-  // eslint-disable-next-line no-restricted-syntax
-  for (const chain of config.supportedChains) {
-    try {
-      console.log(
-        `\n   🔗 Configuring chain: ${chain.name} (ID: ${chain.chainId})`
-      )
-
-      // Check if chain is already supported
-      // eslint-disable-next-line no-await-in-loop
-      const isCurrentlySupported = await l1BtcDepositorNtt.supportedChains(
-        chain.chainId
-      )
-
-      if (isCurrentlySupported !== chain.enabled) {
-        console.log(`   📝 Setting supported status: ${chain.enabled}`)
-        // eslint-disable-next-line no-await-in-loop
-        const tx = await l1BtcDepositorNtt.setSupportedChain(
-          chain.chainId,
-          chain.enabled
-        )
-        // eslint-disable-next-line no-await-in-loop
-        await tx.wait()
-        console.log(`   ✅ Transaction: ${tx.hash}`)
-      } else {
-        console.log("   ℹ️  Chain already configured correctly")
-      }
-    } catch (error) {
-      console.error(
-        `   ❌ Failed to configure ${chain.name}: ${(error as Error).message}`
-      )
-    }
-  }
-
-  // Get NTT Manager address
-  let nttManagerAddress
-  try {
-    nttManagerAddress = await l1BtcDepositorNtt.nttManager()
-    console.log(`\n🎯 NTT Manager: ${nttManagerAddress}`)
-  } catch (error) {
-    console.log(
-      `\n⚠️  Could not read NTT Manager address: ${(error as Error).message}`
+  if (configuredDestinationChainIdNumber !== destinationConfig.chainId) {
+    throw new Error(
+      `Contract destinationChainId is ${configuredDestinationChainId.toString()}, ` +
+        `but ${destinationKey} expects ${destinationConfig.chainId}.`
     )
   }
 
-  // Display current configuration
-  console.log("\n📊 Current Configuration Summary:")
-  console.log(`   Network: ${config.networkName}`)
-  console.log(`   Contract: ${contractAddress}`)
-  console.log(`   NTT Manager: ${nttManagerAddress || "Not available"}`)
-
-  console.log("\n   Supported Chains:")
-  const enabledChainIds: number[] = []
-
-  // eslint-disable-next-line no-restricted-syntax
-  for (const chain of config.supportedChains) {
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const isSupported = await l1BtcDepositorNtt.supportedChains(chain.chainId)
-      if (isSupported) {
-        enabledChainIds.push(chain.chainId)
-      }
-      console.log(
-        `   - ${chain.name} (${chain.chainId}): ${
-          isSupported ? "✅ Enabled" : "❌ Disabled"
-        }`
-      )
-    } catch (error) {
-      console.log(`   - ${chain.name} (${chain.chainId}): ❓ Unknown`)
-    }
-  }
-
-  // This used to call a `getSupportedChains()` that the contract does not have
-  // -- `supportedChains` is a `mapping(uint16 => bool)`, which cannot be
-  // enumerated on-chain -- so the call always threw and the catch below it
-  // always printed a warning. The summary is built from the loop above
-  // instead, which means it covers the configured chains rather than every
-  // chain ever enabled.
-  console.log(
-    `\n   Enabled among configured chains: [${enabledChainIds.join(", ")}]`
-  )
-
-  // Instructions for NTT Manager configuration
+  const nttManagerAddress = await depositor[managerGetter]()
   if (
-    nttManagerAddress &&
-    nttManagerAddress !== "0x0000000000000000000000000000000000000000"
+    process.env.NTT_MANAGER_ADDRESS &&
+    process.env.NTT_MANAGER_ADDRESS.toLowerCase() !==
+      nttManagerAddress.toLowerCase()
   ) {
-    console.log("\n📋 Next Steps for NTT Manager Configuration:")
-    console.log(
-      `\n   1. Configure peers on NTT Manager (${nttManagerAddress}):`
+    throw new Error(
+      `Contract NTT Manager is ${nttManagerAddress}, ` +
+        `but NTT_MANAGER_ADDRESS is ${process.env.NTT_MANAGER_ADDRESS}.`
     )
-
-    config.supportedChains.forEach((chain) => {
-      if (
-        chain.peerAddress &&
-        chain.peerAddress !== "0x0000000000000000000000000000000000000000"
-      ) {
-        console.log(
-          `      await nttManager.setPeer(${chain.chainId}, "${chain.peerAddress}");`
-        )
-      } else {
-        console.log(
-          `      // TODO: Set peer for ${chain.name} (${chain.chainId}) when NTT Manager is deployed`
-        )
-      }
-    })
-
-    console.log("\n   2. Configure rate limits:")
-    config.supportedChains.forEach((chain) => {
-      if (chain.rateLimitAmount && chain.rateLimitDuration) {
-        console.log(
-          `      await nttManager.setOutboundLimit(${chain.chainId}, "${chain.rateLimitAmount}", ${chain.rateLimitDuration});`
-        )
-      }
-    })
   }
 
-  console.log(`\n✅ Configuration completed for ${config.networkName}!`)
+  const bridge = await depositor.bridge()
+  const vault = new ethers.Contract(
+    await depositor.tbtcVault(),
+    ["function bridge() view returns (address)"],
+    ethers.provider
+  )
+  if (
+    (await vault.bridge()) !== bridge ||
+    (await ethers.provider.getCode(bridge)) === "0x"
+  ) {
+    throw new Error(
+      "The depositor must point to the deployed Bridge used by its TBTCVault."
+    )
+  }
+
+  const manager = new ethers.Contract(
+    nttManagerAddress,
+    [
+      "function getPeer(uint16) view returns (tuple(bytes32 peerAddress, uint8 tokenDecimals))",
+    ],
+    ethers.provider
+  )
+  const peer = await manager.getPeer(destinationConfig.chainId)
+  validateHubPeer(
+    destinationConfig,
+    peer,
+    process.env.NTT_SPOKE_MANAGER_ADDRESS
+  )
+  console.log(
+    `Verified hub manager ${nttManagerAddress} and peer ${peer.peerAddress}.`
+  )
+  console.log(
+    `Review the manager-wide outbound limit (suggested ${destinationConfig.outboundLimitAmount}) ` +
+      "and the reciprocal spoke configuration before enabling deposits."
+  )
+  if (!(await depositor.destinationChainLocked())) {
+    throw new Error(
+      "Destination is unconfirmed. After checking the route and migrating any legacy proxy, " +
+        `the depositor owner must call confirmDestinationChain(${destinationConfig.chainId}).`
+    )
+  }
+  console.log(`Hub configuration validated for ${destinationConfig.name}.`)
 }
 
-main()
-  .then(() => process.exit(0))
-  .catch((error) => {
-    console.error("❌ Configuration failed:", error)
-    process.exit(1)
-  })
+if (require.main === module) {
+  main()
+    .then(() => process.exit(0))
+    .catch((error) => {
+      console.error("Configuration failed:", error)
+      process.exit(1)
+    })
+}
