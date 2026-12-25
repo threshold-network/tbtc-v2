@@ -295,7 +295,7 @@ describe("StarkNet Provider Integration", () => {
       const config = {
         chainId: "0x534e5f4d41494e",
         tokenContract:
-          "0x04a909347487d909a6629b56880e6e03ad3859e772048c4481f3fba88ea02c32f",
+          "0x04daa17763b286d1e59b97c283c0b8c949994c361e426a28f743c67bdfe9a32f",
       }
       const token = new StarkNetTBTCToken(config, mockProvider as any)
 

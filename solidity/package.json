@@ -14,7 +14,7 @@
     "export.json"
   ],
   "scripts": {
-    "postinstall": "bash scripts/apply-solidity-contracts-export-deploy-patch.sh && bash scripts/patch-hardhat-undici-connect-timeout.sh",
+    "postinstall": "test -f scripts/apply-solidity-contracts-export-deploy-patch.sh || exit 0; bash scripts/apply-solidity-contracts-export-deploy-patch.sh && bash scripts/patch-hardhat-undici-connect-timeout.sh",
     "clean": "hardhat clean && rm -rf cache/ export/ external/npm export.json",
     "build": "hardhat compile",
     "typecheck": "tsc --noEmit -p tsconfig.json",

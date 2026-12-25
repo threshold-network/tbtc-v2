@@ -1764,7 +1764,7 @@ Use loadStarkNetCrossChainInterfaces instead
 
 #### Defined in
 
-[src/lib/starknet/index.ts:127](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L127)
+[src/lib/starknet/index.ts:128](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L128)
 
 ___
 
@@ -1796,7 +1796,7 @@ Error if the chain ID is unrecognized and no URL overrides are provided.
 
 #### Defined in
 
-[src/lib/starknet/index.ts:57](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L57)
+[src/lib/starknet/index.ts:58](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L58)
 
 ___
 
@@ -1868,7 +1868,7 @@ Error if the provider does not expose `getChainId`.
 
 #### Defined in
 
-[src/lib/starknet/index.ts:156](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L156)
+[src/lib/starknet/index.ts:157](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L157)
 
 ___
 
@@ -2087,4 +2087,4 @@ Error if the provider's chain ID does not match.
 
 #### Defined in
 
-[src/lib/starknet/index.ts:138](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L138)
+[src/lib/starknet/index.ts:139](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/starknet/index.ts#L139)

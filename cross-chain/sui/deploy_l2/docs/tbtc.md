@@ -13,7 +13,7 @@ A one-time witness struct for the coin type, used during initialization.
 A capability that grants administrative privileges to manage the token contract.
 
 ### `MinterCap`
-A certificate proving an address has minting permissions. It does not have the `store` ability, preventing it from being freely transferred outside the module.
+A certificate proving an address has minting permissions. It has the `store` ability, because the gateway's `GatewayCapabilities` object holds it and a package upgrade cannot remove an ability from a published struct. A `MinterCap` mints only while its `minter` is registered in `TokenState`.
 
 ### `GuardianCap`
 A certificate proving an address has guardian permissions.
@@ -183,7 +183,7 @@ The contract emits various events to track important actions:
 - Supports pausing the entire token contract
 - Granular access control through minters and guardians with active registry verification
 - Prevents unauthorized minting and burning
-- `MinterCap` lacks the `store` ability, preventing it from acting as a freely-transferable bearer object
+- A `MinterCap` whose minter was removed from `TokenState` can no longer mint, and minting also needs the `TreasuryCap` that the gateway holds
 
 ## Deployment
 

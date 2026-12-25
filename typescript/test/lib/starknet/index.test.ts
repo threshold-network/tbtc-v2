@@ -1,6 +1,6 @@
 import { expect } from "chai"
 import { loadStarkNetCrossChainInterfaces } from "../../../src/lib/starknet"
-import { StarkNetAddress } from "../../../src/lib/starknet"
+import { StarkNetAddress, StarkNetTBTCToken } from "../../../src/lib/starknet"
 import { DestinationChainInterfaces } from "../../../src/lib/contracts"
 import { createMockProvider } from "./test-helpers"
 
@@ -168,6 +168,23 @@ describe("StarkNet Module", () => {
 
       expect(contracts.destinationChainTbtcToken).to.exist
       expect(contracts.destinationChainBitcoinDepositor).to.exist
+    })
+
+    it("should use the StarkGate tBTC token on StarkNet mainnet", async () => {
+      const mainnetProvider = {
+        getChainId: async () => "SN_MAIN",
+      }
+
+      const contracts = await loadStarkNetCrossChainInterfaces(
+        "0x1234567890abcdef",
+        mainnetProvider as any,
+        "SN_MAIN"
+      )
+
+      const token = contracts.destinationChainTbtcToken as StarkNetTBTCToken
+      expect(token.getConfig().tokenContract).to.equal(
+        "0x04daa17763b286d1e59b97c283c0b8c949994c361e426a28f743c67bdfe9a32f"
+      )
     })
   })
 
