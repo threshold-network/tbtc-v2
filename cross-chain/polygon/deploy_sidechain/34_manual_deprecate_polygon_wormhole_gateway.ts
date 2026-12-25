@@ -33,8 +33,9 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   )
 
   // A gateway without DISABLED_GATEWAY support treats the sentinel as a real
-  // peer and sends every later transfer to 0x...01, where nobody can redeem
-  // it, so the mapping calls are printed only for an upgraded gateway.
+  // peer: every later transfer to a chain mapped to it goes to 0x...01, where
+  // nobody can redeem it. So the mapping calls are printed only for an upgraded
+  // gateway.
   if (
     !(await isDisabledGatewaySupported(
       hre,

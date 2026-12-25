@@ -46,9 +46,9 @@ scripts. Until then the mapping scripts probe the deployed gateway and skip the
 block, on Hardhat dry runs too. Before governance executes any
 `updateGatewayAddress(..., DISABLED_GATEWAY())` call, including one built by
 hand for another chain's gateway, check that the target gateway's
-`DISABLED_GATEWAY()` returns the sentinel: a gateway without it sends every
-later transfer to `0x...01`, where nobody can redeem it.
-`34_manual_deprecate_polygon_wormhole_gateway.ts` prints the Polygon calls,
+`DISABLED_GATEWAY()` returns the sentinel: on a gateway without it, every later
+transfer to the chain being blocked goes to `0x...01`, where nobody can redeem
+it. `34_manual_deprecate_polygon_wormhole_gateway.ts` prints the Polygon calls,
 with the gateway owner as sender, only after that check passes. The
 EVM mapping scripts skip the gateway block if the deployed gateway is not
 upgraded with `DISABLED_GATEWAY()` support yet; set
