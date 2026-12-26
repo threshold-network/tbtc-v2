@@ -1,3 +1,4 @@
+import { assertCrossChainOperationsAllowed } from "../utils/cross-chain-pause"
 import {
   BitcoinDepositor,
   ChainIdentifier,
@@ -87,6 +88,8 @@ export class SuiBitcoinDepositor implements BitcoinDepositor {
     deposit: DepositReceipt,
     vault?: ChainIdentifier // Ignored for SUI - no vault support
   ): Promise<Hex | any> {
+    assertCrossChainOperationsAllowed()
+
     let depositOwner: ChainIdentifier | undefined
     try {
       depositOwner = deposit.extraData

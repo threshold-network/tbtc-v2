@@ -96,9 +96,13 @@ Initializes the cross-chain deposit indirectly through the given destination cha
 
 Transaction hash of the reveal deposit transaction or full transaction receipt.
 
+**`Throws`**
+
+The built-in SDK adapters reject while cross-chain deposits are paused.
+
 #### Defined in
 
-[src/lib/contracts/cross-chain.ts:112](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L112)
+[src/lib/contracts/cross-chain.ts:113](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L113)
 
 ___
 

@@ -1,3 +1,4 @@
+import { exercisePausedCrossChainImplementation } from "../../utils/exercise-paused-cross-chain-implementation"
 import { expect } from "chai"
 import chaiAsPromised from "chai-as-promised"
 import chai from "chai"
@@ -13,6 +14,8 @@ import { EthereumAddress } from "../../../src/lib/ethereum"
 chai.use(chaiAsPromised)
 
 describe("SolanaDepositorInterface", () => {
+  exercisePausedCrossChainImplementation()
+
   let depositor: SolanaDepositorInterface
   let axiosStub: sinon.SinonStub
   const ownerAddress = "11111111111111111111111111111111"

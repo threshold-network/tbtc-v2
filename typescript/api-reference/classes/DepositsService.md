@@ -52,7 +52,7 @@ Service exposing features related to tBTC v2 deposits.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:227](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L227)
+[src/services/deposits/deposits-service.ts:228](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L228)
 
 ## Properties
 
@@ -78,7 +78,7 @@ Gets cross-chain contracts for the given supported L2 chain.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:218](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L218)
+[src/services/deposits/deposits-service.ts:219](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L219)
 
 ___
 
@@ -91,7 +91,7 @@ initiated by this service.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:211](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L211)
+[src/services/deposits/deposits-service.ts:212](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L212)
 
 ___
 
@@ -104,7 +104,7 @@ L1 gasless deposits.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:225](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L225)
+[src/services/deposits/deposits-service.ts:226](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L226)
 
 ___
 
@@ -116,7 +116,7 @@ Bitcoin client handle.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:206](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L206)
+[src/services/deposits/deposits-service.ts:207](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L207)
 
 ___
 
@@ -129,7 +129,7 @@ This is 180 days (6 months assuming 1 month = 30 days).
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:196](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L196)
+[src/services/deposits/deposits-service.ts:197](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L197)
 
 ___
 
@@ -141,7 +141,7 @@ Handle to tBTC contracts.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:202](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L202)
+[src/services/deposits/deposits-service.ts:203](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L203)
 
 ## Methods
 
@@ -189,7 +189,7 @@ Payload ready for submission to the backend gasless-reveal endpoint.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:578](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L578)
+[src/services/deposits/deposits-service.ts:592](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L592)
 
 ___
 
@@ -211,7 +211,7 @@ ___
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:731](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L731)
+[src/services/deposits/deposits-service.ts:745](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L745)
 
 ___
 
@@ -246,6 +246,7 @@ Handle to the initiated deposit process.
 **`Throws`**
 
 Throws an error if one of the following occurs:
+        - Cross-chain deposits are paused in the SDK
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The cross-chain contracts for the given L2 chain are not
@@ -265,7 +266,7 @@ This is actually a call to initiateDepositWithProxy with a built-in
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:360](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L360)
+[src/services/deposits/deposits-service.ts:372](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L372)
 
 ___
 
@@ -292,6 +293,7 @@ Handle to the initiated deposit process.
 
 Throws an error if one of the following occurs:
         - The default depositor is not set
+        - The SDK pause is active and `extraData` is supplied
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The optional extra data is set but is not 32-byte or equals
@@ -299,7 +301,7 @@ Throws an error if one of the following occurs:
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:273](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L273)
+[src/services/deposits/deposits-service.ts:275](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L275)
 
 ___
 
@@ -334,6 +336,8 @@ DepositorProxy
 **`Throws`**
 
 Throws an error if one of the following occurs:
+        - The SDK pause is active and either `extraData` is supplied or
+          the proxy is a `CrossChainDepositor`
         - There are no active wallet in the Bridge contract
         - The Bitcoin recovery address is not a valid P2(W)PKH
         - The optional extra data is set but is not 32-byte or equals
@@ -341,7 +345,7 @@ Throws an error if one of the following occurs:
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:312](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L312)
+[src/services/deposits/deposits-service.ts:316](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L316)
 
 ___
 
@@ -377,7 +381,7 @@ GaslessDepositResult containing deposit, receipt, and chain name.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:398](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L398)
+[src/services/deposits/deposits-service.ts:412](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L412)
 
 ___
 
@@ -413,7 +417,7 @@ Error if `depositOwner` is not a valid 20-byte Ethereum address or
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:436](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L436)
+[src/services/deposits/deposits-service.ts:450](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L450)
 
 ___
 
@@ -445,7 +449,7 @@ Promise resolving to the GaslessDepositResult for the L2 deposit.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:490](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L490)
+[src/services/deposits/deposits-service.ts:504](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L504)
 
 ___
 
@@ -469,7 +473,7 @@ once the loader is ready.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:252](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L252)
+[src/services/deposits/deposits-service.ts:253](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L253)
 
 ___
 
@@ -498,7 +502,7 @@ Typically, there is no need to use this method when DepositsService
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:809](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L809)
+[src/services/deposits/deposits-service.ts:829](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L829)
 
 ___
 
@@ -529,4 +533,4 @@ If the identifier is not a valid Ethereum address.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:715](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L715)
+[src/services/deposits/deposits-service.ts:729](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L729)

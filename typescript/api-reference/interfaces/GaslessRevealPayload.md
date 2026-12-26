@@ -40,7 +40,7 @@ or re-extract it.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:172](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L172)
+[src/services/deposits/deposits-service.ts:173](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L173)
 
 ___
 
@@ -54,7 +54,7 @@ Target chain name for backend routing (normalized to lowercase).
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:179](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L179)
+[src/services/deposits/deposits-service.ts:180](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L180)
 
 ___
 
@@ -76,7 +76,7 @@ This structure matches the on-chain contract requirements.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:102](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L102)
+[src/services/deposits/deposits-service.ts:103](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L103)
 
 ___
 
@@ -99,4 +99,4 @@ Deposit reveal information matching on-chain reveal structure.
 
 #### Defined in
 
-[src/services/deposits/deposits-service.ts:127](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L127)
+[src/services/deposits/deposits-service.ts:128](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/deposits-service.ts#L128)

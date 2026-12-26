@@ -1,3 +1,4 @@
+import { assertCrossChainOperationsAllowed } from "../utils/cross-chain-pause"
 import {
   BitcoinDepositor,
   ChainIdentifier,
@@ -622,6 +623,8 @@ export class StarkNetBitcoinDepositor implements BitcoinDepositor {
     vault?: ChainIdentifier,
     signal?: AbortSignal
   ): Promise<Hex | TransactionReceipt> {
+    assertCrossChainOperationsAllowed()
+
     const { fundingTx, reveal } = packRevealDepositParameters(
       depositTx,
       depositOutputIndex,

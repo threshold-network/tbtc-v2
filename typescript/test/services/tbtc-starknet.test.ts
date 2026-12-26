@@ -1,3 +1,4 @@
+import { exercisePausedCrossChainImplementation } from "../utils/exercise-paused-cross-chain-implementation"
 import { expect } from "chai"
 import sinon from "sinon"
 import { TBTC } from "../../src/services/tbtc"
@@ -34,6 +35,8 @@ describe("TBTC - StarkNet Provider Support", () => {
   })
 
   describe("initializeCrossChain with StarkNet provider", () => {
+    exercisePausedCrossChainImplementation()
+
     it("should accept StarkNet provider with connected account", async () => {
       const starknetProvider = {
         account: {
