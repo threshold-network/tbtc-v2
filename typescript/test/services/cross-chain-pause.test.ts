@@ -18,6 +18,7 @@ import {
   extractBitcoinRawTxVectors,
   Hex,
   RedemptionsService,
+  SUPPORTED_GASLESS_CHAINS,
 } from "../../src"
 import { EthereumL1BitcoinDepositor } from "../../src/lib/ethereum/l1-bitcoin-depositor"
 import { EthereumBridge } from "../../src/lib/ethereum/bridge"
@@ -127,6 +128,45 @@ describe("temporary cross-chain pause", () => {
         service.relayRedemptionRequestToL1(BigNumber.from(1), "0x", chain, "00")
       ).to.be.rejectedWith(paused)
       expect(resolveContracts.called).to.be.false
+    })
+  }
+
+  for (const chain of SUPPORTED_GASLESS_CHAINS) {
+    it(`rejects ${chain} gasless deposits and relay payloads before resolving contracts or Bitcoin data`, async () => {
+      const resolveContracts = sinon.stub().returns(crossChainContracts)
+      const bitcoinNetwork = sinon.spy(bitcoinClient, "getNetwork")
+      const rawTransaction = sinon.spy(bitcoinClient, "getRawTransaction")
+      const activeWallet = sinon.spy(
+        tbtcContracts.bridge,
+        "activeWalletPublicKey"
+      )
+      const service = new DepositsService(
+        tbtcContracts,
+        bitcoinClient,
+        resolveContracts,
+        receipt.depositor
+      )
+
+      await expect(
+        service.initiateGaslessDeposit(
+          "invalid recovery address",
+          "invalid owner",
+          chain
+        )
+      ).to.be.rejectedWith(paused)
+      await expect(
+        service.buildGaslessRelayPayload(
+          receipt,
+          funded.utxo.transactionHash,
+          funded.utxo.outputIndex,
+          chain
+        )
+      ).to.be.rejectedWith(paused)
+
+      expect(resolveContracts.called).to.be.false
+      expect(bitcoinNetwork.called).to.be.false
+      expect(rawTransaction.called).to.be.false
+      expect(activeWallet.called).to.be.false
     })
   }
 

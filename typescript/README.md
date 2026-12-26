@@ -27,8 +27,8 @@ trustless tokenized Bitcoin to their users.
 ## Temporary cross-chain pause
 
 New cross-chain deposits, mint reveals and redemption requests are temporarily
-unavailable. This applies to
-the cross-chain service methods, built-in depositor proxies, reconstructed
+unavailable. This applies to the cross-chain and gasless service methods,
+built-in depositor proxies, reconstructed
 cross-chain deposits, redemption relays and direct calls to the SDK's
 cross-chain depositor/redeemer contract adapters. Both L1 and destination-chain
 cross-chain reveal modes reject before submitting a transaction. There is no

@@ -3820,6 +3820,8 @@ describe("Deposits", () => {
     })
 
     describe("buildGaslessRelayPayload", () => {
+      exercisePausedCrossChainImplementation()
+
       let bitcoinClient: MockBitcoinClient
       let tbtcContracts: MockTBTCContracts
       let depositService: DepositsService

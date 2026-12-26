@@ -408,12 +408,16 @@ export class DepositsService {
    * @param depositOwner Ethereum address that will receive the minted tBTC.
    * @param destinationChainName Target chain name (one of `SUPPORTED_GASLESS_CHAINS`).
    * @returns GaslessDepositResult containing deposit, receipt, and chain name.
+   * @throws While cross-chain deposits are paused in the SDK. The pause also
+   *         covers gasless L1 deposits.
    */
   async initiateGaslessDeposit(
     bitcoinRecoveryAddress: string,
     depositOwner: string,
     destinationChainName: GaslessDestination
   ): Promise<GaslessDepositResult> {
+    assertCrossChainOperationsAllowed()
+
     if (!SUPPORTED_GASLESS_CHAINS.includes(destinationChainName)) {
       throw new Error(
         `Gasless deposits are not supported for chain: ${destinationChainName}. ` +
@@ -588,6 +592,8 @@ export class DepositsService {
    * @param destinationChainName One of `SUPPORTED_GASLESS_CHAINS`. The wire
    *                              format lowercases L2 chain names.
    * @returns Payload ready for submission to the backend gasless-reveal endpoint.
+   * @throws While cross-chain deposits are paused in the SDK. The pause also
+   *         covers gasless L1 deposits.
    */
   async buildGaslessRelayPayload(
     receipt: DepositReceipt,
@@ -595,6 +601,10 @@ export class DepositsService {
     fundingOutputIndex: number,
     destinationChainName: GaslessDestination
   ): Promise<GaslessRevealPayload> {
+    // The backend submits the reveal with this payload, so building it for a
+    // saved deposit would get around the pause.
+    assertCrossChainOperationsAllowed()
+
     if (!SUPPORTED_GASLESS_CHAINS.includes(destinationChainName)) {
       throw new Error(
         `Gasless deposits are not supported for chain: ${destinationChainName}. ` +
