@@ -39,7 +39,7 @@ jobs:
       needs.docs-detect-changes.outputs.path-filter == 'true'
         || github.event_name == 'push'
         || github.event_name == 'workflow_dispatch'
-    uses: keep-network/ci/.github/workflows/reusable-solidity-docs.yml@main
+    uses: threshold-network/ci/.github/workflows/reusable-solidity-docs.yml@20b35345d276a3c7365e3829b8078387a7c9dccb
     with:
       projectDir: /solidity
       # We need to remove unnecessary `//` comment used in the `@dev`
@@ -48,7 +48,14 @@ jobs:
       # `sed -i ':a;N;$!ba;s_///\n//\n_///\n_g'` on the problematic file. The
       # command substitutes `///` + newline + `//` + newline with just `///` +
       # newline and does this in a loop.
-      preProcessingCommand: sed -i ':a;N;$!ba;s_///\n//\n_///\n_g' ./contracts/bridge/BitcoinTx.sol
+      preProcessingCommand: |
+        COREPACK_HOME=/tmp/berry-home corepack prepare yarn@4.12.0
+        BERRY=/tmp/berry-home/v1/yarn/4.12.0/yarn.js
+        test -f "$BERRY" || { echo "ERROR: $BERRY not found"; exit 1; }
+        printf '#!/bin/sh\nexec node "%s" "$@"\n' "$BERRY" > /tmp/yarn
+        chmod +x /tmp/yarn
+        echo /tmp >> $GITHUB_PATH
+        sed -i ':a;N;$!ba;s_///\n//\n_///\n_g' ./contracts/bridge/BitcoinTx.sol
       publish: false
       addTOC: false
       commentPR: false
@@ -57,14 +64,14 @@ jobs:
   # This job will be triggered for releases which name starts with
   # `refs/tags/solidity/`. It will generate contracts documentation in
   # Markdown and sync it with a specific path of
-  # `threshold-network/threshold` repository. If changes will be detected,
+  # `threshold-network/docs` repository. If changes will be detected,
   # a PR updating the docs will be created in the destination repository. The
   # commit pushing the changes will be verified using GPG key.
   contracts-docs-publish:
     name: Publish contracts documentation
     needs: docs-detect-changes
     if: github.event_name == 'release' && startsWith(github.ref, 'refs/tags/solidity/')
-    uses: keep-network/ci/.github/workflows/reusable-solidity-docs.yml@main
+    uses: threshold-network/ci/.github/workflows/reusable-solidity-docs.yml@20b35345d276a3c7365e3829b8078387a7c9dccb
     with:
       projectDir: /solidity
       # We need to remove unnecessary `//` comment used in the `@dev`
@@ -73,11 +80,18 @@ jobs:
       # `sed -i ':a;N;$!ba;s_///\n//\n_///\n_g'` on the problematic file. The
       # command substitutes `///` + newline + `//` + newline with just `///` +
       # newline and does this in a loop.
-      preProcessingCommand: sed -i ':a;N;$!ba;s_///\n//\n_///\n_g' ./contracts/bridge/BitcoinTx.sol
+      preProcessingCommand: |
+        COREPACK_HOME=/tmp/berry-home corepack prepare yarn@4.12.0
+        BERRY=/tmp/berry-home/v1/yarn/4.12.0/yarn.js
+        test -f "$BERRY" || { echo "ERROR: $BERRY not found"; exit 1; }
+        printf '#!/bin/sh\nexec node "%s" "$@"\n' "$BERRY" > /tmp/yarn
+        chmod +x /tmp/yarn
+        echo /tmp >> $GITHUB_PATH
+        sed -i ':a;N;$!ba;s_///\n//\n_///\n_g' ./contracts/bridge/BitcoinTx.sol
       publish: true
       addTOC: false
       verifyCommits: true
-      destinationRepo: threshold-network/threshold
+      destinationRepo: threshold-network/docs
       destinationFolder: ./docs/app-development/tbtc-v2/tbtc-contracts-api/tbtc-v2-api
       destinationBaseBranch: main
       userEmail: 38324465+thesis-valkyrie@users.noreply.github.com
