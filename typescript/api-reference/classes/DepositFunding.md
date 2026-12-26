@@ -41,7 +41,7 @@ the given tBTC v2 deposit script.
 
 #### Defined in
 
-[services/deposits/funding.ts:30](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L30)
+[services/deposits/funding.ts:31](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L31)
 
 ## Properties
 
@@ -51,7 +51,7 @@ the given tBTC v2 deposit script.
 
 #### Defined in
 
-[services/deposits/funding.ts:28](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L28)
+[services/deposits/funding.ts:29](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L29)
 
 ## Methods
 
@@ -96,12 +96,17 @@ UTXOs are selected for transaction funding based on their types. UTXOs
 
 **`Throws`**
 
+When the SDK pause is active and the receipt carries
+        `extraData`.
+
+**`Throws`**
+
 When the sum of the selected UTXOs is insufficient to cover
        the deposit amount and transaction fee.
 
 #### Defined in
 
-[services/deposits/funding.ts:62](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L62)
+[services/deposits/funding.ts:65](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L65)
 
 ___
 
@@ -146,12 +151,17 @@ UTXOs are selected for transaction funding based on their types. UTXOs
 
 **`Throws`**
 
+When the SDK pause is active and the receipt carries
+        `extraData`.
+
+**`Throws`**
+
 When the sum of the selected UTXOs is insufficient to cover
        the deposit amount and transaction fee.
 
 #### Defined in
 
-[services/deposits/funding.ts:181](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L181)
+[services/deposits/funding.ts:190](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L190)
 
 ___
 
@@ -171,4 +181,4 @@ ___
 
 #### Defined in
 
-[services/deposits/funding.ts:34](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L34)
+[services/deposits/funding.ts:35](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/services/deposits/funding.ts#L35)

@@ -1,3 +1,4 @@
+import { assertCrossChainOperationsAllowed } from "../../lib/utils/cross-chain-pause"
 import {
   ChainIdentifier,
   ExtraDataEncoder,
@@ -83,6 +84,7 @@ export class CrossChainDepositor implements DepositorProxy {
   // eslint-disable-next-line valid-jsdoc
   /**
    * Reveals the given deposit depending on the reveal mode.
+   * @throws While cross-chain deposits are paused in the SDK.
    * @see {CrossChainDepositorMode} for reveal modes description.
    * @see {DepositorProxy#revealDeposit}
    */
@@ -92,6 +94,8 @@ export class CrossChainDepositor implements DepositorProxy {
     deposit: DepositReceipt,
     vault?: ChainIdentifier
   ): Promise<Hex> {
+    assertCrossChainOperationsAllowed()
+
     let result: Hex | TransactionReceipt | SuiTransactionBlockResponse
 
     switch (this.#revealMode) {

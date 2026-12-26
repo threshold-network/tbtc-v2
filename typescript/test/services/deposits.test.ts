@@ -1,5 +1,7 @@
+import { exercisePausedCrossChainImplementation } from "../utils/exercise-paused-cross-chain-implementation"
 import { expect } from "chai"
 import { BigNumber } from "ethers"
+import sinon from "sinon"
 import {
   testnetAddress,
   testnetPrivateKey,
@@ -434,6 +436,8 @@ describe("Deposits", () => {
       })
 
       context("when deposit has optional extra data", () => {
+        exercisePausedCrossChainImplementation()
+
         context("when witness option is true", () => {
           let transactionHash: BitcoinTxHash
           let depositUtxo: BitcoinUtxo
@@ -741,6 +745,8 @@ describe("Deposits", () => {
       })
 
       context("when deposit has optional extra data", () => {
+        exercisePausedCrossChainImplementation()
+
         context("when witness option is true", () => {
           let transactionHash: BitcoinTxHash
           let depositUtxo: BitcoinUtxo
@@ -1730,6 +1736,43 @@ describe("Deposits", () => {
                   )
                   expect(receipt.extraData).to.be.undefined
                 })
+
+                context("when the deposit is created at a known time", () => {
+                  const createdAt = 1700000000
+                  let clock: sinon.SinonFakeTimers
+
+                  beforeEach(() => {
+                    // Fake only `Date` so promises and timers keep running.
+                    clock = sinon.useFakeTimers({
+                      now: createdAt * 1000,
+                      toFake: ["Date"],
+                    })
+                  })
+
+                  afterEach(() => {
+                    clock.restore()
+                  })
+
+                  it("should set the refund locktime 270 days after creation", async () => {
+                    // The README's reveal deadline for paused cross-chain
+                    // receipts is derived from this duration.
+                    const refundLockDuration = 270 * 24 * 60 * 60
+
+                    const created = await depositService.initiateDeposit(
+                      "mjc2zGWypwpNyDi4ZxGbBNnUA84bfgiwYc"
+                    )
+
+                    const refundLocktime = BigNumber.from(
+                      created
+                        .getReceipt()
+                        .refundLocktime.reverse()
+                        .toPrefixedString()
+                    ).toNumber()
+                    expect(refundLocktime).to.be.equal(
+                      createdAt + refundLockDuration
+                    )
+                  })
+                })
               })
 
               context("when recovery address is P2WPKH", () => {
@@ -1756,6 +1799,8 @@ describe("Deposits", () => {
             })
 
             context("when optional extra data is provided", () => {
+              exercisePausedCrossChainImplementation()
+
               context("when extra data is not 32-byte", () => {
                 it("should throw", async () => {
                   await expect(
@@ -1933,6 +1978,8 @@ describe("Deposits", () => {
           })
 
           context("when optional extra data is provided", () => {
+            exercisePausedCrossChainImplementation()
+
             context("when extra data is not 32-byte", () => {
               it("should throw", async () => {
                 await expect(
@@ -1994,6 +2041,8 @@ describe("Deposits", () => {
     })
 
     describe("initiateCrossChainDeposit - BASE", () => {
+      exercisePausedCrossChainImplementation()
+
       const l2DepositOwner = EthereumAddress.from(
         "934b98637ca318a4d6e7ca6ffd1690b8e77df637"
       )
@@ -2211,6 +2260,8 @@ describe("Deposits", () => {
   })
 
   describe("initiateCrossChainDeposit - ARBITRUM", () => {
+    exercisePausedCrossChainImplementation()
+
     const l2DepositOwner = EthereumAddress.from(
       "934b98637ca318a4d6e7ca6ffd1690b8e77df637"
     )
@@ -2425,6 +2476,8 @@ describe("Deposits", () => {
   })
 
   describe("initiateCrossChainDeposit - SOLANA", () => {
+    exercisePausedCrossChainImplementation()
+
     const l2DepositOwner = EthereumAddress.from(
       "934b98637ca318a4d6e7ca6ffd1690b8e77df637"
     )
@@ -2796,6 +2849,8 @@ describe("Deposits", () => {
   })
 
   describe("CrossChainDepositor", () => {
+    exercisePausedCrossChainImplementation()
+
     const l2DepositOwner = EthereumAddress.from(
       "a7C94958CDC477feE1F7D78705275238134699F5"
     )
