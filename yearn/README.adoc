@@ -5,6 +5,10 @@
 This package has moved to a standalone repository:
 https://github.com/threshold-network/tbtc-v2-yearn
 
+The standalone archive is private. The last public source snapshot remains
+available at
+https://github.com/threshold-network/tbtc-v2/tree/40a11d1dcdcf82d3962e430067cfe3f97be81483/yearn[`tbtc-v2@40a11d1/yearn`].
+
 The Yearn strategies and vault-integration components
 (`CurveVoterProxyStrategy`, `ConvexStrategy`, `SaddleStrategy`, and related
 deploy/test scaffolding) that used to live in this directory received no
