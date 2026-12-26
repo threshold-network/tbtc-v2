@@ -53,7 +53,7 @@ Error.constructor
 
 #### Defined in
 
-[src/lib/solana/solana-depositor-interface.ts:26](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L26)
+[src/lib/solana/solana-depositor-interface.ts:27](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L27)
 
 ## Properties
 
@@ -63,7 +63,7 @@ Error.constructor
 
 #### Defined in
 
-[src/lib/solana/solana-depositor-interface.ts:29](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L29)
+[src/lib/solana/solana-depositor-interface.ts:30](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L30)
 
 ___
 
@@ -101,7 +101,7 @@ ___
 
 #### Defined in
 
-[src/lib/solana/solana-depositor-interface.ts:28](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L28)
+[src/lib/solana/solana-depositor-interface.ts:29](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/solana/solana-depositor-interface.ts#L29)
 
 ___
 

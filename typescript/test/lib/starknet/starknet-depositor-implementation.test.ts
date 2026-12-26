@@ -1,3 +1,4 @@
+import { exercisePausedCrossChainImplementation } from "../../utils/exercise-paused-cross-chain-implementation"
 import { expect } from "chai"
 import sinon from "sinon"
 import {
@@ -22,6 +23,8 @@ import { CrossChainInterfaces } from "../../../src/lib/contracts"
 const axios = require("axios")
 
 describe("StarkNetDepositor - T-001 Implementation", () => {
+  exercisePausedCrossChainImplementation()
+
   let originalPost: any
 
   beforeEach(() => {

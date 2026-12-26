@@ -1,4 +1,5 @@
 import { DepositScript } from "./deposit"
+import { assertCrossChainOperationsAllowed } from "../../lib/utils/cross-chain-pause"
 import {
   BitcoinAddressConverter,
   BitcoinClient,
@@ -56,6 +57,8 @@ export class DepositFunding {
    * @dev UTXOs are selected for transaction funding based on their types. UTXOs
    *     with unsupported types are skipped. The selection process stops once
    *     the sum of the chosen UTXOs meets the required funding amount.
+   * @throws {Error} When the SDK pause is active and the receipt carries
+   *         `extraData`.
    * @throws {Error} When the sum of the selected UTXOs is insufficient to cover
    *        the deposit amount and transaction fee.
    */
@@ -70,6 +73,10 @@ export class DepositFunding {
     depositUtxo: BitcoinUtxo
     rawTransaction: BitcoinRawTx
   }> {
+    if (this.script.receipt.extraData !== undefined) {
+      assertCrossChainOperationsAllowed()
+    }
+
     const network = toBitcoinJsLibNetwork(bitcoinNetwork)
 
     const depositorKeyPair = BitcoinPrivateKeyUtils.createKeyPair(
@@ -175,7 +182,9 @@ export class DepositFunding {
    *       the sum of the chosen UTXOs meets the required funding amount.
    *       Be aware that the function will attempt to broadcast the transaction,
    *       although successful broadcast is not guaranteed.
-   *  @throws {Error} When the sum of the selected UTXOs is insufficient to cover
+   * @throws {Error} When the SDK pause is active and the receipt carries
+   *         `extraData`.
+   * @throws {Error} When the sum of the selected UTXOs is insufficient to cover
    *        the deposit amount and transaction fee.
    */
   async submitTransaction(
@@ -188,6 +197,10 @@ export class DepositFunding {
     transactionHash: BitcoinTxHash
     depositUtxo: BitcoinUtxo
   }> {
+    if (this.script.receipt.extraData !== undefined) {
+      assertCrossChainOperationsAllowed()
+    }
+
     const utxosWithRaw: (BitcoinUtxo & BitcoinRawTx)[] = []
     for (const utxo of inputUtxos) {
       const utxoRawTransaction = await bitcoinClient.getRawTransaction(
