@@ -1,12 +1,17 @@
 import type { HardhatRuntimeEnvironment } from "hardhat/types"
 import type { DeployFunction } from "hardhat-deploy/types"
 import { ethers } from "ethers"
+import { isDisabledGatewaySupported } from "../deploy_helpers/disabled_gateway"
 
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  const { deployments, getNamedAccounts } = hre
-  const { deployer } = await getNamedAccounts()
+  const { deployments } = hre
   const optimismWormholeGateway = await deployments.get(
     "OptimismWormholeGateway"
+  )
+  // On live deployments the owner is a governance Safe, not the deployer.
+  const owner: string = await deployments.read(
+    "OptimismWormholeGateway",
+    "owner"
   )
 
   const disabledGateway = ethers.utils.hexZeroPad("0x01", 32)
@@ -26,13 +31,28 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 
   deployments.log(
     "Manual updateMintingLimit(0) call:\n" +
-      `\t\tfrom: ${deployer}\n` +
+      `\t\tfrom: ${owner}\n` +
       `\t\tto: ${optimismWormholeGateway.address}\n` +
       `\t\tdata: ${mintingLimitData}`
   )
 
-  // updateGatewayAddress(chainId, DISABLED_GATEWAY()) needs the upgraded
-  // gateway implementation.
+  // A gateway without DISABLED_GATEWAY support treats the sentinel as a real
+  // peer: every later transfer to a chain mapped to it goes to 0x...01, where
+  // nobody can redeem it. So the mapping calls are printed only for an upgraded
+  // gateway.
+  if (
+    !(await isDisabledGatewaySupported(
+      hre,
+      optimismWormholeGateway.address,
+      "OptimismWormholeGateway",
+      "Arbitrum, Base and Solana",
+      disabledGateway
+    ))
+  ) {
+    return
+  }
+
+  // updateGatewayAddress(chainId, DISABLED_GATEWAY())
   chainIds.forEach((chainId) => {
     const data = iface.encodeFunctionData("updateGatewayAddress", [
       chainId,
@@ -40,7 +60,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
     ])
     deployments.log(
       `Manual updateGatewayAddress(${chainId}, DISABLED_GATEWAY()) call:\n` +
-        `\t\tfrom: ${deployer}\n` +
+        `\t\tfrom: ${owner}\n` +
         `\t\tto: ${optimismWormholeGateway.address}\n` +
         `\t\tdata: ${data}`
     )
@@ -49,4 +69,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 
 export default func
 func.tags = ["ManualDeprecateOptimismWormholeGateway", "DeprecateOptimism"]
+
+// Comment this line when printing the governance calls.
+// yarn deploy --tags ManualDeprecateOptimismWormholeGateway --network <network>
 func.skip = async () => true
