@@ -8,9 +8,16 @@ liquidity should be withdrawn through `PolygonWormholeGateway.sendTbtc` and
 routed back to Ethereum before moving through the supported hub path.
 
 The deprecation path keeps the withdrawal/burn path available while blocking
-new canonical Polygon mints and routing. After this change the only exit route
-from Polygon is chain 2 (Ethereum); all direct Polygon-to-L2/Solana routes are
-blocked to prevent further tBTC leakage.
+new canonical Polygon mints and configured peer routing. On chain,
+`PolygonWormholeGateway.sendTbtc` blocks the configured gateway peers
+explicitly set to `DISABLED_GATEWAY` (Arbitrum `23`, Optimism `24`, Base `30`,
+and Solana `1`), while leaving Ethereum (`2`) unmapped (`bytes32(0)`) so
+`sendTbtc` exits to Ethereum as raw Wormhole tBTC. Any other unmapped Wormhole
+chain ID (`bytes32(0)`) likewise takes `L2WormholeGateway.sendTbtc`'s raw
+Wormhole token-transfer branch, and holders of raw Wormhole tBTC can always
+bridge directly via the Wormhole Token Bridge; Ethereum-hub routing for
+supported paths is enforced by the application routing policy (see
+link:../wormhole-routing.adoc[Wormhole routing policy]).
 
 - set `PolygonWormholeGateway.updateMintingLimit(0)` so inbound Wormhole
   transfers no longer mint canonical Polygon tBTC;
@@ -31,9 +38,18 @@ Polygon gateway is not minted: the gateway hands the receiver the Wormhole tBTC
 representation instead, which can be bridged back to Ethereum through the
 Wormhole Token Bridge. Do not establish new inbound bridges to Polygon.
 
-For fresh deployments, the deploy scripts apply these settings before gateway
-ownership is transferred. For existing live deployments where gateway ownership
-has already been transferred, governance executes the equivalent calls.
+On a fresh deployment today, `33_deprecate_polygon_wormhole_gateway.ts` applies
+`updateMintingLimit(0)` while the deployer still owns the gateway (before
+`22_transfer_polygon_wormhole_gateway_ownership.ts` transfers ownership),
+whereas the `13-16_block_*` peer-mapping scripts (and sibling packages'
+`14_block_polygon_in_wormhole_gateway_mapping.ts`) probe `DISABLED_GATEWAY()`
+and skip writing the sentinel mappings while the cross-chain packages still
+deploy `L2WormholeGateway` from the pinned `@keep-network/tbtc-v2` release
+(`1.4.0-dev.0` or `1.7.2`). Fresh deployments write the sentinel mappings
+automatically only after `@keep-network/tbtc-v2` is released and the
+cross-chain package pins and contract paths are updated. For existing live
+deployments where gateway ownership has already been transferred, governance
+executes the equivalent calls.
 `updateMintingLimit(0)` works on the gateway as deployed today; the Safe
 Transaction Builder batch in `governance/update-minting-limit-zero.safe-batch.json`
 holds it for the Polygon gateway owner Safe. The
@@ -42,14 +58,68 @@ gateway contracts. The cross-chain packages deploy and upgrade gateways from the
 pinned `@keep-network/tbtc-v2` release (1.4.0-dev.0 or 1.7.2), which predates
 `DISABLED_GATEWAY`. So the order is: release `@keep-network/tbtc-v2` with this
 `L2WormholeGateway`, bump the pins, upgrade the gateways, then run the mapping
-scripts. Until then the mapping scripts probe the deployed gateway and skip the
-block, on Hardhat dry runs too. The
+scripts.
+
+When bumping `@keep-network/tbtc-v2` across
+`cross-chain/{arbitrum,base,optimism,polygon}` and upgrading the gateways, two
+additional migration steps are required:
+
+- update the `@keep-network/tbtc-v2/contracts/l2/...` Solidity imports and
+  Hardhat `contractName` strings to
+  `@keep-network/tbtc-v2/contracts/cross-chain/wormhole/...` — including not
+  only `L2WormholeGateway.sol`, but also `L2TBTC.sol` and Base's
+  `L1BitcoinDepositor` / `L2BitcoinDepositor` (`L1BTCDepositorWormhole.sol` /
+  `L2BTCDepositorWormhole.sol`) references in deploy scripts and upgrade test
+  stubs;
+- before running the Arbitrum One
+  (`32_manual_upgrade_arbitrum_wormhole_gateway.ts`) and Base
+  (`24_manual_upgrade_base_wormhole_gateway.ts`) gateway upgrades
+  (`prepareUpgrade`), register the currently deployed live proxy
+  implementations in `.openzeppelin/` via `upgrades.forceImport`, as the live
+  implementations are missing from the committed OpenZeppelin manifests.
+
+Until the gateways are upgraded, the mapping scripts probe the deployed gateway
+and skip the block, on Hardhat dry runs too. Before governance executes any
+`updateGatewayAddress(..., DISABLED_GATEWAY())` call, including one built by
+hand for another chain's gateway, check that the target gateway's
+`DISABLED_GATEWAY()` returns the sentinel: on a gateway without it, every later
+transfer to the chain being blocked goes to `0x...01`, where nobody can redeem
+it. `34_manual_deprecate_polygon_wormhole_gateway.ts` prints the Polygon calls,
+with the gateway owner as sender, only after that check passes. The
 EVM mapping scripts skip the gateway block if the deployed gateway is not
 upgraded with `DISABLED_GATEWAY()` support yet; set
 `REQUIRE_DISABLED_GATEWAY_SUPPORT=true` to make that precondition fatal for a
-deprecation-specific run. The Solana cleanup script refuses to disable the
-Polygon peer unless the deployed Anchor IDL contains the `GatewayDisabled`
-error and the `gatewayInfo` account on the `sendTbtcWrapped` instruction.
+deprecation-specific run.
+
+Before simulating or writing the `update_gateway_address` instruction,
+`cross-chain/solana/deploy/deprecate_polygon.ts` (via
+`helpers/deprecate_peer.ts`) enforces three preconditions:
+
+1. The local Anchor IDL includes the `GatewayDisabled` error and the
+   `gatewayInfo` account on `sendTbtcWrapped`.
+2. The on-chain Anchor IDL (`Program.fetchIdl`) also includes `GatewayDisabled`
+   and `gatewayInfo` on `sendTbtcWrapped`. On Solana mainnet, the on-chain
+   Anchor IDL authority (`4rw5EgCaxgDp1MaaBCENkytoNnyHwpnnmwUBnQpFrbhh`) is
+   separate from the Squads custodian/upgrade vault
+   (`814TqVmhQGKB3srSLRuMcH6m8qWFHRSbNpRxC5Xnador`), so after the Squads
+   program upgrade completes, the IDL authority must publish the updated
+   on-chain IDL (`anchor idl upgrade`) before running `deprecate_polygon.ts`.
+3. `EXPECTED_PROGRAM_DATA_HASH` is set in the environment to the lowercase
+   SHA-256 hex digest of the upgraded deployed program binary (the
+   `ProgramData` account bytes after the 45-byte upgradeable-loader metadata
+   header, captured immediately after the verified upgrade via
+   `solana program dump 87MEvHZCXE3ML5rrmh5uX1FbShHmRXXS32xJDGbQ7h5t program.so && sha256sum program.so`),
+   proving the live SBF binary — not only the separately upgradable IDL —
+   matches the verified upgrade.
+
+The upgraded Solana program adds that `gatewayInfo` account, the recipient
+chain's `GatewayInfo` PDA (seeds `gateway-info` and the chain ID as a
+little-endian `u16`), as the last account of `send_tbtc_wrapped`, the
+Solana-to-Ethereum exit path. Clients built from the IDL deployed today fail
+against the upgraded program, while a client that appends the PDA works with
+both programs, because the program deployed today ignores trailing accounts.
+Update every client that builds `sendTbtcWrapped` to append it before the
+Squads upgrade.
 
 The Solana script reads the gateway custodian's authority on chain. On mainnet
 that authority is a Squads vault (`814TqVmhQGKB3srSLRuMcH6m8qWFHRSbNpRxC5Xnador`),
