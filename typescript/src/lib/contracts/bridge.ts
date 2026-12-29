@@ -50,6 +50,8 @@ export interface Bridge {
    * @param vault - Optional parameter denoting the vault the given deposit
    *        should be routed to
    * @returns Transaction hash of the reveal deposit transaction.
+   * @throws The Ethereum SDK adapter rejects receipts with `extraData` during
+   *         the cross-chain pause.
    */
   revealDeposit(
     depositTx: BitcoinRawTxVectors,

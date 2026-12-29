@@ -24,7 +24,7 @@ Gets the chain-specific identifier of this contract.
 
 #### Defined in
 
-[lib/contracts/cross-chain.ts:127](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L127)
+[lib/contracts/cross-chain.ts:128](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L128)
 
 ___
 
@@ -51,6 +51,10 @@ tBTC tokens and requests redemption.
 
 Transaction hash of the approve and call transaction.
 
+**`Throws`**
+
+The built-in SDK adapters reject while cross-chain redemptions are paused.
+
 #### Defined in
 
-[lib/contracts/cross-chain.ts:140](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L140)
+[lib/contracts/cross-chain.ts:142](https://github.com/threshold-network/tbtc-v2/blob/main/typescript/src/lib/contracts/cross-chain.ts#L142)
