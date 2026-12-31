@@ -439,6 +439,8 @@ test("the SDK publishes with its GitHub identity and no stored token", () => {
   const workflow = "npm-typescript.yml"
   const publish = job(workflow, "publish")
   assert.match(publish, /^      id-token: write\b/m)
+  // The environment limits publication to main, and npm checks its name.
+  assert.match(publish, /^    environment: npm-publish\b/m)
   assert.doesNotMatch(job(workflow, "prepare"), /id-token/)
   assert.doesNotMatch(publish, /NODE_AUTH_TOKEN|secrets\.|^ +registry-url:/m)
 

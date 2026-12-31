@@ -79,9 +79,12 @@ differently:
 - **SDK:** npm [trusted publishing](https://docs.npmjs.com/trusted-publishers).
   The publish job has `id-token: write` and no stored token. npm accepts the
   release only if the trusted publisher configured for `@keep-network/tbtc-v2.ts`
-  on npmjs.com names `threshold-network/tbtc-v2` and `npm-typescript.yml`, and
-  allows `npm publish`. Renaming the workflow file or changing `repository.url`
-  in `typescript/package.json` breaks publication. A new configuration expires
+  on npmjs.com names `threshold-network/tbtc-v2`, `npm-typescript.yml` and the
+  `npm-publish` environment, and allows `npm publish`. The GitHub environment
+  accepts only `main`. The name on npmjs.com is also required: without it, a
+  branch could drop the environment from its workflow and still publish.
+  Renaming the workflow file or the environment, or changing `repository.url` in
+  `typescript/package.json`, breaks publication. A new configuration expires
   if it has no successful publication within two days. The job uses Node 24.24.0
   because trusted publishing needs npm 11.5.1 or later.
 - **Contracts:** only the publish step receives `NPM_TOKEN`.

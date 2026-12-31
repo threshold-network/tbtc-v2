@@ -92,6 +92,7 @@ jobs:
   publish:
     needs: prepare
     runs-on: ubuntu-latest
+    environment: npm-publish # allows only main; npm checks this name
     permissions:
       contents: read
       id-token: write # npm trusted publishing
