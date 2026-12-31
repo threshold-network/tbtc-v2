@@ -35,13 +35,13 @@
     }
   },
   "scripts": {
-    "postinstall": "patch-package",
     "refund": "ts-node --files ./scripts/refund.ts",
     "format": "yarn run lint && prettier --check .",
     "format:fix": "yarn run lint:fix && prettier --write .",
     "lint": "eslint . --ext .js,.ts",
     "lint:fix": "eslint . --ext .js,.ts --fix",
     "test": "mocha --exit --recursive 'test/**/*.test.ts'",
+    "test:package": "node scripts/test-package.js",
     "typechain": "rm -rf ./typechain && for i in $npm_package_config_contracts; do typechain --target ethers-v5 --out-dir ./typechain $i; done && rm ./typechain/index.ts",
     "build": "npm run typechain && tsc --project tsconfig.build.json",
     "dev": "tsc --project tsconfig.build.json --watch",
@@ -50,8 +50,7 @@
   "files": [
     "dist/",
     "src/",
-    "typechain/",
-    "patches/"
+    "typechain/"
   ],
   "config": {
     "contracts": "./src/lib/ethereum/artifacts/sepolia/L1BitcoinRedeemer.json ./src/lib/base/artifacts/baseSepolia/BaseL2BitcoinRedeemer.json ./src/lib/arbitrum/artifacts/arbitrumSepolia/ArbitrumL2BitcoinRedeemer.json ./node_modules/@keep-network/ecdsa/artifacts/WalletRegistry.json ./node_modules/@keep-network/tbtc-v2/artifacts/{Bridge,TBTCVault,TBTC}.json ./node_modules/@keep-network/tbtc-v2/build/contracts/l2/L1BitcoinDepositor.sol/L1BitcoinDepositor.json ./node_modules/@keep-network/tbtc-v2/build/contracts/l2/L2BitcoinDepositor.sol/L2BitcoinDepositor.json ./node_modules/@keep-network/tbtc-v2/build/contracts/l2/L2TBTC.sol/L2TBTC.json"
@@ -69,10 +68,9 @@
     "bitcoinjs-lib": "^6.1.5",
     "bufio": "^1.0.6",
     "ecpair": "^2.1.0",
-    "electrum-client-js": "git+https://github.com/keep-network/electrum-client-js.git#v0.2.0",
+    "electrum-client-js": "git+https://github.com/threshold-network/electrum-client-js.git#v0.2.1",
     "ethers": "^5.5.2",
     "p-timeout": "^4.1.0",
-    "patch-package": "8.0.0",
     "starknet": "^6.24.1",
     "url-parse": "^1.5.10",
     "wif": "2.0.6"
