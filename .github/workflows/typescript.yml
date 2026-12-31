@@ -76,6 +76,9 @@ jobs:
       - name: Tests
         run: yarn test
 
+      - name: Check package consumer imports
+        run: yarn test:package
+
   typescript-format:
     needs: typescript-detect-changes
     if: |
