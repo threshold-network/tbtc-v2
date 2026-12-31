@@ -5,8 +5,8 @@ locks. They do not resolve the registry's moving `development` tags during a
 release. The direct upstream contract dependencies are exact versions so the
 published package also refers to the artifact versions used by its build.
 
-Both packages use Yarn 4.12.0 with Node 22.23.4 in the publishing workflows,
-which run `yarn install --immutable`.
+Both packages are built with Yarn 4.12.0 and Node 22.23.4 in the publishing
+workflows, which run `yarn install --immutable`.
 If a manifest and lock disagree, publication stops rather than repairing the
 inputs in the publishing job.
 
@@ -34,7 +34,7 @@ distribution channel, not a build input.
 ## Preparation and publication
 
 Builds, local Hardhat deployment, version bumping and artifact preparation run
-in the `prepare` job without `NPM_TOKEN`. The version bump starts a series with
+in the `prepare` job without npm credentials. The version bump starts a series with
 no published version yet, such as a new `-dev` series, from the manifest's
 version. The contracts job explicitly runs its existing `prepublishOnly` and
 `prepack` hooks before creating a tarball. The SDK has no pack hooks. Packing
@@ -57,13 +57,13 @@ is pinned to a release whose extractor keeps every archive entry inside the
 download directory, so an extra or path-traversing entry stays where the checks
 below see it. Some earlier releases, v4.3.0 among them, bundle an extractor that
 can write outside that directory, for example over the npm configuration that
-setup-node writes for the token. Before introducing the npm token, the publisher
+setup-node writes for the token. Before the publish step, the publisher
 rejects missing or malformed artifact IDs/digests, additional files, symlinks,
 and a tarball whose SHA-256 differs from the preparation output. This explicit
 checksum check fails closed independently of the download action's own artifact
 digest check.
 
-Before receiving the token, the publisher also reads package metadata with the
+Before the publish step, the publisher also reads package metadata with the
 `pacote` parser bundled with its pinned npm toolchain. It uses offline mode,
 disabled scripts, and a fresh inspection cache under `runner.temp`. It rejects
 any `publishConfig` field so package metadata cannot override publisher network
@@ -72,16 +72,31 @@ builds, because npm publishes whatever name the tarball declares. This parser
 may unpack files into that isolated inspection cache; no package code is run and
 the cache is not shared or restored.
 
-Only the final `npm publish <tarball>` step receives `NPM_TOKEN`. It uses the npm
-registry explicitly and disables lifecycle scripts and their script shell. Build
-processes and changes to the build runner's filesystem do not carry over to the
-publishing runner. This protects the publication credential from build-time
+The final `npm publish <tarball>` step uses the npm registry explicitly and
+disables lifecycle scripts and their script shell. The two packages authenticate
+differently:
+
+- **SDK:** npm [trusted publishing](https://docs.npmjs.com/trusted-publishers).
+  The publish job has `id-token: write` and no stored token. npm accepts the
+  release only if the trusted publisher configured for `@keep-network/tbtc-v2.ts`
+  on npmjs.com names `threshold-network/tbtc-v2`, `npm-typescript.yml` and the
+  `npm-publish` environment, and allows `npm publish`. The GitHub environment
+  accepts only `main`. The name on npmjs.com is also required: without it, a
+  branch could drop the environment from its workflow and still publish.
+  Renaming the workflow file or the environment, or changing `repository.url` in
+  `typescript/package.json`, breaks publication. A new configuration expires
+  if it has no successful publication within two days. The job uses Node 24.24.0
+  because trusted publishing needs npm 11.5.1 or later.
+- **Contracts:** only the publish step receives `NPM_TOKEN`.
+
+Build processes and changes to the build runner's filesystem do not carry over to
+the publishing runner. This protects the publication credential from build-time
 code; it does not establish that the contents of the built package are safe.
 
 Keep future package preparation hooks in the preparation job. Do not add source
 checkouts, build caches, dependency updates, or lifecycle scripts to the publish
-job. Both jobs use read-only GitHub permissions and the
-preparation checkout does not persist credentials.
+job. Repository access is read-only in both jobs, and the preparation checkout
+does not persist credentials.
 
 Run `node --test .github/tests/npm-publication.test.cjs` to check preparation,
 transfer validation, and publication against local package fixtures without
