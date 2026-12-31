@@ -94,15 +94,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      id-token: write # npm trusted publishing
     env:
       ARTIFACT_ID: ${{ needs.prepare.outputs.artifact-id }}
       PACKAGE_SHA256: ${{ needs.prepare.outputs.package-sha256 }}
     steps:
       # This runner never checks out source or restores a build cache.
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 bundles npm 10.
+      # Without `registry-url`, setup-node writes no token configuration.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22.23.4"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24.24.0"
 
       - name: Validate artifact identity
         run: |
@@ -149,7 +151,7 @@ jobs:
               fullReadJson: true,
               fullMetadata: true,
             })
-            // npm publishes whatever name the tarball declares, so the token must
+            // npm publishes whatever name the tarball declares, so this job must
             // only ever publish the package this workflow builds.
             if (manifest.name !== "@keep-network/tbtc-v2.ts") {
               throw new Error("Package name must be @keep-network/tbtc-v2.ts")
@@ -161,8 +163,7 @@ jobs:
           inspect().catch(error => { console.error(error.message); process.exitCode = 1 })
           NODE
 
+      # npm exchanges this job's GitHub identity for a short-lived credential.
       - name: Publish prepared package
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm publish "$RUNNER_TEMP/npm-package/package.tgz" --ignore-scripts --script-shell=/usr/bin/false --access=public --tag=development --registry=https://registry.npmjs.org

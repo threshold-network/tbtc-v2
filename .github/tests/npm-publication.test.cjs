@@ -155,7 +155,7 @@ function dryRunPublish(workflow, f) {
       "--registry=https://registry.npmjs.org",
       "--registry=http://127.0.0.1:9"
     )
-  succeeds(run(publish, f, { NODE_AUTH_TOKEN: "test-only-not-a-real-token" }))
+  succeeds(run(publish, f))
 }
 
 const lifecycle = [
@@ -243,7 +243,7 @@ test("checked-in package manifests can be packed by the publishing npm version",
   }
 })
 
-test("SDK packing and credentialed tarball publication skip lifecycle scripts", (t) => {
+test("SDK packing and tarball publication skip lifecycle scripts", (t) => {
   const f = fixture(t, packHooks, publishedPackages["npm-typescript.yml"])
   succeeds(
     run(
@@ -418,7 +418,6 @@ test("publish jobs receive only the same-run tarball without build code or cache
       publish,
       /PACKAGE_SHA256: \$\{\{ needs\.prepare\.outputs\.package-sha256 \}\}/
     )
-    assert.equal((publish.match(/NODE_AUTH_TOKEN/g) || []).length, 1)
     assert.deepEqual(
       [...publish.matchAll(/^      - name: (.+)$/gm)].map((match) => match[1]),
       [
@@ -430,14 +429,36 @@ test("publish jobs receive only the same-run tarball without build code or cache
       ]
     )
     assert.match(
-      stepBlock(workflow, "Publish prepared package").join("\n"),
-      /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/
-    )
-    assert.match(
       step(workflow, "Publish prepared package"),
       /--ignore-scripts --script-shell=\/usr\/bin\/false/
     )
   }
+})
+
+test("the SDK publishes with its GitHub identity and no stored token", () => {
+  const workflow = "npm-typescript.yml"
+  const publish = job(workflow, "publish")
+  assert.match(publish, /^      id-token: write\b/m)
+  assert.doesNotMatch(job(workflow, "prepare"), /id-token/)
+  assert.doesNotMatch(publish, /NODE_AUTH_TOKEN|secrets\.|^ +registry-url:/m)
+
+  // npm rejects trusted publishing unless this URL names the publishing repository.
+  const { repository } = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "../../typescript/package.json"))
+  )
+  assert.equal(
+    repository.url,
+    "https://github.com/threshold-network/tbtc-v2.git"
+  )
+})
+
+test("the contracts publish job limits its token to the publish step", () => {
+  const publish = job("npm-contracts.yml", "publish")
+  assert.equal((publish.match(/NODE_AUTH_TOKEN/g) || []).length, 1)
+  assert.match(
+    stepBlock("npm-contracts.yml", "Publish prepared package").join("\n"),
+    /NODE_AUTH_TOKEN: \$\{\{ secrets\.NPM_TOKEN \}\}/
+  )
 })
 
 test("publisher rejects package-controlled npm configuration before receiving credentials", (t) => {
